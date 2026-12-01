@@ -24,12 +24,43 @@ const within = (at: string | null | undefined, from: Date, to: Date) => {
 const line = (prefix: string, title: string) => `${prefix} ${clip(title, 60)}`;
 const NOW_MAX = 5;
 
+/** A PR line carries the ticket keys its branch or title names; a ticket line its key and the
+ * state to show when it joins a PR's line. */
+export type Line = { text: string; keys?: string[]; id?: string; tag?: string };
 /** What one source reports: the previous work day's lines, and what's open now. */
-export type Report = { done: string[]; now: string[] };
+export type Report = { done: Line[]; now: Line[] };
 
 /** At most NOW_MAX lines, then how many more. */
 const capped = (lines: string[]) =>
   lines.length > NOW_MAX ? [...lines.slice(0, NOW_MAX), `+${lines.length - NOW_MAX} more`] : lines;
+
+/** Ticket keys like PLT-4729 in a PR's branch name or title, upper-cased. */
+export const ticketKeys = (...texts: string[]) => [
+  ...new Set(
+    texts.flatMap((t) =>
+      [...t.matchAll(/\b[A-Za-z][A-Za-z0-9]*-\d+\b/g)].map((m) => m[0].toUpperCase()),
+    ),
+  ),
+];
+
+/** Each ticket a PR names joins that PR's line, in either section, instead of its own; the rest
+ * stay. Now lists at most NOW_MAX PRs and NOW_MAX tickets. */
+export function consolidate(done: Line[], now: Line[]): { done: string[]; now: string[] } {
+  const tickets = new Map([...done, ...now].flatMap((l) => (l.id ? [[l.id, l] as const] : [])));
+  const linked = new Set<string>();
+  const render = (l: Line) => {
+    const keys = (l.keys ?? []).filter((k) => tickets.has(k));
+    for (const k of keys) linked.add(k);
+    return [l.text, ...keys.map((k) => `${k} ${tickets.get(k)!.tag}`)].join(" · ");
+  };
+  const prs = (ls: Line[]) => ls.filter((l) => !l.id).map(render);
+  const [donePrs, nowPrs] = [prs(done), prs(now)];
+  const rest = (ls: Line[]) => ls.filter((l) => l.id && !linked.has(l.id)).map((l) => l.text);
+  return {
+    done: [...donePrs, ...rest(done)],
+    now: [...capped(nowPrs), ...capped(rest(now))],
+  };
+}
 
 /** The previous work day's start through today's, so Monday also covers the weekend. */
 export function standupWindow(work: Config["work_hours"], now: Date): { from: Date; to: Date } {
@@ -45,6 +76,7 @@ export type StandupPr = {
   number: number;
   title: string;
   url: string;
+  headRefName: string;
   createdAt: string;
   updatedAt: string;
   mergedAt: string | null;
@@ -65,7 +97,8 @@ const PRS = `query ($q: String!) {
   search(query: $q, type: ISSUE, first: 100) {
     nodes {
       ... on PullRequest {
-        number title url createdAt updatedAt mergedAt state isDraft reviewDecision mergeStateStatus
+        number title url headRefName createdAt updatedAt mergedAt state isDraft reviewDecision
+        mergeStateStatus
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         repository { name }
         author { login }
@@ -127,8 +160,10 @@ export function prLines(
   include: Activity[],
 ): Report {
   const ref = (p: StandupPr) => `${p.repository.name}#${p.number} ${p.title}`;
-  const withStatus = (l: string, p: StandupPr) =>
-    p.state === "OPEN" ? `${l} (${prStatus(p)})` : l;
+  const pr = (text: string, p: StandupPr): Line => ({
+    text: p.state === "OPEN" ? `${text} (${prStatus(p)})` : text,
+    keys: ticketKeys(p.headRefName, p.title),
+  });
   const mine = prs.filter((p) => p.author?.login === me);
   const merged = mine.filter((p) => within(p.mergedAt, from, to));
   const opened = mine.filter((p) => within(p.createdAt, from, to) && !merged.includes(p));
@@ -140,36 +175,40 @@ export function prLines(
     const last = p.reviews.nodes
       .filter((r) => r.author?.login === me && within(r.submittedAt, from, to))
       .at(-1);
-    return last
-      ? [line("Reviewed", ref(p)) + (VERDICT[last.state] ? ` (${VERDICT[last.state]})` : "")]
-      : [];
+    const verdict = last && VERDICT[last.state] ? ` (${VERDICT[last.state]})` : "";
+    return last ? [{ text: line("Reviewed", ref(p)) + verdict }] : [];
   });
   return {
     done: [
-      ...(include.includes("merged") ? merged.map((p) => line("Merged", ref(p))) : []),
-      ...(include.includes("opened")
-        ? opened.map((p) => withStatus(line("Opened", ref(p)), p))
-        : []),
+      ...(include.includes("merged") ? merged.map((p) => pr(line("Merged", ref(p)), p)) : []),
+      ...(include.includes("opened") ? opened.map((p) => pr(line("Opened", ref(p)), p)) : []),
       ...(include.includes("reviewed") ? reviewed : []),
     ],
-    now: include.includes("open") ? capped(open.map((p) => withStatus(clip(ref(p), 60), p))) : [],
+    now: include.includes("open") ? open.map((p) => pr(clip(ref(p), 60), p)) : [],
   };
 }
 
 type Started = { id: string; title: string; state: string };
 
 /** Status changes, then in-progress issues not already among them. */
-function issueReport(moved: [string, string][], started: Started[], include: Activity[]): Report {
-  const ids = new Set(include.includes("issues") ? moved.map(([id]) => id) : []);
+function issueReport(moved: Line[], started: Started[], include: Activity[]): Report {
+  const ids = new Set(include.includes("issues") ? moved.map((l) => l.id) : []);
   return {
-    done: include.includes("issues") ? moved.map(([, l]) => l) : [],
+    done: include.includes("issues") ? moved : [],
     now: include.includes("in_progress")
-      ? capped(
-          started.filter((i) => !ids.has(i.id)).map((i) => `${line(i.id, i.title)} (${i.state})`),
-        )
+      ? started
+          .filter((i) => !ids.has(i.id))
+          .map((i) => ({ text: `${line(i.id, i.title)} (${i.state})`, id: i.id, tag: i.state }))
       : [],
   };
 }
+
+/** A ticket whose status changed in the window, with where it ended up. */
+const moveLine = (id: string, title: string, to: string): Line => ({
+  text: `${line(id, title)} → ${to}`,
+  id,
+  tag: `→ ${to}`,
+});
 
 export type LinearIssue = {
   identifier: string;
@@ -189,13 +228,13 @@ const LINEAR = `query ($since: DateTimeOrDuration!) {
 }`;
 
 /** Each issue whose status changed in the window, with where it ended up, keyed by identifier. */
-export function linearMoves(issues: LinearIssue[], from: Date, to: Date): [string, string][] {
+export function linearMoves(issues: LinearIssue[], from: Date, to: Date): Line[] {
   return issues.flatMap((i) => {
     const moves = i.history.nodes
       .filter((h) => h.toState && within(h.createdAt, from, to))
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     const last = moves.at(-1)?.toState?.name;
-    return last ? [[i.identifier, `${line(i.identifier, i.title)} → ${last}`]] : [];
+    return last ? [moveLine(i.identifier, i.title, last)] : [];
   });
 }
 
@@ -208,14 +247,14 @@ export type JiraIssue = {
 };
 
 /** Each issue whose status changed in the window, with where it ended up, keyed by issue key. */
-export function jiraMoves(issues: JiraIssue[], from: Date, to: Date): [string, string][] {
+export function jiraMoves(issues: JiraIssue[], from: Date, to: Date): Line[] {
   return issues.flatMap((i) => {
     const moves = (i.changelog?.histories ?? [])
       .filter((h) => within(h.created, from, to))
       .sort((a, b) => Date.parse(a.created) - Date.parse(b.created))
       .flatMap((h) => h.items.filter((it) => it.field === "status" && it.toString));
     const last = moves.at(-1)?.toString;
-    return last ? [[i.key, `${line(i.key, i.fields.summary)} → ${last}`]] : [];
+    return last ? [moveLine(i.key, i.fields.summary, last)] : [];
   });
 }
 
@@ -321,8 +360,10 @@ async function collect(cfg: Config, from: Date, to: Date, env: Env) {
   });
   return {
     tasks: tasks.length,
-    done: reports.flatMap((r) => r.done),
-    now: reports.flatMap((r) => r.now),
+    ...consolidate(
+      reports.flatMap((r) => r.done),
+      reports.flatMap((r) => r.now),
+    ),
     failed,
   };
 }
