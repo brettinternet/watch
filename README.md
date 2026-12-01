@@ -59,7 +59,7 @@ Each clone is configured separately:
 
 4. Run `task setup:tell` to route this clone's notifications to Pushover in `.git/tell.yaml`.
 5. Run `task triage -- --dry-run` to preview a run without notifying, running actions, or recording anything. The first run against a large workspace is slow while the user and channel caches sync.
-6. Run `noon enable` to schedule triage, the weekday [`agenda`](#daily-agenda), and the hourly `update` job, which fast-forwards this checkout, installs dependencies, and notifies when `noon.yaml` changed and needs `noon enable` again. Both jobs notify once when they start failing. The Noon service's `PATH` must include `mise`, the agent CLI, and `gh`.
+6. Run `noon enable` to schedule triage, the weekday [`agenda`](#daily-agenda) and [`standup`](#daily-standup), and the hourly `update` job, which fast-forwards this checkout, installs dependencies, and notifies when `noon.yaml` changed and needs `noon enable` again. Both jobs notify once when they start failing. The Noon service's `PATH` must include `mise`, the agent CLI, and `gh`.
 
 ## Sources
 
@@ -137,14 +137,14 @@ It is a best-effort devtool for macOS and may need updating when Slack changes i
 
 All of these are gitignored or live in `.git`.
 
-| File                | Purpose                                                                                                                                                               |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.env.local`        | Secrets                                                                                                                                                               |
-| `triage.local.yaml` | Sources, LLM, and actions. Scaffolded from [`triage.example.yaml`](triage.example.yaml); deep-merges over [`triage.yaml`](triage.yaml), lists replace.                |
-| `triage.local.md`   | Extra instructions appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own                                                            |
-| `.noon.vars`        | `TRIAGE_SCHEDULE` (default `*/15 * * * *`), `TRIAGE_TIMEOUT` (default `10m`), `AGENDA_SCHEDULE` (default `30 7 * * 1-5`), and `UPDATE_SCHEDULE` (default `0 * * * *`) |
-| `.git/tell.yaml`    | Notification routing                                                                                                                                                  |
-| `.git/noon.yaml`    | Private Noon jobs                                                                                                                                                     |
+| File                | Purpose                                                                                                                                                                                                                      |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.env.local`        | Secrets                                                                                                                                                                                                                      |
+| `triage.local.yaml` | Sources, LLM, and actions. Scaffolded from [`triage.example.yaml`](triage.example.yaml); deep-merges over [`triage.yaml`](triage.yaml), lists replace.                                                                       |
+| `triage.local.md`   | Extra instructions appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own                                                                                                                   |
+| `.noon.vars`        | `TRIAGE_SCHEDULE` (default `*/15 * * * *`), `TRIAGE_TIMEOUT` (default `10m`), `AGENDA_SCHEDULE` and `STANDUP_SCHEDULE` (default `30 7 * * 1-5`; set both to keep them together), and `UPDATE_SCHEDULE` (default `0 * * * *`) |
+| `.git/tell.yaml`    | Notification routing                                                                                                                                                                                                         |
+| `.git/noon.yaml`    | Private Noon jobs                                                                                                                                                                                                            |
 
 ## How a run works
 
@@ -276,6 +276,17 @@ A message can steer the agent into posting what it read, such as repository code
 ## Daily agenda
 
 The `agenda` job sends one quiet notification listing today's meetings from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) app's Home tab, in the first Slack source where the app is installed. It opens the tab through Slack's web API with that source's desktop `xoxc`/`xoxd` session, as the client does, waits for the app to publish today's view, and reads the events from its blocks; no LLM is involved. It exits 78 when there are no meetings or today is not a work day under `work_hours`, including `off` dates. Open the app's Home tab once in Slack before the first run. Preview with `task agenda -- --dry-run`.
+
+## Daily standup
+
+The `standup` job sends one quiet notification, at the same time as the agenda, listing what you did on the previous work day: your PRs opened and merged and others' PRs you reviewed in the `github` sources' repos, and the status changes on Linear and Jira issues assigned to you. On Monday, or after days `off`, it covers everything since the start of the last work day. No LLM is involved. It exits 78 when there is nothing to report, no `github`, `linear`, or `jira` source, or today is not a work day. A source that fails is named in the notification and the run exits 1. Preview with `task standup -- --dry-run`.
+
+```yaml
+# triage.local.yaml
+standup:
+    sources: [github/acme, linear/acme] # default: every github, linear, and jira source
+    include: [opened, merged, reviewed, issues] # default: all
+```
 
 ## Agent sessions
 

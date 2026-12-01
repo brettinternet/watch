@@ -26,6 +26,18 @@ jobs:
     run: [./scripts/agenda]
     on_failure: [./scripts/on-failure]
 
+  standup:
+    description: >
+      Notify the previous work day's PRs opened, merged, and reviewed and issue status changes,
+      alongside the agenda. Noop (78) means nothing to report, no github, linear, or jira source,
+      or not a work day. A missed run catches up once on wake.
+    schedule: "${STANDUP_SCHEDULE:-30 7 * * 1-5}"
+    timeout: 5m
+    overlap: skip
+    noop_exit_code: 78
+    run: [./scripts/standup]
+    on_failure: [./scripts/on-failure]
+
   update:
     description: >
       Fast-forward this checkout to its upstream and install dependencies.

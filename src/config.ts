@@ -168,6 +168,10 @@ export const KINDS = [
   "feed",
 ] as const;
 
+/** Source kinds and activity the morning standup reports; see src/standup.ts. */
+export const STANDUP_KINDS = ["github", "linear", "jira"] as const;
+export const STANDUP_ACTIVITY = ["opened", "merged", "reviewed", "issues"] as const;
+
 /** What watch itself can do with an item; see `runBuiltins`. */
 export const BUILTINS = ["mark_read", "dismiss", "snooze"] as const;
 
@@ -297,6 +301,18 @@ export const Config = z
       })
       .strict()
       .prefault({}),
+    // Morning summary of the previous work day's PRs and issue status changes
+    standup: z
+      .object({
+        // kind/name of github, linear, and jira sources to report; default all of them
+        sources: z.array(z.string()).min(1).optional(),
+        include: z
+          .array(z.enum(STANDUP_ACTIVITY))
+          .min(1)
+          .default([...STANDUP_ACTIVITY]),
+      })
+      .strict()
+      .prefault({}),
   })
   .strict();
 export type Config = z.infer<typeof Config>;
@@ -396,6 +412,13 @@ export function loadConfig(root: string): Config {
       if (!sourceIds(parsed.data).includes(s))
         throw new Error(`actions.${name}: unknown source ${s}; use kind/name, e.g. slack/acme`);
     }
+  }
+  for (const s of parsed.data.standup.sources ?? []) {
+    const kind = s.split("/")[0] as (typeof STANDUP_KINDS)[number];
+    if (!STANDUP_KINDS.includes(kind) || !sourceIds(parsed.data).includes(s))
+      throw new Error(
+        `standup.sources: unknown source ${s}; use a github, linear, or jira kind/name`,
+      );
   }
   return parsed.data;
 }

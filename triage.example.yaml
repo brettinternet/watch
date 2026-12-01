@@ -58,3 +58,7 @@ sources:
 #   again: 12h
 #   reminders: 2
 #   digest: "0 9 * * 1-5" # or false
+# Weekday-morning standup of the previous work day; default: every github, linear, and jira source.
+# standup:
+#   sources: [github/acme, linear/acme]
+#   include: [opened, merged, reviewed, issues]
