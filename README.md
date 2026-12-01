@@ -91,7 +91,7 @@ Linear and Jira keep only what a teammate asked of you, so tracker traffic that 
 A `mail` source reads your inbox through one of two clients, so each host watches whichever mail it already has signed in. No credentials are stored for either; both read what you're already logged into.
 
 - `client: apple` reads Mail.app's unified inbox (all accounts) locally through `scripts/mail-apple`, a read-only JXA script, the way `scripts/reminders` drives Reminders. The sender's address becomes the signal's email, so `vips` match. The first run may prompt once for Mail automation access.
-- `client: outlook` reads the inbox rendered in a Chrome already signed in to Outlook on the web. It finds the tab whose URL starts with `url` over the DevTools protocol at `cdp` and reads the visible rows, so it handles no credentials; when that tab isn't open it collects nothing. Start Chrome with the endpoint exposed and keep Outlook open there:
+- `client: outlook` reads the inbox rendered in a Chrome already signed in to Outlook on the web. It finds the open Outlook tab (the configured `url`, or any Outlook web host — `outlook.office.com` redirects to `outlook.cloud.microsoft` once signed in) over the DevTools protocol at `cdp` and reads the visible rows, so it handles no credentials; when that tab isn't open it collects nothing. Start Chrome with the endpoint exposed and keep Outlook open there:
 
     ```sh
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \

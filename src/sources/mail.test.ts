@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   type AppleRow,
   appleToSignals,
+  isOutlookTab,
   type OutlookRow,
   parseOutlookTime,
   parseSender,
@@ -44,6 +45,16 @@ test("appleToSignals keeps the address as email and drops undated rows", () => {
       text: "Can you review?",
     },
   ]);
+});
+
+test("isOutlookTab matches the configured URL and the migrated cloud.microsoft host", () => {
+  const cfg = "https://outlook.office.com/mail/";
+  expect(isOutlookTab("https://outlook.office.com/mail/0/inbox", cfg)).toBe(true);
+  // Signed-in tabs now redirect here; must match even though the prefix differs.
+  expect(isOutlookTab("https://outlook.cloud.microsoft/mail/", cfg)).toBe(true);
+  expect(isOutlookTab("https://outlook.office365.com/mail/0", cfg)).toBe(true);
+  expect(isOutlookTab("https://login.microsoftonline.com/", cfg)).toBe(false);
+  expect(isOutlookTab("https://outlook.cloud.microsoft/calendar/", cfg)).toBe(false);
 });
 
 test("parseOutlookTime resolves clock, weekday, and absolute labels", () => {

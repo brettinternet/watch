@@ -161,19 +161,41 @@ export function rowsToSignals(name: string, rows: OutlookRow[], now: number): Si
 
 type Target = { type: string; url: string; webSocketDebuggerUrl?: string };
 
-/** Evaluates `expression` in the first page target whose URL starts with `urlPrefix`, or undefined
- * for any reason it can't — Chrome down, tab closed, timeout, or an eval error. The source is only
- * read when Outlook is already open, so unavailability is expected and never fails the run. */
-async function evaluate(cdp: string, urlPrefix: string, expression: string): Promise<unknown> {
+// Microsoft is migrating Outlook on the web from outlook.office.com to outlook.cloud.microsoft; a
+// signed-in tab lands on either, so match the known mail hosts as well as the configured URL.
+const OUTLOOK_HOSTS = new Set([
+  "outlook.office.com",
+  "outlook.office365.com",
+  "outlook.live.com",
+  "outlook.cloud.microsoft",
+]);
+
+/** Whether a tab URL is the Outlook mail app: the configured URL, or any known Outlook mail host. */
+export function isOutlookTab(url: string, configured: string): boolean {
+  if (url.startsWith(configured)) return true;
+  try {
+    const u = new URL(url);
+    return OUTLOOK_HOSTS.has(u.host) && u.pathname.startsWith("/mail");
+  } catch {
+    return false;
+  }
+}
+
+/** Evaluates `expression` in the first page target `matches` accepts, or undefined for any reason it
+ * can't — Chrome down, tab closed, timeout, or an eval error. The source is only read when Outlook
+ * is already open, so unavailability is expected and never fails the run. */
+async function evaluate(
+  cdp: string,
+  matches: (url: string) => boolean,
+  expression: string,
+): Promise<unknown> {
   let targets: Target[];
   try {
     targets = await fetchJson<Target[]>(`${cdp}/json`);
   } catch {
     return undefined;
   }
-  const page = targets.find(
-    (t) => t.type === "page" && t.url.startsWith(urlPrefix) && t.webSocketDebuggerUrl,
-  );
+  const page = targets.find((t) => t.type === "page" && matches(t.url) && t.webSocketDebuggerUrl);
   if (!page?.webSocketDebuggerUrl) return undefined;
   return await new Promise((resolve) => {
     const ws = new WebSocket(page.webSocketDebuggerUrl!);
@@ -211,7 +233,7 @@ async function collectOutlook(
 ): Promise<Signal[]> {
   const value = await evaluate(
     source.cdp,
-    source.url,
+    (u) => isOutlookTab(u, source.url),
     reader(source.max_messages, source.unread_only),
   );
   if (!Array.isArray(value)) return [];

@@ -129,7 +129,7 @@ export type AppleMailSource = z.infer<typeof AppleMailSource>;
 const OutlookMailSource = z
   .object({
     client: z.literal("outlook"),
-    url: z.url().default("https://outlook.office.com/mail/"), // the signed-in tab to read
+    url: z.url().default("https://outlook.cloud.microsoft/mail/"), // the signed-in tab to read
     cdp: z.url().default("http://127.0.0.1:9222"), // Chrome DevTools endpoint
     ...MailCommon,
   })
