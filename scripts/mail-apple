@@ -1,0 +1,42 @@
+#!/usr/bin/osascript -l JavaScript
+// Reads recent Mail.app inbox messages (all accounts) for watch's `mail` source (client: apple).
+// Prints a JSON array of { id, subject, sender, date, unread }. Read-only.
+// Usage: scripts/mail-apple [--unread-only] [--limit N]
+// Bulk property reads (one Apple event each) keep it fast; any failure exits nonzero so watch
+// changes nothing.
+ObjC.import("Foundation");
+
+function run(argv) {
+  let unreadOnly = false;
+  let limit = 30;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--unread-only") unreadOnly = true;
+    else if (argv[i] === "--limit") limit = parseInt(argv[++i], 10) || limit;
+  }
+  const Mail = Application("Mail");
+  const inbox = Mail.inbox; // the unified inbox across every account
+  const sel = unreadOnly ? inbox.messages.whose({ readStatus: false }) : inbox.messages;
+
+  let ids, subjects, senders, dates, reads;
+  try {
+    ids = sel.messageId();
+    subjects = sel.subject();
+    senders = sel.sender();
+    dates = sel.dateReceived();
+    reads = sel.readStatus();
+  } catch (e) {
+    return "[]"; // no inbox or no matching messages
+  }
+
+  const rows = ids
+    .map((id, i) => ({
+      id: String(id),
+      subject: subjects[i] || "",
+      sender: senders[i] || "",
+      date: dates[i] ? dates[i].toISOString() : null,
+      unread: !reads[i],
+    }))
+    .filter((r) => r.date);
+  rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  return JSON.stringify(rows.slice(0, limit));
+}

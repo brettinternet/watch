@@ -159,6 +159,26 @@ if (usesGh) {
   else report("fail", "gh", gh.out.split("\n")[0] ?? `exit ${gh.code}`);
 }
 
+// Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.
+for (const [name, s] of Object.entries(sources?.mail ?? {})) {
+  const label = `mail/${name}`;
+  if (s.client === "apple") {
+    report("ok", label, "apple · reads Mail.app inboxes");
+    continue;
+  }
+  try {
+    const res = await fetch(`${s.cdp}/json/version`, { signal: AbortSignal.timeout(3_000) });
+    if (res.ok) report("ok", label, `outlook · DevTools at ${s.cdp}`);
+    else report("warn", label, `outlook · ${s.cdp} HTTP ${res.status}`);
+  } catch {
+    report(
+      "warn",
+      label,
+      `outlook · ${s.cdp} not reachable; start Chrome with --remote-debugging-port and open ${s.url}`,
+    );
+  }
+}
+
 // VIPs and priority channels, checked against the Slack caches the last run synced
 const slackCache = (name: string) => join(root, ".state", "slack", name);
 const slackNames = Object.keys(sources?.slack ?? {});

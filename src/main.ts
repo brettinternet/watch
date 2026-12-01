@@ -52,6 +52,7 @@ import { collectHackernews } from "./sources/hackernews";
 import { collectJira } from "./sources/jira";
 import { collectKev } from "./sources/kev";
 import { collectLinear } from "./sources/linear";
+import { collectMail } from "./sources/mail";
 import { collectSlack, myReactions, openServer, type SlackServer } from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
@@ -198,7 +199,7 @@ async function run(
   let result: Triage | undefined;
   let checked = new Map<string, string[]>();
   let collectFailed = false;
-  const { slack, github, linear, jira, weather, traffic, hackernews, feed } = cfg.sources;
+  const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
   const { earthquake, airquality, dependabot, kev } = cfg.sources;
   const collectors: [string, (ctx: CollectCtx) => Promise<Signal[]>][] = [
     ...Object.entries(slack).map(([name, source]) => [
@@ -220,6 +221,10 @@ async function run(
     ...Object.entries(jira).map(([name, source]) => [
       `jira/${name}`,
       (ctx: CollectCtx) => collectJira(name, source, ctx),
+    ]),
+    ...Object.entries(mail).map(([name, source]) => [
+      `mail/${name}`,
+      (ctx: CollectCtx) => collectMail(name, source, ctx),
     ]),
     ...Object.entries(weather).map(([name, source]) => [
       `weather/${name}`,

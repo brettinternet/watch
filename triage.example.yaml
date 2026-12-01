@@ -14,6 +14,10 @@ sources:
   #   acme: {} # LINEAR_ACME_API_KEY
   # jira:
   #   acme: { url: https://acme.atlassian.net } # JIRA_ACME_EMAIL, JIRA_ACME_API_TOKEN
+  # mail:
+  #   personal: { client: apple } # Mail.app's inboxes (all accounts), read locally
+  #   work: { client: outlook } # inbox open in a Chrome signed in to Outlook on the web
+  #   # work: { client: outlook, url: https://outlook.office.com/mail/, cdp: http://127.0.0.1:9222 }
   hackernews:
     top: { min_points: 1000 }
   feed:

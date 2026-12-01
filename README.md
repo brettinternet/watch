@@ -71,6 +71,7 @@ Sources are grouped by kind, then keyed by a name such as the workspace's. The n
 | `github`     | `repos: [owner/repo, …]`, `author` (default `@me`), `events` (`merged`, `ready`, `review`; default `[merged]`)                                                                                                                                     | PRs merged within `max_age`, open PRs whose required checks and reviews all pass, and PRs requesting your review directly, via `gh` |
 | `linear`     | none                                                                                                                                                                                                                                               | unread inbox assignments, mentions, and comments                                                                                    |
 | `jira`       | `url` (Jira Cloud site)                                                                                                                                                                                                                            | comments and assignments on issues you follow                                                                                       |
+| `mail`       | `client` (`apple` or `outlook`), `unread_only` (default true), `max_messages` (default 30); `outlook` also takes `url` (signed-in tab) and `cdp` (DevTools endpoint)                                                                               | inbox messages: `apple` from Mail.app's accounts locally, `outlook` from the inbox open in a signed-in Chrome                       |
 | `weather`    | `lat`, `lon`                                                                                                                                                                                                                                       | NWS warnings at that point that are severe or extreme, observed or likely, and happening now or expected (US only)                  |
 | `traffic`    | `url` (a 511 site with the IBI developer API), `areas: [{ lat, lon, km }]` (`km` default 10)                                                                                                                                                       | crashes, incidents, and closures that have started, block every lane or are rated Major, and touch an area; no roadwork             |
 | `earthquake` | `lat`, `lon`, `km` (default 150), `min_magnitude` (default 4)                                                                                                                                                                                      | USGS earthquakes within `km`                                                                                                        |
@@ -86,6 +87,18 @@ Linear and Jira keep only what a teammate asked of you, so tracker traffic that 
 
 - `linear` reads your [inbox](https://linear.app/docs/inbox) and keeps unread, unsnoozed notifications in the assignments, mentions, and comments categories. It drops any caused by an integration, bot, or synced external user, so GitHub PR, review, and status events and synced GitHub or Slack comments never reach triage.
 - `jira` searches issues updated since the last run that you're assigned, reported, or watch. It keeps comments that mention you or land on an issue you're assigned or reported, plus assignments to you. App users (Automation, GitHub for Jira) and your own activity are dropped. Mentions on issues you don't watch are missed, since Jira has no public notifications API.
+
+A `mail` source reads your inbox through one of two clients, so each host watches whichever mail it already has signed in. No credentials are stored for either; both read what you're already logged into.
+
+- `client: apple` reads Mail.app's unified inbox (all accounts) locally through `scripts/mail-apple`, a read-only JXA script, the way `scripts/reminders` drives Reminders. The sender's address becomes the signal's email, so `vips` match. The first run may prompt once for Mail automation access.
+- `client: outlook` reads the inbox rendered in a Chrome already signed in to Outlook on the web. It finds the tab whose URL starts with `url` over the DevTools protocol at `cdp` and reads the visible rows, so it handles no credentials; when that tab isn't open it collects nothing. Start Chrome with the endpoint exposed and keep Outlook open there:
+
+    ```sh
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      --remote-debugging-port=9222 --user-data-dir="$HOME/.watch-chrome"
+    ```
+
+    Because it reads the on-screen list, the Outlook client has limits the others don't: it sees only rows currently rendered (roughly the visible inbox, capped at `max_messages`), it can't read the sender's address so `vips` can't match it, and it depends on Outlook's DOM, so a web redesign can require tuning the reader in `src/sources/mail.ts`. Message times come from the row labels; one that can't be parsed falls back to the collection time and may notify twice. It won't run unattended unless that Chrome stays open and signed in.
 
 ### Instructions and schedules
 

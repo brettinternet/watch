@@ -117,6 +117,27 @@ export type HackernewsSource = z.infer<typeof HackernewsSource>;
 const FeedSource = z.object({ url: z.url(), ...Common }).strict(); // RSS or Atom
 export type FeedSource = z.infer<typeof FeedSource>;
 
+// Email in a mailbox. `apple` reads Mail.app's inboxes locally; `outlook` reads the inbox
+// rendered in a Chrome already signed in to Outlook on the web, over its DevTools protocol.
+const MailCommon = {
+  unread_only: z.boolean().default(true), // only unread mail; bounds how much is read each run
+  max_messages: z.number().int().positive().default(30),
+  ...Common,
+};
+const AppleMailSource = z.object({ client: z.literal("apple"), ...MailCommon }).strict();
+export type AppleMailSource = z.infer<typeof AppleMailSource>;
+const OutlookMailSource = z
+  .object({
+    client: z.literal("outlook"),
+    url: z.url().default("https://outlook.office.com/mail/"), // the signed-in tab to read
+    cdp: z.url().default("http://127.0.0.1:9222"), // Chrome DevTools endpoint
+    ...MailCommon,
+  })
+  .strict();
+export type OutlookMailSource = z.infer<typeof OutlookMailSource>;
+const MailSource = z.discriminatedUnion("client", [AppleMailSource, OutlookMailSource]);
+export type MailSource = z.infer<typeof MailSource>;
+
 const TrafficSource = z
   .object({
     url: z.url(), // 511 site with the IBI developer API (/api/v2/get/event)
@@ -158,6 +179,7 @@ export const KINDS = [
   "github",
   "linear",
   "jira",
+  "mail",
   "weather",
   "traffic",
   "earthquake",
@@ -273,6 +295,7 @@ export const Config = z
         github: byName(GithubSource),
         linear: byName(LinearSource),
         jira: byName(JiraSource),
+        mail: byName(MailSource),
         weather: byName(WeatherSource),
         traffic: byName(TrafficSource),
         earthquake: byName(EarthquakeSource),
