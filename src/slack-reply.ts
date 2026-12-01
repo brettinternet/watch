@@ -25,13 +25,16 @@ import {
 
 const primary = process.argv[2]!;
 const stateDir = join(primary, ".state");
+// Unset outside a Noon action, as in a session started by hand in the receiving repository,
+// where the server offers no tools instead of failing.
 const event = process.env.NOON_EVENT_FILE;
-if (!event) throw new Error("NOON_EVENT_FILE is unset; run from a Noon job a triage action queued");
-const { key } = JSON.parse(readFileSync(event, "utf8")) as { key?: string };
+const { key } = event ? (JSON.parse(readFileSync(event, "utf8")) as { key?: string }) : {};
 const record = key ? readState<Replies>(join(stateDir, "replies.json"))[key] : undefined;
-if (!record) throw new Error(`no record of triage item ${key ?? "(no key)"}; did its action run?`);
-const { targets } = record;
-const keys = new Set(record.keys);
+if (event && !record) {
+  throw new Error(`no record of triage item ${key ?? "(no key)"}; did its action run?`);
+}
+const targets = record?.targets ?? [];
+const keys = new Set(record?.keys);
 
 // One server per workspace, started on first use and limited to the item's channels; the
 // thread and message are fixed here, which slack-mcp-server can't enforce.
@@ -130,76 +133,81 @@ const message = z
   .optional()
   .describe("Signal key from the triage item; optional when the item has one Slack thread");
 const server = new McpServer({ name: "slack-reply", version: "1" });
-server.registerTool(
-  "read_thread",
-  {
-    description: "Read the Slack thread of a message from the triage item, up to 100 messages.",
-    inputSchema: { message },
-  },
-  ({ message }) =>
-    onMessage(message, (t) =>
-      mcp(t, "conversations_replies", { thread_ts: t.thread, limit: "100" }),
-    ),
-);
-server.registerTool(
-  "reply",
-  {
-    description: "Post a reply as me in the Slack thread of a message from the triage item.",
-    inputSchema: { text: z.string().min(1).describe("Message text (Markdown)"), message },
-  },
-  ({ text, message }) =>
-    onMessage(message, (t) => mcp(t, "conversations_add_message", { thread_ts: t.thread, text })),
-);
-server.registerTool(
-  "react",
-  {
-    description:
-      "Add an emoji reaction as me to a message from the triage item, or its thread's root.",
-    inputSchema: {
-      emoji: z.string().min(1).describe("Emoji name, e.g. eyes"),
-      message,
-      thread: z.boolean().optional().describe("React to the message's thread root instead"),
+if (record) {
+  server.registerTool(
+    "read_thread",
+    {
+      description: "Read the Slack thread of a message from the triage item, up to 100 messages.",
+      inputSchema: { message },
     },
-  },
-  ({ emoji, message, thread }) =>
-    onMessage(message, (t) =>
-      mcp(t, "reactions_add", { timestamp: thread ? t.thread : t.ts, emoji }),
-    ),
-);
-server.registerTool(
-  "mark_read",
-  {
-    description:
-      "Mark a message from the triage item read: a channel message with everything before it in its channel, a thread reply with its whole thread.",
-    inputSchema: { message },
-  },
-  ({ message }) => onMessage(message, markRead),
-);
-server.registerTool(
-  "save",
-  {
-    description:
-      "Save a message from the triage item to my Slack saved items, optionally due later.",
-    inputSchema: {
-      message,
-      remind_in: z.string().optional().describe("Due after this long, e.g. 2h or 1d"),
+    ({ message }) =>
+      onMessage(message, (t) =>
+        mcp(t, "conversations_replies", { thread_ts: t.thread, limit: "100" }),
+      ),
+  );
+  server.registerTool(
+    "reply",
+    {
+      description: "Post a reply as me in the Slack thread of a message from the triage item.",
+      inputSchema: { text: z.string().min(1).describe("Message text (Markdown)"), message },
     },
-  },
-  ({ message, remind_in }) => onMessage(message, (t) => save(t, remind_in)),
-);
-server.registerTool(
-  "dismiss",
-  { description: "Close the triage item's follow-ups so they stop reminding me.", inputSchema: {} },
-  () => run(async () => settleFollowups()),
-);
-server.registerTool(
-  "snooze",
-  {
-    description: "Hold off the triage item's follow-up reminders for a while.",
-    inputSchema: { for: z.string().describe("How long, e.g. 4h or 2d") },
-  },
-  ({ for: d }) => run(async () => settleFollowups(Date.now() + duration(d))),
-);
+    ({ text, message }) =>
+      onMessage(message, (t) => mcp(t, "conversations_add_message", { thread_ts: t.thread, text })),
+  );
+  server.registerTool(
+    "react",
+    {
+      description:
+        "Add an emoji reaction as me to a message from the triage item, or its thread's root.",
+      inputSchema: {
+        emoji: z.string().min(1).describe("Emoji name, e.g. eyes"),
+        message,
+        thread: z.boolean().optional().describe("React to the message's thread root instead"),
+      },
+    },
+    ({ emoji, message, thread }) =>
+      onMessage(message, (t) =>
+        mcp(t, "reactions_add", { timestamp: thread ? t.thread : t.ts, emoji }),
+      ),
+  );
+  server.registerTool(
+    "mark_read",
+    {
+      description:
+        "Mark a message from the triage item read: a channel message with everything before it in its channel, a thread reply with its whole thread.",
+      inputSchema: { message },
+    },
+    ({ message }) => onMessage(message, markRead),
+  );
+  server.registerTool(
+    "save",
+    {
+      description:
+        "Save a message from the triage item to my Slack saved items, optionally due later.",
+      inputSchema: {
+        message,
+        remind_in: z.string().optional().describe("Due after this long, e.g. 2h or 1d"),
+      },
+    },
+    ({ message, remind_in }) => onMessage(message, (t) => save(t, remind_in)),
+  );
+  server.registerTool(
+    "dismiss",
+    {
+      description: "Close the triage item's follow-ups so they stop reminding me.",
+      inputSchema: {},
+    },
+    () => run(async () => settleFollowups()),
+  );
+  server.registerTool(
+    "snooze",
+    {
+      description: "Hold off the triage item's follow-up reminders for a while.",
+      inputSchema: { for: z.string().describe("How long, e.g. 4h or 2d") },
+    },
+    ({ for: d }) => run(async () => settleFollowups(Date.now() + duration(d))),
+  );
+}
 server.server.onclose = () => {
   for (const c of clients.values()) c.then((x) => x.close()).catch(() => {});
 };
