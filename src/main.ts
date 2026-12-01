@@ -315,12 +315,18 @@ async function run(
   const ledgerFile = ledgerPath(root);
   const ledgerBefore = readState<Followups>(ledgerFile);
   const prs = new Map<string, PrOutcome>();
-  // My reactions answer Slack asks; reading them needs the desktop session's web API.
-  const reacted = new Map<string, Set<string>>();
+  // My reactions on Slack asks and their thread roots answer them; reading them needs the
+  // desktop session's web API.
+  const reacted = new Map<string, Map<string, string[]>>();
   const asked = Map.groupBy(
-    Object.values(ledgerBefore).flatMap((l) =>
-      l.closed ? [] : l.anchors.filter((a) => a.kind === "slack"),
-    ),
+    [
+      ...new Map(
+        Object.values(ledgerBefore)
+          .flatMap((l) => (l.closed ? [] : l.anchors.filter((a) => a.kind === "slack")))
+          .flatMap((a) => [a, ...(a.thread ? [{ ...a, ts: a.thread }] : [])])
+          .map((a) => [`${a.source}:${a.channel}:${a.ts}`, a]),
+      ).values(),
+    ],
     (a) => a.source,
   );
   await Promise.all([
@@ -350,10 +356,7 @@ async function run(
       [...servers].map(([name, server]) => {
         const { max_channels, max_messages_per_channel } = cfg.sources.slack[name]!;
         const caps = { maxChannels: max_channels, maxMessages: max_messages_per_channel };
-        return [
-          name,
-          { mine: server.me.mine, reacted: reacted.get(name) ?? new Set<string>(), ...caps },
-        ];
+        return [name, { mine: server.me.mine, reacted: reacted.get(name) ?? new Map(), ...caps }];
       }),
     ),
     prs,

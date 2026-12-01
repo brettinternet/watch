@@ -344,7 +344,8 @@ export async function slackContext(
 }
 
 /**
- * Which of these messages I reacted to, as `channel:ts`, so a reaction can answer a follow-up.
+ * My emoji on each of these messages I reacted to, by `channel:ts`, so a reaction can answer a
+ * follow-up.
  * Reaction rows from the server carry counts, not who reacted, so this asks Slack's web API.
  * Desktop session tokens can't call reactions.list, so each message is read with reactions.get.
  */
@@ -353,13 +354,13 @@ export async function myReactions(
   server: SlackServer,
   env: Record<string, string | undefined>,
   messages: { channel: string; ts: string }[],
-): Promise<Set<string>> {
-  const out = new Set<string>();
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
   if (!server.me.id) return out;
   const api = webApi(name, env);
   const ids = new Map(server.channels.map((c) => [c.name, c.id]));
   for (const { channel, ts } of messages) {
-    let res: { message?: { reactions?: { users?: string[] }[] } };
+    let res: { message?: { reactions?: { name: string; users?: string[] }[] } };
     try {
       res = await api("reactions.get", {
         channel: ids.get(channel) ?? channel,
@@ -371,8 +372,12 @@ export async function myReactions(
       if (/message_not_found|channel_not_found/.test(String(e))) continue;
       throw e;
     }
-    if (res.message?.reactions?.some((r) => r.users?.includes(server.me.id)))
-      out.add(`${channel}:${ts}`);
+    const mine = (res.message?.reactions ?? []).filter((r) => r.users?.includes(server.me.id));
+    if (mine.length)
+      out.set(
+        `${channel}:${ts}`,
+        mine.map((r) => r.name),
+      );
   }
   return out;
 }

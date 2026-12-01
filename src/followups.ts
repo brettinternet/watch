@@ -50,8 +50,8 @@ export type Evidence = {
     string,
     {
       mine: Mine[];
-      /** `channel:ts` of messages I reacted to, which counts as answering them. */
-      reacted: Set<string>;
+      /** `channel:ts` of messages I reacted to → my emoji there. */
+      reacted: Map<string, string[]>;
       maxChannels: number;
       maxMessages: number;
     }
@@ -217,8 +217,12 @@ export function status(a: Anchor, ev: Evidence): { state: State; reason?: string
           (m.thread === root || (dm && !a.thread && !m.thread)),
       );
       if (replied) return { state: "resolved", reason: "replied in Slack" };
+      // Any reaction on the ask answers it; on its thread's root, only a ✅ does, e.g. a deploy
+      // checked off on its commit message.
       if (slack.reacted.has(`${a.channel}:${a.ts}`))
         return { state: "resolved", reason: "reacted in Slack" };
+      if (a.thread && slack.reacted.get(`${a.channel}:${a.thread}`)?.includes("white_check_mark"))
+        return { state: "resolved", reason: "checked off in Slack" };
       const unreads = ev.signals.filter((s) => same(s) && s.stream !== THREAD_STREAM);
       if (unreads.some((s) => s.key === a.key)) return { state: "pending" };
       // The scan keeps only so many channels and messages, so a missing message is read only

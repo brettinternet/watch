@@ -40,13 +40,20 @@ const evidence = (
   mine: Mine[] | undefined,
   ran = ["slack/acme"],
   prs: Evidence["prs"] = new Map(),
-  reacted: string[] = [],
+  reacted: Record<string, string[]> = {},
 ): Evidence => ({
   ran: new Set(ran),
   signals,
   now,
   slack: new Map(
-    mine ? [["acme", { mine, reacted: new Set(reacted), maxChannels: 30, maxMessages: 10 }]] : [],
+    mine
+      ? [
+          [
+            "acme",
+            { mine, reacted: new Map(Object.entries(reacted)), maxChannels: 30, maxMessages: 10 },
+          ],
+        ]
+      : [],
   ),
   prs,
 });
@@ -145,10 +152,14 @@ test("a Slack ask closes on my later reply in its conversation, not an earlier o
 
   const answered = update(ledger, evidence(later, [], [reply(asked + 1000, ask.thread)]));
   expect(reason(answered)).toBe("replied in Slack");
-  // A reaction of mine on the ask answers it too, but not one on the thread's root.
-  const react = (m: string) => evidence(later, [], [], ["slack/acme"], new Map(), [m]);
-  expect(open(update(ledger, react(`#ops:${ask.thread}`)))).toHaveLength(1);
-  expect(reason(update(ledger, react(`#ops:${ask.ts}`)))).toBe("reacted in Slack");
+  // Any reaction of mine on the ask answers it too; on the thread's root, only a ✅ does.
+  const react = (m: string, emoji: string) =>
+    evidence(later, [], [], ["slack/acme"], new Map(), { [m]: [emoji] });
+  expect(open(update(ledger, react(`#ops:${ask.thread}`, "eyes")))).toHaveLength(1);
+  expect(reason(update(ledger, react(`#ops:${ask.ts}`, "eyes")))).toBe("reacted in Slack");
+  expect(reason(update(ledger, react(`#ops:${ask.thread}`, "white_check_mark")))).toBe(
+    "checked off in Slack",
+  );
 });
 
 test("a loop with one uncheckable anchor doesn't remind", () => {
