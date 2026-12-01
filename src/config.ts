@@ -170,7 +170,16 @@ export const KINDS = [
 
 /** Source kinds and activity the morning standup reports; see src/standup.ts. */
 export const STANDUP_KINDS = ["github", "linear", "jira"] as const;
-export const STANDUP_ACTIVITY = ["opened", "merged", "reviewed", "issues"] as const;
+// Previous work day: opened, merged, reviewed PRs and issue status changes. Now: my open PRs and
+// in-progress issues.
+export const STANDUP_ACTIVITY = [
+  "opened",
+  "merged",
+  "reviewed",
+  "issues",
+  "open",
+  "in_progress",
+] as const;
 
 /** What watch itself can do with an item; see `runBuiltins`. */
 export const BUILTINS = ["mark_read", "dismiss", "snooze"] as const;

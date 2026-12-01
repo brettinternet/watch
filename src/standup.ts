@@ -1,7 +1,7 @@
 /**
  * Morning standup: one quiet notification listing the previous work day's PRs opened, merged, and
- * reviewed in the configured GitHub repos, and status changes on Linear and Jira issues assigned to
- * me. Exit codes match main.ts: 0 notified, 78 (Noon noop) nothing to report or not a work day,
+ * reviewed in the configured GitHub repos and status changes on Linear and Jira issues assigned to
+ * me, then what's open now: my PRs with their status and my in-progress issues. Exit codes match main.ts: 0 notified, 78 (Noon noop) nothing to report or not a work day,
  * 1 failure, including a source that couldn't be read after notifying the rest.
  */
 import { resolve } from "node:path";
@@ -22,6 +22,14 @@ const within = (at: string | null | undefined, from: Date, to: Date) => {
   return ms >= from.getTime() && ms < to.getTime();
 };
 const line = (prefix: string, title: string) => `${prefix} ${clip(title, 60)}`;
+const NOW_MAX = 5;
+
+/** What one source reports: the previous work day's lines, and what's open now. */
+export type Report = { done: string[]; now: string[] };
+
+/** At most NOW_MAX lines, then how many more. */
+const capped = (lines: string[]) =>
+  lines.length > NOW_MAX ? [...lines.slice(0, NOW_MAX), `+${lines.length - NOW_MAX} more`] : lines;
 
 /** The previous work day's start through today's, so Monday also covers the weekend. */
 export function standupWindow(work: Config["work_hours"], now: Date): { from: Date; to: Date } {
@@ -38,7 +46,13 @@ export type StandupPr = {
   title: string;
   url: string;
   createdAt: string;
+  updatedAt: string;
   mergedAt: string | null;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  isDraft: boolean;
+  reviewDecision: string | null;
+  mergeStateStatus: string;
+  commits: { nodes: { commit: { statusCheckRollup: { state: string } | null } }[] };
   repository: { name: string };
   author: { login?: string } | null;
   reviews: {
@@ -51,7 +65,8 @@ const PRS = `query ($q: String!) {
   search(query: $q, type: ISSUE, first: 100) {
     nodes {
       ... on PullRequest {
-        number title url createdAt mergedAt
+        number title url createdAt updatedAt mergedAt state isDraft reviewDecision mergeStateStatus
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         repository { name }
         author { login }
         reviews(last: 50) { nodes { author { login } state submittedAt } }
@@ -60,14 +75,20 @@ const PRS = `query ($q: String!) {
   }
 }`;
 
-/** My PRs and PRs I reviewed in `repos`, updated since `from`. */
-async function githubPrs(repos: string[], from: Date, env: Env) {
-  const since = `${from.toISOString().slice(0, 19)}+00:00`;
+/** PRs in `repos` that `include` needs: mine and those I reviewed updated since `from`, and my
+ * open ones. */
+async function githubPrs(repos: string[], from: Date, include: Activity[], env: Env) {
+  const since = `updated:>=${from.toISOString().slice(0, 19)}+00:00`;
+  const searches = [
+    ...(include.includes("opened") || include.includes("merged") ? [`author:@me ${since}`] : []),
+    ...(include.includes("reviewed") ? [`reviewed-by:@me ${since}`] : []),
+    ...(include.includes("open") || include.includes("opened") ? ["author:@me is:open"] : []),
+  ];
   const prs = new Map<string, StandupPr>();
   let me = "";
   for (const repo of repos)
-    for (const who of ["author:@me", "reviewed-by:@me"]) {
-      const q = `repo:${repo} is:pr ${who} updated:>=${since}`;
+    for (const search of searches) {
+      const q = `repo:${repo} is:pr ${search}`;
       const out = await gh(["api", "graphql", "-f", `query=${PRS}`, "-f", `q=${q}`], env);
       const { data } = JSON.parse(out) as {
         data: { viewer: { login: string }; search: { nodes: StandupPr[] } };
@@ -83,19 +104,37 @@ const VERDICT: Record<string, string> = {
   CHANGES_REQUESTED: "changes requested",
 };
 
-/** One line per PR: merged beats opened when both happened in the window. Replies on my own PRs
- * are reviews to GitHub, so only others' PRs count as reviewed. */
+/** An open PR's state, blockers first. */
+export function prStatus(p: StandupPr): string {
+  const checks = p.commits.nodes[0]?.commit.statusCheckRollup?.state;
+  if (p.isDraft) return "draft";
+  if (p.reviewDecision === "CHANGES_REQUESTED") return "changes requested";
+  if (checks === "FAILURE" || checks === "ERROR") return "checks failing";
+  if (p.mergeStateStatus === "DIRTY") return "conflicts";
+  if (p.mergeStateStatus === "CLEAN" || p.mergeStateStatus === "HAS_HOOKS") return "ready to merge";
+  if (p.reviewDecision === "APPROVED") return "approved";
+  return "awaiting review";
+}
+
+/** One line per PR: merged beats opened when both happened in the window, and a PR opened then
+ * shows its status there instead of under now. Replies on my own PRs are reviews to GitHub, so
+ * only others' PRs count as reviewed. */
 export function prLines(
   me: string,
   prs: StandupPr[],
   from: Date,
   to: Date,
   include: Activity[],
-): string[] {
+): Report {
   const ref = (p: StandupPr) => `${p.repository.name}#${p.number} ${p.title}`;
+  const withStatus = (l: string, p: StandupPr) =>
+    p.state === "OPEN" ? `${l} (${prStatus(p)})` : l;
   const mine = prs.filter((p) => p.author?.login === me);
   const merged = mine.filter((p) => within(p.mergedAt, from, to));
   const opened = mine.filter((p) => within(p.createdAt, from, to) && !merged.includes(p));
+  const open = mine
+    .filter((p) => p.state === "OPEN" && !(include.includes("opened") && opened.includes(p)))
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   const reviewed = prs.flatMap((p) => {
     if (p.author?.login === me) return [];
     const last = p.reviews.nodes
@@ -105,11 +144,31 @@ export function prLines(
       ? [line("Reviewed", ref(p)) + (VERDICT[last.state] ? ` (${VERDICT[last.state]})` : "")]
       : [];
   });
-  return [
-    ...(include.includes("merged") ? merged.map((p) => line("Merged", ref(p))) : []),
-    ...(include.includes("opened") ? opened.map((p) => line("Opened", ref(p))) : []),
-    ...(include.includes("reviewed") ? reviewed : []),
-  ];
+  return {
+    done: [
+      ...(include.includes("merged") ? merged.map((p) => line("Merged", ref(p))) : []),
+      ...(include.includes("opened")
+        ? opened.map((p) => withStatus(line("Opened", ref(p)), p))
+        : []),
+      ...(include.includes("reviewed") ? reviewed : []),
+    ],
+    now: include.includes("open") ? capped(open.map((p) => withStatus(clip(ref(p), 60), p))) : [],
+  };
+}
+
+type Started = { id: string; title: string; state: string };
+
+/** Status changes, then in-progress issues not already among them. */
+function issueReport(moved: [string, string][], started: Started[], include: Activity[]): Report {
+  const ids = new Set(include.includes("issues") ? moved.map(([id]) => id) : []);
+  return {
+    done: include.includes("issues") ? moved.map(([, l]) => l) : [],
+    now: include.includes("in_progress")
+      ? capped(
+          started.filter((i) => !ids.has(i.id)).map((i) => `${line(i.id, i.title)} (${i.state})`),
+        )
+      : [],
+  };
 }
 
 export type LinearIssue = {
@@ -121,47 +180,54 @@ export type LinearIssue = {
 };
 
 const LINEAR = `query ($since: DateTimeOrDuration!) {
-  issues(first: 100, filter: { assignee: { isMe: { eq: true } }, updatedAt: { gte: $since } }) {
+  moved: issues(first: 100, filter: { assignee: { isMe: { eq: true } }, updatedAt: { gte: $since } }) {
     nodes { identifier title history(first: 50) { nodes { createdAt toState { name } } } }
+  }
+  started: issues(first: 50, orderBy: updatedAt, filter: { assignee: { isMe: { eq: true } }, state: { type: { eq: "started" } } }) {
+    nodes { identifier title state { name } }
   }
 }`;
 
-/** Each issue whose status changed in the window, with where it ended up. */
-export function linearLines(issues: LinearIssue[], from: Date, to: Date): string[] {
+/** Each issue whose status changed in the window, with where it ended up, keyed by identifier. */
+export function linearMoves(issues: LinearIssue[], from: Date, to: Date): [string, string][] {
   return issues.flatMap((i) => {
     const moves = i.history.nodes
       .filter((h) => h.toState && within(h.createdAt, from, to))
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     const last = moves.at(-1)?.toState?.name;
-    return last ? [`${line(i.identifier, i.title)} → ${last}`] : [];
+    return last ? [[i.identifier, `${line(i.identifier, i.title)} → ${last}`]] : [];
   });
 }
 
 export type JiraIssue = {
   key: string;
-  fields: { summary: string };
+  fields: { summary: string; status?: { name: string } };
   changelog?: {
     histories: { created: string; items: { field: string; toString: string | null }[] }[];
   };
 };
 
-/** Each issue whose status changed in the window, with where it ended up. */
-export function jiraLines(issues: JiraIssue[], from: Date, to: Date): string[] {
+/** Each issue whose status changed in the window, with where it ended up, keyed by issue key. */
+export function jiraMoves(issues: JiraIssue[], from: Date, to: Date): [string, string][] {
   return issues.flatMap((i) => {
     const moves = (i.changelog?.histories ?? [])
       .filter((h) => within(h.created, from, to))
       .sort((a, b) => Date.parse(a.created) - Date.parse(b.created))
       .flatMap((h) => h.items.filter((it) => it.field === "status" && it.toString));
     const last = moves.at(-1)?.toString;
-    return last ? [`${line(i.key, i.fields.summary)} → ${last}`] : [];
+    return last ? [[i.key, `${line(i.key, i.fields.summary)} → ${last}`]] : [];
   });
 }
 
-async function jiraIssues(name: string, cfg: Config, from: Date, env: Env): Promise<JiraIssue[]> {
+async function jiraIssues(
+  name: string,
+  cfg: Config,
+  env: Env,
+  jql: string,
+  expand?: string,
+): Promise<JiraIssue[]> {
   const source = cfg.sources.jira[name]!;
   const auth = jiraAuth(name, env);
-  // Relative JQL dates avoid the profile time zone that absolute ones are read in.
-  const minutes = Math.ceil((Date.now() - from.getTime()) / 60_000) + 1;
   const issues: JiraIssue[] = [];
   let nextPageToken: string | undefined;
   do {
@@ -172,9 +238,9 @@ async function jiraIssues(name: string, cfg: Config, from: Date, env: Env): Prom
       {
         method: "POST",
         body: JSON.stringify({
-          jql: `assignee = currentUser() AND updated >= -${minutes}m`,
-          fields: ["summary"],
-          expand: "changelog",
+          jql,
+          fields: ["summary", "status"],
+          expand,
           maxResults: 50,
           nextPageToken,
         }),
@@ -186,52 +252,79 @@ async function jiraIssues(name: string, cfg: Config, from: Date, env: Env): Prom
   return issues;
 }
 
-/** Report lines per source, and the sources that couldn't be read. */
+/** Reports per source, and the sources that couldn't be read. */
 async function collect(cfg: Config, from: Date, to: Date, env: Env) {
   const picked = (cfg.standup.sources ?? STANDUP_KINDS.flatMap((k) => Object.keys(cfg.sources[k]).map((n) => `${k}/${n}`)))
     .map((id) => id.split("/") as [(typeof STANDUP_KINDS)[number], string]); // prettier-ignore
   const { include } = cfg.standup;
-  const tasks: [string, () => Promise<string[]>][] = [];
+  const tasks: [string, () => Promise<Report>][] = [];
   const repos = [
     ...new Set(picked.flatMap(([k, n]) => (k === "github" ? cfg.sources.github[n]!.repos : []))),
   ];
-  if (repos.length && include.some((a) => a !== "issues"))
+  const prActivity: Activity[] = ["opened", "merged", "reviewed", "open"];
+  if (repos.length && include.some((a) => prActivity.includes(a)))
     tasks.push([
       "github",
       async () => {
-        const { me, prs } = await githubPrs(repos, from, env);
+        const { me, prs } = await githubPrs(repos, from, include, env);
         return prLines(me, prs, from, to, include);
       },
     ]);
-  if (include.includes("issues"))
+  if (include.includes("issues") || include.includes("in_progress"))
     for (const [kind, name] of picked) {
       if (kind === "linear")
         tasks.push([
           `linear/${name}`,
           async () => {
-            const { issues } = await linearQuery<{ issues: { nodes: LinearIssue[] } }>(
-              linearKey(name, env),
-              LINEAR,
-              { since: from.toISOString() },
+            const { moved, started } = await linearQuery<{
+              moved: { nodes: LinearIssue[] };
+              started: { nodes: { identifier: string; title: string; state: { name: string } }[] };
+            }>(linearKey(name, env), LINEAR, { since: from.toISOString() });
+            return issueReport(
+              linearMoves(moved.nodes, from, to),
+              started.nodes.map((i) => ({ id: i.identifier, title: i.title, state: i.state.name })),
+              include,
             );
-            return linearLines(issues.nodes, from, to);
           },
         ]);
       if (kind === "jira")
         tasks.push([
           `jira/${name}`,
-          async () => jiraLines(await jiraIssues(name, cfg, from, env), from, to),
+          async () => {
+            // Relative JQL dates avoid the profile time zone that absolute ones are read in.
+            const minutes = Math.ceil((Date.now() - from.getTime()) / 60_000) + 1;
+            const [moved, started] = await Promise.all([
+              jiraIssues(name, cfg, env, `assignee = currentUser() AND updated >= -${minutes}m`, "changelog"),
+              include.includes("in_progress")
+                ? jiraIssues(name, cfg, env, `assignee = currentUser() AND statusCategory = "In Progress" ORDER BY updated DESC`)
+                : [],
+            ]); // prettier-ignore
+            return issueReport(
+              jiraMoves(moved, from, to),
+              started.map((i) => ({
+                id: i.key,
+                title: i.fields.summary,
+                state: i.fields.status?.name ?? "In Progress",
+              })),
+              include,
+            );
+          },
         ]);
     }
   const results = await Promise.allSettled(tasks.map(([, run]) => run()));
   const failed: string[] = [];
-  const lines = results.flatMap((r, i) => {
-    if (r.status === "fulfilled") return r.value;
+  const reports = results.flatMap((r, i) => {
+    if (r.status === "fulfilled") return [r.value];
     console.error(`${tasks[i]![0]}: ${message(r.reason)}`);
     failed.push(tasks[i]![0]);
     return [];
   });
-  return { tasks: tasks.length, lines, failed };
+  return {
+    tasks: tasks.length,
+    done: reports.flatMap((r) => r.done),
+    now: reports.flatMap((r) => r.now),
+    failed,
+  };
 }
 
 async function main(dryRun: boolean): Promise<number> {
@@ -243,12 +336,12 @@ async function main(dryRun: boolean): Promise<number> {
     return NOOP;
   }
   const { from, to } = standupWindow(cfg.work_hours, now);
-  const { tasks, lines, failed } = await collect(cfg, from, to, process.env);
+  const { tasks, done, now: open, failed } = await collect(cfg, from, to, process.env);
   if (tasks === 0) {
     console.log("no github, linear, or jira source; skipping");
     return NOOP;
   }
-  if (lines.length === 0) {
+  if (done.length === 0 && open.length === 0) {
     if (failed.length) throw new Error(`couldn't read ${failed.join(", ")}`);
     console.log("nothing to report");
     return NOOP;
@@ -260,7 +353,11 @@ async function main(dryRun: boolean): Promise<number> {
   });
   const title = `Standup: ${day}`;
   const body = clip(
-    [...lines, ...(failed.length ? [`Couldn't read ${failed.join(", ")}`] : [])].join("\n"),
+    [
+      ...done,
+      ...(open.length ? ["Now:", ...open] : []),
+      ...(failed.length ? [`Couldn't read ${failed.join(", ")}`] : []),
+    ].join("\n"),
     900,
   );
   console.log(`\n${title}\n${body}\n`);

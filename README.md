@@ -279,13 +279,13 @@ The `agenda` job sends one quiet notification listing today's meetings from the 
 
 ## Daily standup
 
-The `standup` job sends one quiet notification, at the same time as the agenda, listing what you did on the previous work day: your PRs opened and merged and others' PRs you reviewed in the `github` sources' repos, and the status changes on Linear and Jira issues assigned to you. On Monday, or after days `off`, it covers everything since the start of the last work day. No LLM is involved. It exits 78 when there is nothing to report, no `github`, `linear`, or `jira` source, or today is not a work day. A source that fails is named in the notification and the run exits 1. Preview with `task standup -- --dry-run`.
+The `standup` job sends one quiet notification, at the same time as the agenda, listing what you did on the previous work day: your PRs opened and merged and others' PRs you reviewed in the `github` sources' repos, and the status changes on Linear and Jira issues assigned to you. A `Now:` block follows with your open PRs, most recently updated first, each with its status (draft, changes requested, checks failing, conflicts, ready to merge, approved, or awaiting review), and your in-progress issues not already listed, at most 5 per source. A PR you opened that day shows its status on its `Opened` line instead. On Monday, or after days `off`, it covers everything since the start of the last work day. No LLM is involved. It exits 78 when there is nothing to report, no `github`, `linear`, or `jira` source, or today is not a work day. A source that fails is named in the notification and the run exits 1. Preview with `task standup -- --dry-run`.
 
 ```yaml
 # triage.local.yaml
 standup:
     sources: [github/acme, linear/acme] # default: every github, linear, and jira source
-    include: [opened, merged, reviewed, issues] # default: all
+    include: [opened, merged, reviewed, issues, open, in_progress] # default: all
 ```
 
 ## Agent sessions

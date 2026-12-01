@@ -61,4 +61,4 @@ sources:
 # Weekday-morning standup of the previous work day; default: every github, linear, and jira source.
 # standup:
 #   sources: [github/acme, linear/acme]
-#   include: [opened, merged, reviewed, issues]
+#   include: [opened, merged, reviewed, issues, open, in_progress]
