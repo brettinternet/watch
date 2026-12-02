@@ -26,7 +26,7 @@ import {
   update as updateFollowups,
   watchedPrs,
 } from "./followups";
-import { floorOf, itemLine, toItems } from "./items";
+import { floorOf, itemLine, type Notified, record, repeat, toItems } from "./items";
 import { clip, joinSummary, triage, type Triage } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { recheck } from "./recheck";
@@ -87,6 +87,7 @@ type RunLog = {
     category: string;
     reason: string;
     signals: string[];
+    repeat?: true;
   }[];
   notified?: boolean;
   actions?: string[];
@@ -390,7 +391,11 @@ async function run(
 
   const triaged = result ? toItems(result, fresh) : undefined;
   const items = triaged?.items ?? [];
-  const priority = items.reduce<Priority>(
+  // An item already notified at its priority doesn't notify again; one that escalates does.
+  const notifiedPath = join(stateDir, "notified.json");
+  const sent = readState<Notified>(notifiedPath);
+  const news = items.filter((i) => !repeat(sent, i));
+  const priority = news.reduce<Priority>(
     (p, i) => (rank(i.priority) > rank(p) ? i.priority : p),
     "none",
   );
@@ -402,6 +407,7 @@ async function run(
       category: i.category,
       reason: i.reason,
       signals: i.signals.map((s) => s.key),
+      ...(news.includes(i) ? {} : { repeat: true as const }),
     }));
     console.log(`\n[${priority}] ${triaged.title}\n${triaged.summary}\n`);
     for (const i of items)
@@ -447,7 +453,7 @@ async function run(
             1024,
           ),
           // Link the newest linkable message of the headline's item.
-          (above ? items.find((i) => i.priority === priority) : loud[0]!.item)?.signals.findLast(
+          (above ? news.find((i) => i.priority === priority) : loud[0]!.item)?.signals.findLast(
             (s) => s.url,
           )?.url,
         ]
@@ -468,6 +474,10 @@ async function run(
         return 1;
       }
       notified = log.notified = true;
+      if (above) {
+        const carried = items.filter((i) => rank(i.priority) >= rank(minPriority));
+        writeState(notifiedPath, record(sent, carried, now, from));
+      }
       // A reminder clipped out of the message wasn't delivered, so it stays due.
       const remindable = new Set(reminders.map(([id]) => id));
       const shown = listed.filter(([id], i) => remindable.has(id) && body.includes(still[i]!));

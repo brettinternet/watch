@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Config } from "./config";
-import { floorOf, toItems } from "./items";
+import { floorOf, record, repeat, toItems } from "./items";
 import type { Triage } from "./llm";
 import type { Signal } from "./signal";
 
@@ -90,4 +90,22 @@ test("floored items the LLM already summarized keep its title and summary", () =
     summary: t.summary,
     items: [{ priority: "normal", category: "fyi", reason: "Deploy question", signals }],
   });
+});
+
+test("a status update re-notifies only when its priority rises", () => {
+  const s = { ...sig("GitHub Status", "GitHub", "Incident with Actions"), kind: "feed" };
+  const at = (priority: "low" | "normal" | "high") => ({
+    priority,
+    category: "",
+    reason: "",
+    signals: [s],
+  });
+  const day = 86_400_000;
+  let sent = record({}, [at("normal")], day, 0);
+  expect(repeat(sent, at("normal"))).toBe(true);
+  expect(repeat(sent, at("high"))).toBe(false);
+  sent = record(sent, [at("high")], 2 * day, 0);
+  sent = record(sent, [at("low")], 3 * day, 0);
+  expect(repeat(sent, at("high"))).toBe(true);
+  expect(repeat(record(sent, [], 5 * day, 4 * day), at("low"))).toBe(false);
 });

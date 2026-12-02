@@ -23,6 +23,31 @@ export function floorOf(cfg: Config, s: Signal): Priority | undefined {
 export const raised = (p: Priority, signals: Signal[]) =>
   signals.reduce((q, s) => higher(q, s.floor), p);
 
+/** Signal key → the highest priority a notification carried it at, and when. */
+export type Notified = Record<string, { priority: Priority; at: string }>;
+
+/**
+ * Whether every signal in an item already went out at its priority or higher. A status page
+ * entry keeps its key as updates bump its time, so each update would otherwise notify again.
+ */
+export const repeat = (notified: Notified, i: Item) =>
+  i.signals.every((s) => {
+    const n = notified[s.key];
+    return !!n && rank(n.priority) >= rank(i.priority);
+  });
+
+/** Records the items a notification carried, dropping entries from before `from`. */
+export function record(notified: Notified, items: Item[], now: number, from: number): Notified {
+  const at = new Date(now).toISOString();
+  const next = Object.fromEntries(
+    Object.entries(notified).filter(([, n]) => Date.parse(n.at) >= from),
+  );
+  for (const i of items)
+    for (const s of i.signals)
+      next[s.key] = { priority: higher(i.priority, next[s.key]?.priority), at };
+  return next;
+}
+
 export type Triaged = { title: string; summary: string; items: Item[] };
 
 /** A summary line for an item, as "Name · #channel: reason". */
