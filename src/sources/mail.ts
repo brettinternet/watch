@@ -4,17 +4,20 @@
  * over the DevTools protocol: it evaluates a reader in the open tab and maps the visible rows,
  * so no credentials are handled and it no-ops when that tab isn't open. Message text is untrusted.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { AppleMailSource, MailSource, OutlookMailSource } from "../config";
 import { fetchJson } from "../http";
-import type { CollectCtx, Signal } from "../signal";
+import { type CollectCtx, readState, type Signal, writeState } from "../signal";
 
 const APPLE_SCRIPT = resolve(import.meta.dir, "../../scripts/mail-apple");
+const APPLE_TIMEOUT = 30_000;
+const FUTURE_SKEW = 5 * 60_000;
+const SEEN_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
 export function collectMail(name: string, source: MailSource, ctx: CollectCtx): Promise<Signal[]> {
   return source.client === "apple"
     ? collectAppleMail(name, source)
-    : collectOutlook(name, source, Date.now());
+    : collectOutlook(name, source, ctx, Date.now());
 }
 
 /** "Display Name <addr@host>" → its name and lowercased address, so `vips` can match by email. */
@@ -70,12 +73,23 @@ async function collectAppleMail(name: string, source: AppleMailSource): Promise<
     String(source.max_messages),
   ];
   if (source.unread_only) argv.push("--unread-only");
-  const p = Bun.spawnSync(argv, { stdin: "ignore" });
-  if (p.exitCode !== 0) {
-    const err = p.stderr.toString().trim() || `exit ${p.exitCode}`;
+  const proc = Bun.spawn(argv, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: APPLE_TIMEOUT,
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (code !== 0) {
+    const err =
+      stderr.trim() || (proc.killed ? `timed out after ${APPLE_TIMEOUT}ms` : `exit ${code}`);
     throw new Error(`mail-apple: ${err}`);
   }
-  const out = p.stdout.toString().trim();
+  const out = stdout.trim();
   return appleToSignals(name, out ? (JSON.parse(out) as AppleRow[]) : []);
 }
 
@@ -113,9 +127,10 @@ const reader = (limit: number, unreadOnly: boolean) => `(() => {
 const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 /**
- * Best-effort epoch ms for an Outlook list time label, relative to `now`: "3:45 PM" is today,
+ * Best-effort epoch ms for an Outlook list time label, relative to `now`: "3:45 PM" is today (or
+ * yesterday when it would land in the future, e.g. just after midnight before Outlook relabels),
  * "Mon 3:45 PM" the most recent that weekday, and an absolute date is parsed directly. Returns
- * undefined when it can't; the caller then falls back to the collection time.
+ * undefined when it can't; the caller then stabilizes it with a first-seen timestamp.
  */
 export function parseOutlookTime(label: string, now: number): number | undefined {
   const t = label?.trim();
@@ -125,7 +140,11 @@ export function parseOutlookTime(label: string, now: number): number | undefined
     return at;
   };
   let m = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(t);
-  if (m) return hm(+m[1]!, +m[2]!, m[3]!, new Date(now)).getTime();
+  if (m) {
+    const at = hm(+m[1]!, +m[2]!, m[3]!, new Date(now));
+    if (at.getTime() > now + FUTURE_SKEW) at.setDate(at.getDate() - 1);
+    return at.getTime();
+  }
   m = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(t);
   if (m) {
     const want = WEEKDAYS.indexOf(m[1]!.slice(0, 3).toLowerCase());
@@ -137,12 +156,20 @@ export function parseOutlookTime(label: string, now: number): number | undefined
   return Number.isNaN(abs) ? undefined : abs;
 }
 
-export function rowsToSignals(name: string, rows: OutlookRow[], now: number): Signal[] {
+/** Stream id → epoch ms first seen, stabilizing Outlook rows whose timeText can't be parsed. */
+export type SeenTimes = Record<string, number>;
+
+export function rowsToSignals(
+  name: string,
+  rows: OutlookRow[],
+  now: number,
+  seen: SeenTimes = {},
+): Signal[] {
   return rows.flatMap((r) => {
     if (!r.text) return [];
     // A stable per-message id keyed as the cursor stream, so reordering the list never re-triages.
     const id = r.id || `${r.sender}\0${r.text.slice(0, 80)}`;
-    const when = parseOutlookTime(r.timeText, now) ?? now;
+    const when = parseOutlookTime(r.timeText, now) ?? (seen[id] ??= now);
     return [
       {
         key: `${name}:${id}`,
@@ -181,40 +208,53 @@ export function isOutlookTab(url: string, configured: string): boolean {
   }
 }
 
-/** Evaluates `expression` in the first page target `matches` accepts, or undefined for any reason it
- * can't — Chrome down, tab closed, timeout, or an eval error. The source is only read when Outlook
- * is already open, so unavailability is expected and never fails the run. */
+type EvalResult = { ok: true; value: unknown } | { ok: false; reason: string };
+
+/** Evaluates `expression` in the first page target `matches` accepts, or returns a diagnostic
+ * reason it can't — Chrome down, tab closed, timeout, or an eval error. The source is only read
+ * when Outlook is already open, so unavailability is logged as a warning and never fails the run. */
 async function evaluate(
   cdp: string,
   matches: (url: string) => boolean,
   expression: string,
-): Promise<unknown> {
+  configuredUrl: string,
+): Promise<EvalResult> {
   let targets: Target[];
   try {
     targets = await fetchJson<Target[]>(`${cdp}/json`);
-  } catch {
-    return undefined;
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    return { ok: false, reason: `Chrome DevTools unreachable at ${cdp} (${detail})` };
   }
   const page = targets.find((t) => t.type === "page" && matches(t.url) && t.webSocketDebuggerUrl);
-  if (!page?.webSocketDebuggerUrl) return undefined;
-  return await new Promise((resolve) => {
+  if (!page?.webSocketDebuggerUrl) {
+    return { ok: false, reason: `no Outlook tab open matching ${configuredUrl}` };
+  }
+  return await new Promise<EvalResult>((resolve) => {
+    let settled = false;
     const ws = new WebSocket(page.webSocketDebuggerUrl!);
-    const done = (value: unknown) => {
+    const done = (res: EvalResult) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       ws.close();
-      resolve(value);
+      resolve(res);
     };
-    const timer = setTimeout(() => done(undefined), 15_000);
+    const timer = setTimeout(
+      () => done({ ok: false, reason: "timed out evaluating in Outlook tab" }),
+      15_000,
+    );
     ws.onmessage = (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id !== 1) return;
-      done(
-        msg.error || msg.result?.result?.subtype === "error"
-          ? undefined
-          : msg.result?.result?.value,
-      );
+      if (msg.error || msg.result?.result?.subtype === "error") {
+        const detail = msg.error?.message ?? msg.result?.result?.description ?? "evaluation error";
+        done({ ok: false, reason: `Outlook tab evaluation failed (${detail})` });
+        return;
+      }
+      done({ ok: true, value: msg.result?.result?.value });
     };
-    ws.onerror = () => done(undefined);
+    ws.onerror = () => done({ ok: false, reason: "WebSocket error talking to Outlook tab" });
     ws.onopen = () =>
       ws.send(
         JSON.stringify({
@@ -229,13 +269,34 @@ async function evaluate(
 async function collectOutlook(
   name: string,
   source: OutlookMailSource,
+  ctx: CollectCtx,
   now: number,
 ): Promise<Signal[]> {
-  const value = await evaluate(
+  const res = await evaluate(
     source.cdp,
     (u) => isOutlookTab(u, source.url),
     reader(source.max_messages, source.unread_only),
+    source.url,
   );
-  if (!Array.isArray(value)) return [];
-  return rowsToSignals(name, value as OutlookRow[], now);
+  if (!res.ok) {
+    console.warn(`mail/${name}: ${res.reason}`);
+    return [];
+  }
+  if (!Array.isArray(res.value)) {
+    console.warn(`mail/${name}: unexpected Outlook reader result`);
+    return [];
+  }
+  const seenPath = join(ctx.stateDir, `outlook-seen-${name}.json`);
+  const seen = readState<SeenTimes>(seenPath);
+  const before = Object.keys(seen).length;
+  const signals = rowsToSignals(name, res.value as OutlookRow[], now, seen);
+  const active = new Set(signals.map((s) => s.stream!));
+  const sinceMs = Date.parse(ctx.since);
+  const cutoff = Math.min(now - SEEN_RETENTION_MS, Number.isNaN(sinceMs) ? now : sinceMs);
+  const next: SeenTimes = {};
+  for (const [id, at] of Object.entries(seen)) {
+    if (active.has(id) || at >= cutoff) next[id] = at;
+  }
+  if (Object.keys(next).length || before) writeState(seenPath, next);
+  return signals;
 }

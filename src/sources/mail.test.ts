@@ -1,12 +1,18 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { advance, type CollectCtx, prune, unseen } from "../signal";
 import {
   type AppleRow,
   appleToSignals,
+  collectMail,
   isOutlookTab,
   type OutlookRow,
   parseOutlookTime,
   parseSender,
   rowsToSignals,
+  type SeenTimes,
 } from "./mail";
 
 test("parseSender splits a name and address for VIP matching", () => {
@@ -86,4 +92,84 @@ test("rowsToSignals keys by a stable id and falls back to now for unparseable ti
   expect(signals[0]!.stream).toBe("conv-1");
   expect(new Date(signals[0]!.time).getHours()).toBe(9);
   expect(signals[1]!.ts).toBe((now / 1000).toFixed(3));
+});
+
+test("parseOutlookTime rolls future clock-only labels back one day across midnight", () => {
+  const afterMidnight = new Date(2026, 10, 25, 0, 15, 0, 0).getTime();
+  const yesterday = new Date(parseOutlookTime("3:45 PM", afterMidnight)!);
+  expect(yesterday.getFullYear()).toBe(2026);
+  expect(yesterday.getMonth()).toBe(10);
+  expect(yesterday.getDate()).toBe(24);
+  expect(yesterday.getHours()).toBe(15);
+  expect(yesterday.getMinutes()).toBe(45);
+
+  // Within the 5-minute clock-skew allowance stays on the current day.
+  const slightSkew = new Date(parseOutlookTime("12:18 AM", afterMidnight)!);
+  expect(slightSkew.getDate()).toBe(25);
+  expect(slightSkew.getHours()).toBe(0);
+  expect(slightSkew.getMinutes()).toBe(18);
+});
+
+test("rowsToSignals keeps unparseable Outlook times stable so repeats do not re-triage", () => {
+  const rows: OutlookRow[] = [
+    { id: "conv-undated", sender: "Bulk", text: "Weekly digest", timeText: "", unread: true },
+  ];
+  const seen: SeenTimes = {};
+  const t0 = Date.parse("2026-11-25T10:00:00Z");
+  const minTs0 = String(Math.floor((t0 - 24 * 3600_000) / 1000));
+
+  const first = rowsToSignals("work", rows, t0, seen);
+  expect(unseen(first, {}, minTs0)).toHaveLength(1);
+  let cursors = advance({}, first);
+
+  // 15 minutes later: timestamp stays pinned to t0, so cursor suppresses re-triage.
+  const t1 = t0 + 15 * 60_000;
+  const minTs1 = String(Math.floor((t1 - 24 * 3600_000) / 1000));
+  const second = rowsToSignals("work", rows, t1, seen);
+  expect(second[0]!.ts).toBe(first[0]!.ts);
+  expect(unseen(second, cursors, minTs1)).toEqual([]);
+
+  // 25 hours later: even after cursor pruning drops t0, minTs still skips the pinned signal.
+  const t2 = t0 + 25 * 3600_000;
+  const minTs2 = String(Math.floor((t2 - 24 * 3600_000) / 1000));
+  cursors = prune(cursors, minTs2);
+  const third = rowsToSignals("work", rows, t2, seen);
+  expect(third[0]!.ts).toBe(first[0]!.ts);
+  expect(unseen(third, cursors, minTs2)).toEqual([]);
+});
+
+test("collectMail warns without failing when Chrome DevTools or the Outlook tab is unavailable", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "watch-mail-"));
+  const ctx: CollectCtx = {
+    stateDir,
+    env: {},
+    since: new Date(Date.now() - 3600_000).toISOString(),
+    vips: new Set(),
+  };
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const server = Bun.serve({
+    port: 0,
+    fetch: () => Response.json([{ type: "page", url: "https://login.microsoftonline.com/" }]),
+  });
+  try {
+    const source = {
+      client: "outlook" as const,
+      url: "https://outlook.cloud.microsoft/mail/",
+      cdp: `http://127.0.0.1:${server.port}`,
+      max_messages: 50,
+      unread_only: true,
+    };
+    expect(await collectMail("work", source, ctx)).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("mail/work:");
+
+    server.stop(true);
+    warn.mockClear();
+    expect(await collectMail("work", source, ctx)).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("mail/work:");
+  } finally {
+    server.stop(true);
+    warn.mockRestore();
+  }
 });
