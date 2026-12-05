@@ -1,12 +1,12 @@
 ---
 id: BL-4
 title: Stagger noon.yaml job schedules and add lock guard to scripts/deps
-status: todo
+status: done
 type: bug
 priority: high
 labels: [reliability, ops]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T17:57:36Z
 ---
 
 ### Problem
@@ -38,7 +38,11 @@ Consequences:
 
 ## Acceptance criteria
 
-- [ ] `noon.yaml` schedules `update`, `agenda`, and `standup` on minutes that do not collide with `triage` (`*/15 * * * *`) or each other
-- [ ] `scripts/deps` serializes concurrent `bun install --frozen-lockfile` runs with a portable lock (works on macOS and Linux) and cleans up on exit
-- [ ] `README.md` `.noon.vars` default schedule snippet matches `noon.yaml`
-- [ ] Concurrent `scripts/deps` invocations succeed without race corruption
+- [x] `noon.yaml` schedules `update`, `agenda`, and `standup` on minutes that do not collide with `triage` (`*/15 * * * *`) or each other
+  Evidence: noon.yaml staggered: agenda 32 7 * * 1-5, standup 35 7 * * 1-5, update 7 * * * * (triage remains */15 * * * *); commit 4c705e7
+- [x] `scripts/deps` serializes concurrent `bun install --frozen-lockfile` runs with a portable lock (works on macOS and Linux) and cleans up on exit
+  Evidence: scripts/deps uses POSIX atomic mkdir node_modules/.deps.lock with PID stale-lock reclaim, EXIT/INT/TERM/HUP cleanup, re-check cmp -s, and atomic temp-file mv; commit 4c705e7
+- [x] `README.md` `.noon.vars` default schedule snippet matches `noon.yaml`
+  Evidence: README.md .noon.vars defaults updated to match noon.yaml (32 7 * * 1-5, 35 7 * * 1-5, 7 * * * *); Prettier check passed
+- [x] Concurrent `scripts/deps` invocations succeed without race corruption
+  Evidence: Verified 5 concurrent scripts/deps invocations without .installed-bun.lock (all exited 0, exactly 1 ran bun install, .installed-bun.lock matched bun.lock, .deps.lock cleaned up) plus dead-PID stale-lock recovery

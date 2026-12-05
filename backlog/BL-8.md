@@ -1,13 +1,13 @@
 ---
 id: BL-8
 title: Track last-work-run per source and bound work-hours math, Slack reply search, and recheck
-status: todo
+status: done
 type: bug
 priority: medium
 labels: [reliability, followups]
 blocked_by: [BL-2]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T18:00:11Z
 ---
 
 ### Problem
@@ -40,8 +40,13 @@ Four related boundary conditions weaken long-running unattended reliability:
 
 ## Acceptance criteria
 
-- [ ] Work-hours catch-up timestamps are tracked per source so one persistently failing source never freezes `from` or blocks cursor pruning for healthy sources
-- [ ] `afterWork()` and `nextWorkStart()` in `src/config.ts` guard against pathological `work_hours.off` ranges and cannot infinite-loop
-- [ ] `src/recheck.ts` records the latest inspected thread timestamp (`recheckedTs`) on each loop so unchanged threads do not trigger repeat LLM calls
-- [ ] `whoAmI` in `src/sources/slack.ts` handles >100 `from:me` messages (paginating or warning clearly) so busy days do not miss follow-up replies
-- [ ] Unit tests cover per-source catch-up windows, `afterWork` bounds, and `recheck` skipping unchanged threads; `task test` and `task typecheck` pass
+- [x] Work-hours catch-up timestamps are tracked per source so one persistently failing source never freezes `from` or blocks cursor pruning for healthy sources
+  Evidence: src/signal.ts (sourceWindows, nextCollected) and src/main.ts track work-hours timestamps per source in collected.json with one-time last-work-run migration and 14d clamp; verified by src/signal.test.ts
+- [x] `afterWork()` and `nextWorkStart()` in `src/config.ts` guard against pathological `work_hours.off` ranges and cannot infinite-loop
+  Evidence: src/config.ts caps afterWork() and nextWorkStart() at 365 days and throws a clear work_hours error; verified by src/config.test.ts
+- [x] `src/recheck.ts` records the latest inspected thread timestamp (`recheckedTs`) on each loop so unchanged threads do not trigger repeat LLM calls
+  Evidence: src/followups.ts adds Loop.recheckedTs and src/recheck.ts skips threads with no non-fromMe message newer than recheckedTs while updating recheckedTs after LLM checks; verified by src/recheck.test.ts
+- [x] `whoAmI` in `src/sources/slack.ts` handles >100 `from:me` messages (paginating or warning clearly) so busy days do not miss follow-up replies
+  Evidence: src/sources/slack.ts whoAmI paginates from:me search via Cursor up to 5 pages (500 messages) and logs a warning if truncated; verified by src/sources/slack.test.ts
+- [x] Unit tests cover per-source catch-up windows, `afterWork` bounds, and `recheck` skipping unchanged threads; `task test` and `task typecheck` pass
+  Evidence: task typecheck and task test pass (81 pass, 0 fail across 23 files) on merged commit 0c2af2d

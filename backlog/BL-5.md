@@ -1,12 +1,12 @@
 ---
 id: BL-5
 title: Make Apple Mail async with timeout and stabilize Outlook mail timestamps and visibility
-status: todo
+status: done
 type: bug
 priority: high
 labels: [bug, reliability, mail]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T17:45:35Z
 ---
 
 ### Problem
@@ -37,8 +37,17 @@ Three issues exist in `src/sources/mail.ts`:
 
 ## Acceptance criteria
 
-- [ ] `collectAppleMail` uses async `Bun.spawn` with a bounded timeout instead of blocking `Bun.spawnSync`
-- [ ] `parseOutlookTime` rolls clock-only labels like `3:45 PM` back one day when they would otherwise resolve into the future
-- [ ] Outlook rows with unparseable `timeText` do not repeatedly advance past their cursor and trigger LLM triage every 15 minutes
-- [ ] When Chrome DevTools or the Outlook tab is unreachable, triage logs a visible diagnostic warning without failing the run
-- [ ] Unit tests in `src/sources/mail.test.ts` cover midnight clock rollover and unparseable time stability; `task test` and `task typecheck` pass
+- [x] `collectAppleMail` uses async `Bun.spawn` with a bounded timeout instead of blocking `Bun.spawnSync`
+  Evidence: Replaced Bun.spawnSync with async Bun.spawn (timeout: 30_000, piped stdout/stderr, Promise.all) in collectAppleMail (src/sources/mail.ts, commit 1c5cd21).
+- [x] `parseOutlookTime` rolls clock-only labels like `3:45 PM` back one day when they would otherwise resolve into the future
+  Evidence: parseOutlookTime rolls clock-only labels back 1 day when > now + 5m; verified by midnight rollover unit test in src/sources/mail.test.ts.
+- [x] Outlook rows with unparseable `timeText` do not repeatedly advance past their cursor and trigger LLM triage every 15 minutes
+  Evidence: rowsToSignals + collectOutlook pin unparseable Outlook rows to persisted first-seen timestamps in .state/outlook-seen-<name>.json; verified across cursor advance and prune in src/sources/mail.test.ts.
+- [x] When Chrome DevTools or the Outlook tab is unreachable, triage logs a visible diagnostic warning without failing the run
+  Evidence: evaluate/collectOutlook log console.warn('mail/<name>: ...') and return [] without failing when Chrome DevTools or Outlook tab is unavailable; verified in src/sources/mail.test.ts.
+- [x] Unit tests in `src/sources/mail.test.ts` cover midnight clock rollover and unparseable time stability; `task test` and `task typecheck` pass
+  Evidence: Added midnight rollover, unparseable time stability, and unreachable DevTools/tab warning tests in src/sources/mail.test.ts; task test (64 pass) and task typecheck passed on rebased commit 1c5cd21.
+
+## Summary
+
+Made collectAppleMail async with a 30s Bun.spawn timeout, rolled future clock-only Outlook labels back one day across midnight, persisted first-seen timestamps for unparseable Outlook rows to stop 15m re-triage loops, and added console.warn diagnostics when Chrome DevTools or the Outlook tab is unavailable. Merged to main at 1c5cd21; verified with task test (64 pass), task typecheck, and task check:staged.

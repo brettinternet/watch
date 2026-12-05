@@ -1,12 +1,12 @@
 ---
 id: BL-6
 title: Include latest comments in Linear issue lookups to match Jira and GitHub
-status: todo
+status: done
 type: bug
 priority: high
 labels: [bug, linear, context]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T17:59:06Z
 ---
 
 ### Problem
@@ -30,7 +30,11 @@ updated: 2026-12-05T17:25:54Z
 
 ## Acceptance criteria
 
-- [ ] `issueState` / `resolveIssue` in `src/sources/linear.ts` fetches the issue state plus up to the latest 3 human comments
-- [ ] Bot, external-user, and integration-synced mirror comments are filtered out, matching `notificationsToSignals`
-- [ ] Comments authored by the authenticated Linear viewer carry `fromMe: true`
-- [ ] Unit tests in `src/sources/linear.test.ts` cover state + comment mapping, bot filtering, and `fromMe` tagging; `task test` and `task typecheck` pass
+- [x] `issueState` / `resolveIssue` in `src/sources/linear.ts` fetches the issue state plus up to the latest 3 human comments
+  Evidence: Extended ISSUE_QUERY in src/sources/linear.ts with viewer { id } and comments(first: 10, orderBy: createdAt), added issueStateToSignals returning [state, ...comments] capped at latest 3, and updated resolveIssue to return issueState directly (commit f908e93).
+- [x] Bot, external-user, and integration-synced mirror comments are filtered out, matching `notificationsToSignals`
+  Evidence: issueStateToSignals filters comments with c.user && !c.botActor && !c.externalUser && !c.syncedWith?.length, matching notificationsToSignals.
+- [x] Comments authored by the authenticated Linear viewer carry `fromMe: true`
+  Evidence: issueStateToSignals sets fromMe: true when viewerId && c.user.id === viewerId.
+- [x] Unit tests in `src/sources/linear.test.ts` cover state + comment mapping, bot filtering, and `fromMe` tagging; `task test` and `task typecheck` pass
+  Evidence: Added unit test in src/sources/linear.test.ts covering state + latest 3 human comments (chronologically sorted), bot/external/synced mirror filtering, and fromMe tagging. task test (74/74 pass) and task typecheck passed on f908e93.

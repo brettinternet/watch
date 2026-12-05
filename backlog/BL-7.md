@@ -1,12 +1,12 @@
 ---
 id: BL-7
 title: Reconcile Slack webApi() custom-TLS policy across follow-ups, agenda, and slack-reply
-status: todo
+status: done
 type: chore
 priority: high
 labels: [reliability, slack]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T17:59:00Z
 ---
 
 ### Problem
@@ -37,7 +37,15 @@ Check `slack-mcp-server`'s installed version/tools first before adding any new d
 
 ## Acceptance criteria
 
-- [ ] Documented decision and unified implementation so desktop-session (`xoxc`/`xoxd`) requests either consistently use Chrome-like TLS fingerprinting or explicitly govern non-custom-TLS calls
-- [ ] `myReactions` (`src/sources/slack.ts`), `src/agenda.ts`, `src/slack-reply.ts`, and `src/doctor.ts` follow one consistent TLS/session-safety policy without silent contradictions
-- [ ] If `webApi()` is retained or replaced with a TLS-impersonating transport, `task doctor` reflects the real behavior accurately
-- [ ] `task test` and `task typecheck` pass
+- [x] Documented decision and unified implementation so desktop-session (`xoxc`/`xoxd`) requests either consistently use Chrome-like TLS fingerprinting or explicitly govern non-custom-TLS calls
+  Evidence: Evaluated slack-mcp-server v1.3.0 (lacks reactions.get user IDs, saved.add, subscriptions.thread.mark, and agenda Home tab APIs). Added directWebApiAllowed() and SLACK_<NAME>_DIRECT_WEB_API=false enforcement in src/sources/slack.ts and documented the unified policy in README.md.
+- [x] `myReactions` (`src/sources/slack.ts`), `src/agenda.ts`, `src/slack-reply.ts`, and `src/doctor.ts` follow one consistent TLS/session-safety policy without silent contradictions
+  Evidence: Updated myReactions (src/sources/slack.ts), watchedSlackReactions (src/followups.ts + src/main.ts, skipping already-replied and entity-linked loops), src/agenda.ts, src/slack-reply.ts (via webApi), and src/doctor.ts to enforce SLACK_<NAME>_DIRECT_WEB_API consistently.
+- [x] If `webApi()` is retained or replaced with a TLS-impersonating transport, `task doctor` reflects the real behavior accurately
+  Evidence: Updated src/doctor.ts slackAuth() to live-test xoxc/xoxd via webApi('auth.test') when direct web API is allowed, and warn without making non-custom-TLS calls when SLACK_<NAME>_DIRECT_WEB_API=false; README.md updated to match.
+- [x] `task test` and `task typecheck` pass
+  Evidence: Added unit tests in src/env.test.ts and src/followups.test.ts; task test (76 pass, 0 fail), task typecheck, and task check:staged passed on commit 242e5a9 merged to main.
+
+## Summary
+
+Unified Slack direct Web API / custom-TLS policy via directWebApiAllowed() and SLACK_<NAME>_DIRECT_WEB_API=false in src/sources/slack.ts. Aligned myReactions/src/main.ts (also skipping already-replied and entity-linked loops via watchedSlackReactions), src/agenda.ts, src/slack-reply.ts, src/doctor.ts (live-checks xoxc/xoxd via webApi() unless disabled), and README.md. Committed and merged to main at 242e5a9; verified with task test (76 pass), task typecheck, and task check:staged.

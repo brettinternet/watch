@@ -1,12 +1,12 @@
 ---
 id: BL-2
 title: Preserve after-hours notified.json entries across weekends and vacations
-status: todo
+status: done
 type: bug
 priority: high
 labels: [bug, reliability]
 created: 2026-12-05T17:25:32Z
-updated: 2026-12-05T17:25:32Z
+updated: 2026-12-05T17:44:09Z
 ---
 
 ### Problem
@@ -34,6 +34,13 @@ Failure scenario:
 
 ## Acceptance criteria
 
-- [ ] After-hours runs do not prune `notified.json` entries newer than the persisted `last-work-run` timestamp
-- [ ] An urgent item notified early in a weekend or multi-day `work_hours.off` period is still recognized as `repeat` at the next work-hours run even if another urgent item notifies >24h later
-- [ ] Unit tests verify multi-day weekend/vacation pruning behavior; `task test` and `task typecheck` pass
+- [x] After-hours runs do not prune `notified.json` entries newer than the persisted `last-work-run` timestamp
+  Evidence: src/main.ts reads last-work-run unconditionally and passes retentionFrom(from, lastWorkRecorded, windowBounds) to record() when writing notified.json (commit 4d8fec4)
+- [x] An urgent item notified early in a weekend or multi-day `work_hours.off` period is still recognized as `repeat` at the next work-hours run even if another urgent item notifies >24h later
+  Evidence: Verified by src/items.test.ts multi-day weekend and vacation test: item A notified Saturday stays repeat(sent, A) === true after Sunday (>24h) and Wednesday alerts until work hours resume
+- [x] Unit tests verify multi-day weekend/vacation pruning behavior; `task test` and `task typecheck` pass
+  Evidence: Added weekend/vacation and scheduled-window retention tests in src/items.test.ts; task test (61 pass, 0 fail), task typecheck, and task check:staged all passed
+
+## Summary
+
+Added retentionFrom() in src/items.ts and wired src/main.ts to read last-work-run unconditionally and include scheduled source windows when pruning notified.json. Verified with new tests in src/items.test.ts, task test (61 pass), task typecheck, and task check:staged. Merged commit 4d8fec4 into main and removed worktree.

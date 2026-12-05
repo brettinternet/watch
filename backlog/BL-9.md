@@ -1,12 +1,12 @@
 ---
 id: BL-9
 title: Reuse the open Slack MCP server for built-in mark_read instead of spawning a second instance
-status: todo
+status: done
 type: refactor
 priority: high
 labels: [perf, slack]
 created: 2026-12-05T17:25:54Z
-updated: 2026-12-05T17:25:54Z
+updated: 2026-12-05T17:48:33Z
 ---
 
 ### Problem
@@ -32,7 +32,15 @@ That adds an extra process boot, Slack re-authentication, and unread scan on alm
 
 ## Acceptance criteria
 
-- [ ] Built-in `mark_read` uses the already-open per-workspace `SlackServer` from collection instead of spawning a second `slack-mcp-server` process
-- [ ] Slack sessions are still closed before external command actions (`runAction`) run
-- [ ] Marking read still respects every safety check in `readUpTo` and `lastRead` (never moves a channel's read marker backward, never marks truncated/excluded/`mentions_only` channels)
-- [ ] `task test`, `task typecheck`, and `src/builtins.test.ts` pass
+- [x] Built-in `mark_read` uses the already-open per-workspace `SlackServer` from collection instead of spawning a second `slack-mcp-server` process
+  Evidence: src/builtins.ts reuses ctx.servers.get(source).callText via SlackServer opened with markRead enabled only when configured actions include mark_read; commit 9216e13
+- [x] Slack sessions are still closed before external command actions (`runAction`) run
+  Evidence: src/main.ts calls await closeSlack(servers) immediately after runBuiltins and before runAction (and after if (triaged) / in finally)
+- [x] Marking read still respects every safety check in `readUpTo` and `lastRead` (never moves a channel's read marker backward, never marks truncated/excluded/`mentions_only` channels)
+  Evidence: src/builtins.test.ts verifies readUpTo, lastRead forward-only check, excluded channels, max_messages_per_channel truncation, and mentions_only skipping
+- [x] `task test`, `task typecheck`, and `src/builtins.test.ts` pass
+  Evidence: task typecheck, task test (73 pass), bun test src/builtins.test.ts (4 pass), task check:staged, and task triage -- --dry-run (exit 78 NOOP) all passed
+
+## Summary
+
+Merged commit 9216e13 into main. Reused open SlackServer (with callText and opt-in markRead on openServer/serverEnv) for built-in mark_read, closing Slack sessions right after runBuiltins and before runAction. Verified with task typecheck, task test (73 pass), bun test src/builtins.test.ts (4 pass), task check:staged, and task triage -- --dry-run. Review pass clean; worktree and branch removed.

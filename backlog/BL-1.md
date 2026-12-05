@@ -1,12 +1,12 @@
 ---
 id: BL-1
 title: Prevent repeated items from re-firing command actions and misprioritized notifications
-status: todo
+status: done
 type: bug
 priority: high
 labels: [bug, reliability]
 created: 2026-12-05T17:25:32Z
-updated: 2026-12-05T17:25:32Z
+updated: 2026-12-05T17:46:32Z
 ---
 
 ### Problem
@@ -40,7 +40,11 @@ Two related bugs live in notification/action dispatch (`src/main.ts:449,471-505`
 
 ## Acceptance criteria
 
-- [ ] Command actions (`action.run`) match only non-repeated items (`news`), while idempotent built-in actions (`action.do`) keep working as intended
-- [ ] A loud command action firing below `notify.min_priority` never passes `priority = "none"` to `tellArgv` (uses at least `low`, or the highest priority among matched loud items)
-- [ ] Floored VIP/priority-channel signals skipped by the LLM get a valid non-empty category and do not concatenate onto placeholder no-action LLM summary lines
-- [ ] Unit tests cover repeat suppression for command actions, loud-action notification priority, and forced VIP summary merging; `task test` and `task typecheck` pass
+- [x] Command actions (`action.run`) match only non-repeated items (`news`), while idempotent built-in actions (`action.do`) keep working as intended
+  Evidence: src/actions.ts actionRuns() accepts isRepeat and skips action.run on repeated items while keeping action.do; wired in src/main.ts with !newsSet.has(i) and covered by src/actions.test.ts (commit 5133abf)
+- [x] A loud command action firing below `notify.min_priority` never passes `priority = "none"` to `tellArgv` (uses at least `low`, or the highest priority among matched loud items)
+  Evidence: src/actions.ts loudPriority() clamps loud command notification priority to at least low (highest priority among loud runs, never none); wired in src/main.ts carrier dispatch and covered by src/actions.test.ts (commit 5133abf)
+- [x] Floored VIP/priority-channel signals skipped by the LLM get a valid non-empty category and do not concatenate onto placeholder no-action LLM summary lines
+  Evidence: src/items.ts fallbackCategory() assigns request/fyi/first-configured category to skipped floored signals, and toItems() omits t.summary placeholder lines when restTop === none; covered by src/items.test.ts (commit 5133abf)
+- [x] Unit tests cover repeat suppression for command actions, loud-action notification priority, and forced VIP summary merging; `task test` and `task typecheck` pass
+  Evidence: Added unit tests in src/actions.test.ts and src/items.test.ts; task test (70 pass, 0 fail) and task typecheck passed on main after merge (commit 5133abf)
