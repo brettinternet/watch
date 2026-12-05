@@ -36,6 +36,23 @@ export const repeat = (notified: Notified, i: Item) =>
     return !!n && rank(n.priority) >= rank(i.priority);
   });
 
+/**
+ * Earliest timestamp `notified.json` must retain so neither the next work-hours catch-up nor any
+ * scheduled source window can re-collect an already-notified item after its dedupe entry was
+ * pruned.
+ */
+export function retentionFrom(
+  from: number,
+  lastWork?: number,
+  windows: readonly (number | undefined)[] = [],
+): number {
+  let min = from;
+  for (const t of [lastWork, ...windows]) {
+    if (t !== undefined && Number.isFinite(t) && t < min) min = t;
+  }
+  return min;
+}
+
 /** Records the items a notification carried, dropping entries from before `from`. */
 export function record(notified: Notified, items: Item[], now: number, from: number): Notified {
   const at = new Date(now).toISOString();

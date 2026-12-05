@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Config } from "./config";
-import { floorOf, record, repeat, toItems } from "./items";
+import { floorOf, record, repeat, retentionFrom, toItems } from "./items";
 import type { Triage } from "./llm";
 import type { Signal } from "./signal";
 
@@ -108,4 +108,54 @@ test("a status update re-notifies only when its priority rises", () => {
   sent = record(sent, [at("low")], 3 * day, 0);
   expect(repeat(sent, at("high"))).toBe(true);
   expect(repeat(record(sent, [], 5 * day, 4 * day), at("low"))).toBe(false);
+});
+
+test("after-hours notifications retain entries back to last-work-run across weekends and vacations", () => {
+  const hour = 3_600_000;
+  const maxAge = 24 * hour;
+  const urgent = (id: string) => ({
+    priority: "high" as const,
+    category: "incident",
+    reason: id,
+    signals: [sig("#ops", "Pager", id)],
+  });
+
+  const friWork = Date.parse("2026-05-01T17:50:00Z");
+  const satAlert = Date.parse("2026-05-02T10:00:00Z");
+  const sunAlert = Date.parse("2026-05-03T11:00:00Z"); // >24h after satAlert
+  const wedAlert = Date.parse("2026-05-06T14:00:00Z"); // multi-day work_hours.off vacation
+  const thuWork = Date.parse("2026-05-07T08:00:00Z");
+
+  const itemA = urgent("alert-a");
+  const itemB = urgent("alert-b");
+  const itemC = urgent("alert-c");
+
+  // Saturday after-hours notification records item A.
+  let sent = record({}, [itemA], satAlert, retentionFrom(satAlert - maxAge, friWork));
+  // Sunday after-hours (>24h later) notifies item B; item A must not be pruned.
+  sent = record(sent, [itemB], sunAlert, retentionFrom(sunAlert - maxAge, friWork));
+  expect(repeat(sent, itemA)).toBe(true);
+  expect(repeat(sent, itemB)).toBe(true);
+
+  // Days later during a multi-day vacation, item C notifies; A and B stay retained.
+  sent = record(sent, [itemC], wedAlert, retentionFrom(wedAlert - maxAge, friWork));
+  expect(repeat(sent, itemA)).toBe(true);
+  expect(repeat(sent, itemB)).toBe(true);
+  expect(repeat(sent, itemC)).toBe(true);
+
+  // Once work hours resume and advance last-work-run, entries older than maxAge + last-work-run prune.
+  const friNext = thuWork + 30 * hour;
+  sent = record(sent, [], friNext, retentionFrom(friNext - maxAge, thuWork));
+  expect(repeat(sent, itemA)).toBe(false);
+  expect(repeat(sent, itemC)).toBe(false);
+});
+
+test("retentionFrom also respects scheduled source windows older than from and last-work-run", () => {
+  const day = 86_400_000;
+  const from = 10 * day;
+  const lastWork = 10 * day + 3_600_000;
+  const weeklySource = 4 * day;
+
+  expect(retentionFrom(from, lastWork, [weeklySource, undefined, Number.NaN])).toBe(weeklySource);
+  expect(retentionFrom(from, undefined, [])).toBe(from);
 });

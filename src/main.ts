@@ -26,7 +26,7 @@ import {
   update as updateFollowups,
   watchedPrs,
 } from "./followups";
-import { floorOf, itemLine, type Notified, record, repeat, toItems } from "./items";
+import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
 import { clip, joinSummary, triage, type Triage } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { recheck } from "./recheck";
@@ -158,11 +158,12 @@ async function run(
   log.failures = failures;
 
   // A work-hours run reaches back to the previous one, so held messages older than max_age count.
+  // Read last-work-run unconditionally so after-hours runs keep notified.json entries back to it.
   const lastWorkPath = join(stateDir, "last-work-run");
-  const lastWork =
-    !afterHours && existsSync(lastWorkPath)
-      ? Date.parse(readFileSync(lastWorkPath, "utf8")) || Infinity
-      : Infinity;
+  const lastWorkRecorded = existsSync(lastWorkPath)
+    ? Date.parse(readFileSync(lastWorkPath, "utf8")) || undefined
+    : undefined;
+  const lastWork = !afterHours && lastWorkRecorded ? lastWorkRecorded : Infinity;
   const from = Math.min(now - cfg.max_age, lastWork);
   const minTs = String(Math.floor(from / 1000));
   const since = new Date(from).toISOString();
@@ -180,20 +181,26 @@ async function run(
     stateDir,
     afterHours ? "after-hours-collected.json" : "collected.json",
   );
-  const ownCollected = readState<Collected>(collectedPath);
-  const lastCollected = afterHours
-    ? later(readState<Collected>(join(stateDir, "collected.json")), ownCollected)
-    : ownCollected;
+  const workCollected = readState<Collected>(join(stateDir, "collected.json"));
+  const ownCollected = afterHours ? readState<Collected>(collectedPath) : workCollected;
+  const lastCollected = afterHours ? later(workCollected, ownCollected) : ownCollected;
   const scheduled = sourceEntries(cfg).flatMap(([id, s]) =>
     s.schedule ? [[id, s.schedule] as const] : [],
   );
   const windows: Windows = {};
   const skipped = new Set<string>();
+  const windowBounds: number[] = [];
   for (const [id, schedule] of scheduled) {
     const last = lastCollected[id] ? Date.parse(lastCollected[id]) : undefined;
-    if (last !== undefined && last < from) windows[id] = String(Math.floor(last / 1000));
+    if (last !== undefined && Number.isFinite(last)) {
+      if (last < from) windows[id] = String(Math.floor(last / 1000));
+      windowBounds.push(last);
+    }
+    const workLast = workCollected[id] ? Date.parse(workCollected[id]) : undefined;
+    if (workLast !== undefined && Number.isFinite(workLast)) windowBounds.push(workLast);
     if (!due(schedule, last, now)) skipped.add(id);
   }
+  const notifiedFrom = retentionFrom(from, lastWorkRecorded, windowBounds);
   if (skipped.size) console.log(`not due: ${[...skipped].join(", ")}`);
   const ran = new Set<string>();
 
@@ -492,7 +499,7 @@ async function run(
       notified = log.notified = true;
       if (above) {
         const carried = items.filter((i) => rank(i.priority) >= rank(minPriority));
-        writeState(notifiedPath, record(sent, carried, now, from));
+        writeState(notifiedPath, record(sent, carried, now, notifiedFrom));
       }
       // A reminder clipped out of the message wasn't delivered, so it stays due.
       const remindable = new Set(reminders.map(([id]) => id));
