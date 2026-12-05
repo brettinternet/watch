@@ -4,5 +4,49 @@
 set -eu
 cd "$(dirname "$0")/.."
 cmp -s bun.lock node_modules/.installed-bun.lock && exit 0
+
+mkdir -p node_modules
+lockdir="node_modules/.deps.lock"
+pidfile="$lockdir/pid"
+tmp="node_modules/.installed-bun.lock.$$"
+
+cleanup() {
+  rm -f "$pidfile" "$tmp"
+  rmdir "$lockdir" 2>/dev/null || true
+}
+
+waited=0
+while ! mkdir "$lockdir" 2>/dev/null; do
+  if [ -f "$pidfile" ]; then
+    holder=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      if mkdir "$lockdir.reclaim" 2>/dev/null; then
+        holder=$(cat "$pidfile" 2>/dev/null || true)
+        if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+          rm -f "$pidfile"
+          rmdir "$lockdir" 2>/dev/null || true
+        fi
+        rmdir "$lockdir.reclaim" 2>/dev/null || true
+        continue
+      fi
+    fi
+  fi
+  waited=$((waited + 1))
+  if [ "$waited" -ge 300 ]; then
+    echo "scripts/deps: timed out waiting for $lockdir" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+printf '%s\n' "$$" > "$pidfile"
+
+# Re-check now that we hold the lock; another process may have just finished installing.
+cmp -s bun.lock node_modules/.installed-bun.lock && exit 0
 mise exec bun -- bun install --frozen-lockfile
-cp bun.lock node_modules/.installed-bun.lock
+cp bun.lock "$tmp"
+mv -f "$tmp" node_modules/.installed-bun.lock

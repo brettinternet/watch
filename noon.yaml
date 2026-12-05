@@ -19,7 +19,7 @@ jobs:
     description: >
       Notify today's meetings from the Outlook Calendar app's Home tab in Slack.
       Noop (78) means no meetings today or not a work day (triage.yaml work_hours). A missed run catches up once on wake.
-    schedule: "${AGENDA_SCHEDULE:-30 7 * * 1-5}"
+    schedule: "${AGENDA_SCHEDULE:-32 7 * * 1-5}"
     timeout: 5m
     overlap: skip
     noop_exit_code: 78
@@ -31,7 +31,7 @@ jobs:
       Notify the previous work day's PRs opened, merged, and reviewed and issue status changes,
       alongside the agenda. Noop (78) means nothing to report, no github, linear, or jira source,
       or not a work day. A missed run catches up once on wake.
-    schedule: "${STANDUP_SCHEDULE:-30 7 * * 1-5}"
+    schedule: "${STANDUP_SCHEDULE:-35 7 * * 1-5}"
     timeout: 5m
     overlap: skip
     noop_exit_code: 78
@@ -42,7 +42,7 @@ jobs:
     description: >
       Fast-forward this checkout to its upstream and install dependencies.
       Noop (78) means already current.
-    schedule: "${UPDATE_SCHEDULE:-0 * * * *}"
+    schedule: "${UPDATE_SCHEDULE:-7 * * * *}"
     timeout: 5m
     missed: skip
     overlap: skip

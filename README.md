@@ -181,9 +181,9 @@ All gitignored or in `.git`.
 # .noon.vars (defaults)
 TRIAGE_SCHEDULE="*/15 * * * *"
 TRIAGE_TIMEOUT=10m
-AGENDA_SCHEDULE="30 7 * * 1-5"   # set with STANDUP_SCHEDULE to keep them together
-STANDUP_SCHEDULE="30 7 * * 1-5"
-UPDATE_SCHEDULE="0 * * * *"
+AGENDA_SCHEDULE="32 7 * * 1-5"   # staggered from triage (:30) and standup (:35)
+STANDUP_SCHEDULE="35 7 * * 1-5"
+UPDATE_SCHEDULE="7 * * * *"
 ```
 
 ## How a run works
