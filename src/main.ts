@@ -29,7 +29,7 @@ import {
 } from "./followups";
 import type { HttpCache } from "./http";
 import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
-import { joinSummary, triage, type Triage } from "./llm";
+import { capSignals, joinSummary, triage, type Triage } from "./llm";
 import { assembleNotifications, notify, tellArgv } from "./notify";
 import { recheck } from "./recheck";
 import {
@@ -306,18 +306,28 @@ async function run(
     [...ran].sort().map((id) => [id, all.filter((s) => sourceId(s) === id).length]),
   );
   log.new = fresh.length;
+  // Cap backlog spikes before triage so m1..mN stay aligned across triage, verify, toItems, and
+  // cursor advancement (dropped signals keep their cursors untouched for the next run).
+  const capped = capSignals(cfg, fresh);
+  if (capped.truncated > 0) {
+    console.log(
+      `prompt capped: truncated ${capped.truncated} signals (kept ${capped.signals.length} of ${fresh.length})`,
+    );
+  }
+  fresh = capped.signals;
 
+  const notifiedPath = join(stateDir, "notified.json");
+  const sent = readState<Notified>(notifiedPath);
   if (fresh.length > 0) {
     try {
       // Stale ownership only costs context, so a failed refresh keeps the last one.
       await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
         console.warn(`owners: ${message(e)}`),
       );
-      result = await triage(root, cfg, fresh, [], afterHours);
+      result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
       // Filled as research runs finish, so their cost is logged even if the second pass fails.
       const research: ResearchLog[] = [];
       try {
-        const sent = readState<Notified>(join(stateDir, "notified.json"));
         ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
           afterHours,
           sent,
@@ -409,8 +419,6 @@ async function run(
   const triaged = result ? toItems(result, fresh, Object.keys(cfg.categories)) : undefined;
   const items = triaged?.items ?? [];
   // An item already notified at its priority doesn't notify again; one that escalates does.
-  const notifiedPath = join(stateDir, "notified.json");
-  const sent = readState<Notified>(notifiedPath);
   const news = items.filter((i) => !repeat(sent, i));
   const priority = news.reduce<Priority>(
     (p, i) => (rank(i.priority) > rank(p) ? i.priority : p),

@@ -3,7 +3,7 @@ import { type Config, type Priority, rank } from "./config";
 import { refs } from "./followups";
 import { type Notified, raised, repeat } from "./items";
 import { type Context, triage, type Triage } from "./llm";
-import { picks, research, type ResearchLog } from "./research";
+import { type Pick, picks, research, type ResearchLog } from "./research";
 import { compareTs, type Signal } from "./signal";
 import { resolvePr } from "./sources/github";
 import { resolveJiraIssue } from "./sources/jira";
@@ -123,6 +123,22 @@ export function lookups(
     );
 }
 
+const PR_STATE = /^PR #\d+ ".*": (\w+)/i;
+
+/**
+ * Whether a review item's looked-up PR state signals show every linked PR is already merged or
+ * closed, so launching a research agent would be wasted work.
+ */
+export function prResolved(pick: Pick, context: Context, expectedPrs = 1): boolean {
+  if (pick.item.category !== "review") return false;
+  const states = context
+    .filter((c) => c.signal.kind === "github" && c.signal.key.endsWith(":state"))
+    .map((c) => PR_STATE.exec(c.signal.text)?.[1]?.toLowerCase())
+    .filter((s): s is string => Boolean(s));
+  const min = Math.max(1, expectedPrs);
+  return states.length >= min && states.every((s) => s === "merged" || s === "closed");
+}
+
 /**
  * Runs the look-ups the LLM asked for, then research for items matching a research profile that
  * haven't already been notified (`sent`), and triages once more with what they found; otherwise,
@@ -177,8 +193,17 @@ export async function verify(
     }
   }
   // Each item's research sees what was looked up for it, and runs alongside the others.
+  const toResearch = researched.filter((p) => {
+    const forItem = context.filter((c) => p.ids.includes(c.for));
+    const expectedPrs = wanted.filter((l) => l.pr && p.ids.includes(l.for)).length;
+    if (prResolved(p, forItem, expectedPrs)) {
+      console.log(`research ${p.profile} skipped: linked PR already merged or closed`);
+      return false;
+    }
+    return true;
+  });
   const briefs = await Promise.all(
-    researched.map(async (p) => {
+    toResearch.map(async (p) => {
       const forItem = context.filter((c) => p.ids.includes(c.for));
       const { signal, log } = await research(root, cfg, p, forItem);
       opts.research.push(log);
@@ -187,11 +212,14 @@ export async function verify(
     }),
   );
   for (const b of briefs) if (b) context.push(b);
-  const labels = [...wanted.map((l) => l.label), ...researched.map((p) => `research ${p.profile}`)];
+  const labels = [...wanted.map((l) => l.label), ...toResearch.map((p) => `research ${p.profile}`)];
   console.log(`context: ${context.length} entries from ${labels.join(", ")}`);
   return {
     triage: context.length
-      ? await (opts.triage ?? triage)(root, cfg, fresh, context, afterHours)
+      ? await (opts.triage ?? triage)(root, cfg, fresh, context, afterHours, {
+          sent: opts.sent,
+          fast: false,
+        })
       : first,
     checked,
   };

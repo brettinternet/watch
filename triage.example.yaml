@@ -2,6 +2,8 @@
 # Deep-merges over triage.yaml (lists replace). See README.
 llm:
   agent: claude # claude | pi | command
+  # args: [--model, sonnet]      # pass 2 synthesis (and default when fast_args is unset)
+  # fast_args: [--model, haiku]  # pass 1 triage and follow-up recheck
 # Grouped by kind, then named; the name sets the env prefix, e.g. SLACK_ACME_.
 sources:
   slack:

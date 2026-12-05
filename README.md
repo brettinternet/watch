@@ -59,7 +59,8 @@ JIRA_ACME_API_TOKEN=...    # https://id.atlassian.com/manage-profile/security/ap
 # triage.local.yaml (scaffolded from triage.example.yaml)
 llm:
     agent: pi # default: claude
-    args: [--model, sonnet]
+    args: [--model, sonnet] # pass 2 synthesis (and default when fast_args is unset)
+    fast_args: [--model, haiku] # optional: cheaper/faster model for pass 1 triage and follow-up recheck
 sources:
     slack:
         acme: {}
@@ -193,13 +194,13 @@ UPDATE_SCHEDULE="7 * * * *"
 1. **Collect** from every due source, plus Slack thread replies the unread scan misses. Nothing is marked read.
 2. **Drop** what's handled (`.state/cursors.json`) or older than `max_age`.
 3. **Tag** each Slack message with who it's for (DM, me, my thread, my team, everyone, others, likely answer, group DM), its author's title, and any VIP/channel floor. With `github` sources, the prompt also gets your login, teams (needs `read:org`), and the CODEOWNERS patterns naming you (cached a day in `.state/owners.json`).
-4. **Triage**: one tool-less LLM call groups messages into items with priority and category.
+4. **Triage**: one tool-less LLM call (using `llm.fast_args` when set, falling back to `llm.args`) groups messages into items with priority and category. Large backlogs are capped to `max_signals` (default 100) and `max_signals_per_channel` (default 25) — prioritizing floors, direct messages/mentions/threads, and newest — with dropped signals left unhandled for the next run. Signals already in `.state/notified.json` carry `previously_notified` so repeats don't headline over new items.
 5. **Look up**: for up to three items at or above `notify.min_priority`, the LLM may ask code to fetch, read-only and in-scope only:
     - a Slack thread with recent channel messages
     - `owner/repo#N` in configured repos: state, failing checks, size, latest comments and reviews (linked PRs are fetched without asking, so a merged PR isn't news)
     - `ABC-123` in configured Linear/Jira workspaces, with latest comments
 
-    Matching items also get a [research](#research) brief. A second call re-triages with the results, then floors apply. Overall priority is the highest item's.
+    Matching items also get a [research](#research) brief (skipped for `review` items whose looked-up PRs are already merged or closed). A second call (using `llm.args`) re-triages with the results, then floors apply. Overall priority is the highest item's.
 
 6. **Notify** with `notify.args[priority]` if it reaches `notify.min_priority`. Emergency repeats every `retry` until acknowledged or `expire`. Items already sent at that priority or higher don't count (`.state/notified.json`), so a status page incident notifies only when it escalates.
 7. **Act**: run matching actions, advance cursors, open [follow-ups](#follow-ups).

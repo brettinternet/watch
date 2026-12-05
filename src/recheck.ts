@@ -85,7 +85,9 @@ export async function recheck(
     `## Loops\n\n<loops>\n${data.join("\n")}\n</loops>`,
     `## Output\n\nRespond with only a JSON object matching this JSON Schema:\n\n${JSON.stringify(jsonSchema)}`,
   ].join("\n\n");
-  const out = Output.parse(agentJson(cfg.llm.agent, await run(cfg.llm, prompt, jsonSchema)));
+  const out = Output.parse(
+    agentJson(cfg.llm.agent, await run(cfg.llm, prompt, jsonSchema, { fast: true })),
+  );
 
   const next = { ...ledger };
   for (const t of threads) next[t.id] = { ...next[t.id]!, recheckedTs: t.latestTs };

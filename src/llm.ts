@@ -2,9 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { type Config, Priority, sourceEntries } from "./config";
+import { type Config, Priority, rank, sourceEntries } from "./config";
+import type { Notified } from "./items";
 import { aboutMe } from "./owners";
-import { type Signal, sourceId } from "./signal";
+import { compareTs, type Signal, sourceId } from "./signal";
 
 export const PROMPT_FILES = ["prompts/triage.md", "triage.local.md"];
 
@@ -38,22 +39,82 @@ type TriageSchema = ReturnType<typeof triageSchema>;
 export type Triage = Omit<z.infer<TriageSchema>, "summary"> & { summary: string };
 
 /** Agents run with no tools: message text is untrusted and must not be able to act. */
-function argv(llm: Config["llm"], jsonSchema: object): string[] {
+export function agentArgv(llm: Config["llm"], jsonSchema: object, fast = false): string[] {
+  const args = fast && llm.fast_args !== undefined ? llm.fast_args : llm.args;
   switch (llm.agent) {
     case "claude":
       return [
         "claude", "-p", "--output-format", "json", "--json-schema", JSON.stringify(jsonSchema),
         "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-        "--disable-slash-commands", ...llm.args,
+        "--disable-slash-commands", ...args,
       ]; // prettier-ignore
     case "pi":
       return [
         "pi", "--print", "--no-tools", "--no-session", "--no-context-files", "--no-extensions",
-        "--no-skills", "--no-prompt-templates", "--no-mcp", ...llm.args,
+        "--no-skills", "--no-prompt-templates", "--no-mcp", ...args,
       ]; // prettier-ignore
     case "command":
-      return [...llm.command!, ...llm.args];
+      return [...llm.command!, ...args];
   }
+}
+
+const DIRECT_TO = new Set(["dm", "me", "my_thread", "after_me"]);
+
+function retentionPriority(s: Signal): number {
+  if (s.floor) return 3 + rank(s.floor);
+  if (s.to && DIRECT_TO.has(s.to)) return 3;
+  return 0;
+}
+
+function compareRetention(a: Signal, b: Signal): number {
+  return (
+    retentionPriority(b) - retentionPriority(a) ||
+    compareTs(b.ts, a.ts) ||
+    b.time.localeCompare(a.time)
+  );
+}
+
+/**
+ * Caps signals per channel (`max_signals_per_channel`) and overall (`max_signals`), keeping
+ * floored, direct-to-me (`dm`, `me`, `my_thread`, `after_me`), and newest signals first while
+ * preserving the original conversation order of the kept signals.
+ */
+export function capSignals(
+  cfg: Pick<Config, "max_signals" | "max_signals_per_channel">,
+  signals: Signal[],
+): { signals: Signal[]; truncated: number } {
+  const indexed = signals.map((signal, index) => ({ signal, index }));
+  const byChannel = new Map<string, { signal: Signal; index: number }[]>();
+  for (const entry of indexed) {
+    const key = `${sourceId(entry.signal)}\0${entry.signal.channel}`;
+    const list = byChannel.get(key);
+    if (list) list.push(entry);
+    else byChannel.set(key, [entry]);
+  }
+  const afterChannelCap: { signal: Signal; index: number }[] = [];
+  for (const group of byChannel.values()) {
+    if (group.length <= cfg.max_signals_per_channel) {
+      afterChannelCap.push(...group);
+    } else {
+      afterChannelCap.push(
+        ...[...group]
+          .sort((a, b) => compareRetention(a.signal, b.signal))
+          .slice(0, cfg.max_signals_per_channel),
+      );
+    }
+  }
+  const kept =
+    afterChannelCap.length <= cfg.max_signals
+      ? afterChannelCap
+      : [...afterChannelCap]
+          .sort((a, b) => compareRetention(a.signal, b.signal))
+          .slice(0, cfg.max_signals);
+  if (kept.length === signals.length) return { signals, truncated: 0 };
+  const keptIndices = new Set(kept.map((e) => e.index));
+  return {
+    signals: signals.filter((_, i) => keptIndices.has(i)),
+    truncated: signals.length - kept.length,
+  };
 }
 
 /** Messages and current states looked up for flagged items; `for` is the message id they explain. */
@@ -63,7 +124,12 @@ export type Context = { for: string; signal: Signal }[];
  * One message as a JSON line. Escaping `<` and `>` keeps any field from closing the
  * `<messages>` or `<context>` block and passing its text off as instructions.
  */
-export const messageLine = (cfg: Config, s: Signal, extra: Record<string, string>) =>
+export const messageLine = (
+  cfg: Config,
+  s: Signal,
+  extra: Record<string, string>,
+  sent?: Notified,
+) =>
   JSON.stringify({
     ...extra,
     kind: s.kind,
@@ -76,6 +142,7 @@ export const messageLine = (cfg: Config, s: Signal, extra: Record<string, string
     ...(s.thread ? { in_thread: true } : {}),
     ...(s.to ? { to: s.to } : {}),
     ...(s.floor ? { min_priority: s.floor } : {}),
+    ...(sent?.[s.key] ? { previously_notified: sent[s.key]!.priority } : {}),
     text: s.text.length > cfg.max_text ? `${s.text.slice(0, cfg.max_text)}…` : s.text,
   }).replace(/[<>]/g, (c) => (c === "<" ? "\\u003c" : "\\u003e"));
 
@@ -86,19 +153,26 @@ export function buildPrompt(
   jsonSchema: object,
   context: Context = [],
   afterHours?: Priority,
+  sent?: Notified,
 ): string {
+  const { signals: kept, truncated } = capSignals(cfg, signals);
+  if (truncated > 0) {
+    console.log(
+      `prompt capped: truncated ${truncated} signals (kept ${kept.length} of ${signals.length})`,
+    );
+  }
   const instructions = PROMPT_FILES.map((f) => join(root, f))
     .filter(existsSync)
     .map((p) => readFileSync(p, "utf8").trim());
   const categories = Object.entries(cfg.categories).map(([k, v]) => `- ${k}: ${v}`);
-  const present = new Set(signals.map(sourceId));
+  const present = new Set(kept.map(sourceId));
   const notes = sourceEntries(cfg).flatMap(([id, s]) =>
     s.instructions && present.has(id)
       ? [`- ${id}: ${s.instructions.trim().replace(/\s+/g, " ")}`]
       : [],
   );
   const me = aboutMe(root);
-  const messages = signals.map((s, i) => messageLine(cfg, s, { id: `m${i + 1}` }));
+  const messages = kept.map((s, i) => messageLine(cfg, s, { id: `m${i + 1}` }, sent));
   const extra = context.map((c) => messageLine(cfg, c.signal, { for: c.for }));
   return [
     ...instructions,
@@ -110,7 +184,7 @@ export function buildPrompt(
           `## After hours\n\nIt is outside my work hours. The title and summary cover only items at ${afterHours} priority or higher; everything else waits for my next work-hours summary. Rate and list every item as usual.`,
         ]
       : []),
-    ...(signals.some((s) => s.floor)
+    ...(kept.some((s) => s.floor)
       ? [
           "## Minimum priorities\n\nMessages with a min_priority come from people or channels I always want to hear about. Put each in an item rated at least that priority, and include it in the summary. Summarize what they said or need as usual; never mention min_priority or that they are always surfaced.",
         ]
@@ -173,11 +247,13 @@ export async function triage(
   signals: Signal[],
   context: Context = [],
   afterHours?: Priority,
+  opts?: { sent?: Notified; fast?: boolean },
 ): Promise<Triage> {
   const schema = triageSchema(Object.keys(cfg.categories));
   const jsonSchema = toJsonSchema(schema);
-  const prompt = buildPrompt(root, cfg, signals, jsonSchema, context, afterHours);
-  return parseOutput(cfg.llm.agent, await runAgent(cfg.llm, prompt, jsonSchema), schema);
+  const prompt = buildPrompt(root, cfg, signals, jsonSchema, context, afterHours, opts?.sent);
+  const fast = opts?.fast ?? context.length === 0;
+  return parseOutput(cfg.llm.agent, await runAgent(cfg.llm, prompt, jsonSchema, { fast }), schema);
 }
 
 export const toJsonSchema = (schema: z.ZodType) => z.toJSONSchema(schema, { target: "draft-7" }); // claude rejects 2020-12
@@ -187,8 +263,9 @@ export async function runAgent(
   llm: Config["llm"],
   prompt: string,
   jsonSchema: object,
+  opts?: { fast?: boolean },
 ): Promise<string> {
-  const cmd = argv(llm, jsonSchema);
+  const cmd = agentArgv(llm, jsonSchema, opts?.fast);
   const proc = Bun.spawn(cmd, {
     cwd: tmpdir(), // keep repository context files out of the model's view
     stdin: new Blob([prompt]),

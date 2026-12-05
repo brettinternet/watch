@@ -75,15 +75,18 @@ test("recheck records recheckedTs and skips unchanged threads on later runs", as
   };
 
   let calls = 0;
+  let fastFlags: (boolean | undefined)[] = [];
   let handled: { loop: string; reason: string }[] = [];
-  const fakeRun = async () => {
+  const fakeRun: Parameters<typeof recheck>[5] = async (_llm, _prompt, _schema, opts) => {
     calls++;
+    fastFlags.push(opts?.fast);
     return JSON.stringify({ structured_output: { handled } });
   };
 
   // First run: thread has a reply from Pat (120.0), LLM says still open -> records recheckedTs.
   const afterFirst = await recheck(cfg, servers, ledger, ["a1"], 1_000, fakeRun);
   expect(calls).toBe(1);
+  expect(fastFlags).toEqual([true]);
   expect(afterFirst.a1!.recheckedTs).toBe("120.0");
   expect(afterFirst.a1!.closed).toBeUndefined();
 

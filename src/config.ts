@@ -361,10 +361,13 @@ export const Config = z
     version: z.literal(1),
     max_age: Duration.prefault("24h"),
     max_text: z.number().int().positive().default(800),
+    max_signals: z.number().int().positive().default(100),
+    max_signals_per_channel: z.number().int().positive().default(25),
     llm: z
       .object({
         agent: z.enum(["claude", "pi", "command"]).default("claude"),
         args: z.array(z.string()).default([]),
+        fast_args: z.array(z.string()).optional(),
         command: Argv.optional(),
         timeout: Duration.prefault("3m"),
       })

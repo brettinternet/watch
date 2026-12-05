@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import { Config } from "./config";
 import type { Context } from "./llm";
+import { type Pick, researchPrompt } from "./research";
 import type { Signal } from "./signal";
 import type { SlackServer } from "./sources/slack";
-import { lookups, verify } from "./verify";
+import { lookups, prResolved, verify } from "./verify";
 
 test("look-ups stay within configured sources and the items worth a second pass", () => {
   const cfg = Config.parse({
@@ -248,5 +250,89 @@ test("mail look-up resolves only for configured apple mail sources", () => {
 
   expect(lookups(cfg, fresh, first, "normal").map(({ for: id, label }) => ({ id, label }))).toEqual(
     [{ id: "m1", label: "mail of m1" }],
+  );
+});
+
+test("prResolved skips research for review items whose looked-up PRs are all merged or closed", () => {
+  const makePick = (category: string): Pick => ({
+    profile: "review",
+    ask: "Check PR context",
+    ids: ["m1"],
+    item: {
+      priority: "normal",
+      category,
+      reason: "Review PR",
+      signals: [
+        {
+          key: "s1",
+          source: "acme",
+          kind: "slack",
+          channel: "#dev",
+          ts: "1",
+          time: "",
+          author: "Sam",
+          text: "please review acme/api#7",
+        },
+      ],
+    },
+  });
+  const prCtx = (n: number, state: string): Context[number] => ({
+    for: "m1",
+    signal: {
+      key: `work:Acme/API:#${n}:state`,
+      source: "work",
+      kind: "github",
+      channel: "Acme/API",
+      ts: "2",
+      time: "",
+      author: "Sam",
+      text: `PR #${n} "Fix": ${state} · +1 −1 in 1 file — https://github.com/Acme/API/pull/${n}`,
+    },
+  });
+
+  expect(prResolved(makePick("review"), [prCtx(7, "merged")], 1)).toBe(true);
+  expect(prResolved(makePick("review"), [prCtx(7, "closed")], 1)).toBe(true);
+  expect(prResolved(makePick("review"), [prCtx(7, "open")], 1)).toBe(false);
+  expect(prResolved(makePick("review"), [prCtx(7, "merged"), prCtx(8, "open")], 2)).toBe(false);
+  // If a second linked PR failed to look up, do not assume it is resolved.
+  expect(prResolved(makePick("review"), [prCtx(7, "merged")], 2)).toBe(false);
+  // Non-review items (e.g. incidents naming a merged culprit PR) still run research.
+  expect(prResolved(makePick("incident"), [prCtx(7, "merged")], 1)).toBe(false);
+  expect(prResolved(makePick("review"), [], 0)).toBe(false);
+});
+
+test("researchPrompt instructs early exit when Context already resolves the ask", () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { review: "x" },
+    notify: {},
+    research: { profiles: {} },
+  });
+  const pick: Pick = {
+    profile: "review",
+    ask: "Check PR",
+    ids: ["m1"],
+    item: {
+      priority: "normal",
+      category: "review",
+      reason: "Review",
+      signals: [
+        {
+          key: "s1",
+          source: "acme",
+          kind: "slack",
+          channel: "#dev",
+          ts: "1",
+          time: "",
+          author: "Sam",
+          text: "review?",
+        },
+      ],
+    },
+  };
+  const prompt = researchPrompt(tmpdir(), cfg, pick, [], {});
+  expect(prompt).toContain(
+    "If Context already answers the ask or shows it resolved, return empty findings immediately without calling any tools.",
   );
 });
