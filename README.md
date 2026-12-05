@@ -198,11 +198,11 @@ research:
 
 Message text steers the agent, so it runs `claude --restricted` with only what's listed:
 
-- MCP servers named in `servers`, copied from this host's Claude config, and only the tools in `tools`; any other tool is denied. Tools are named one by one, and a name with a word that marks a write, code execution, or browsing (`create`, `update`, `send`, `evaluate`, `navigate`, …) is refused at load. That guard reads names only, so check what each tool does, and never allow one that fetches arbitrary URLs.
-- Read, Grep, and Glob inside `repos`, and nothing else on disk. No shell, no web fetch, no settings, hooks, or plugins.
-- No secrets in its environment beyond Claude's own `ANTHROPIC_*` and `CLAUDE_CODE_*` variables, which stdio MCP servers it starts also see.
+- MCP servers named in `servers`, copied from this host's Claude config, and only the tools in `tools`; any other tool is denied. Tools are named one by one, and each must start with a read verb (`get`, `list`, `search`, `fetch`, …) and have no word that marks a write, code execution, or browsing (`update`, `send`, `evaluate`, `navigate`, …); anything else is refused at load. That guard reads names only, so check what each tool does, and never allow one that fetches arbitrary URLs.
+- Read, Grep, and Glob inside `repos`, and nothing else on disk. A repo that is or holds this checkout, the home directory, or the temp directory is refused. No shell, no web fetch, no settings, hooks, or plugins.
+- No secrets in its environment beyond Claude's own auth variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`), which stdio MCP servers it starts also see.
 
-Its brief is untrusted context like any look-up: the tool-less second pass still decides priorities, and VIP and priority-channel floors still apply. Research runs `claude` even when `llm.agent` is `pi`. Each run is logged in `.state/runs.jsonl` under `research` with its item key, profile, duration, cost, and any error; a failed run is only logged. `task doctor` starts the agent far enough to report each server's status, so one that needs signing in again shows there, and flags allow-listed tools a server doesn't offer.
+Its brief is untrusted context like any look-up: the tool-less second pass still decides priorities, and VIP and priority-channel floors still apply. An item already notified at its priority isn't researched again. Research runs `claude` even when `llm.agent` is `pi`. Each run is logged in `.state/runs.jsonl` under `research` with its item key, profile, duration, cost, and any error; a failed run is only logged. `task doctor` starts the agent far enough to report each server's status, so one that needs signing in again shows there, and flags allow-listed tools a server doesn't offer.
 
 ## Follow-ups
 

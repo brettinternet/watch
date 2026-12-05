@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 
 export const PRIORITIES = ["none", "low", "normal", "high", "emergency"] as const;
@@ -256,17 +257,20 @@ const Action = z
   .refine((a) => !a.run !== !a.do, { message: "set exactly one of run or do" });
 export type Action = z.infer<typeof Action>;
 
-// Words in a tool name that mark it as writing, running code, or driving a browser, e.g.
-// add_comment, evaluate_script, or navigate_page. Message text steers the research agent, so it
-// gets none of these. A guardrail on names, not a guarantee: read what each tool does, and never
-// allow one that fetches a URL anywhere on the web.
+// Message text steers the research agent, so a tool it gets must start with a read verb and have
+// no word that marks writing, running code, or driving a browser, e.g. add_comment,
+// evaluate_script, or new_page. A guardrail on names, not a guarantee: read what each tool does,
+// and never allow one that fetches a URL anywhere on the web.
+const READ_VERBS = new Set(
+  "count describe fetch find get list lookup query read search show status view".split(" "),
+);
 const UNSAFE_WORDS = new Set(
   (
     "add append approve archive assign browse cancel click close crawl create delete deploy " +
-    "disable dismiss drag edit enable eval evaluate exec execute fill insert invoke mark merge " +
-    "move navigate patch post publish push put reject remove rename resolve run save schedule " +
-    "scrape send set share snooze start stop submit toggle transition trigger update upload " +
-    "upsert write"
+    "disable dismiss drag edit enable eval evaluate exec execute fill insert invoke kill mark " +
+    "merge move navigate patch post publish push put reject remove rename resolve restart run " +
+    "save schedule scrape send set share snooze start stop submit toggle transition trigger " +
+    "update upload upsert write"
   ).split(" "),
 );
 
@@ -278,13 +282,20 @@ const words = (name: string) =>
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
+/** A configured path with `~` for the home directory, made absolute. */
+export const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
+
 /** Why an allow-listed research tool is refused, or undefined when it's acceptable. */
 export function unsafeTool(tool: string, servers: string[]): string | undefined {
-  const m = /^mcp__(.+?)__(.+)$/.exec(tool);
-  if (!m) return "name one MCP tool as mcp__<server>__<tool>";
+  // Only the characters MCP names use: claude splits --allowedTools on commas and spaces, so
+  // one entry must not become several rules, such as a whole server's.
+  const m = /^mcp__([A-Za-z0-9_-]+?)__([A-Za-z0-9_-]+)$/.exec(tool);
+  if (!m) return "name one MCP tool as mcp__<server>__<tool>, without wildcards";
   if (!servers.includes(m[1]!)) return `server ${m[1]} is not in research.servers`;
-  if (m[2]!.includes("*")) return "name each tool; wildcards are not allowed";
-  const bad = words(m[2]!).find((w) => UNSAFE_WORDS.has(w));
+  const [verb, ...rest] = words(m[2]!);
+  if (!READ_VERBS.has(verb ?? ""))
+    return `start with a read verb (${[...READ_VERBS].join(", ")}); research tools must only read`;
+  const bad = rest.find((w) => UNSAFE_WORDS.has(w));
   return bad
     ? `"${bad}" marks a tool that writes or reaches out; research tools must only read`
     : undefined;
@@ -520,6 +531,19 @@ export function loadConfig(root: string): Config {
       if (!sourceIds(parsed.data).includes(s))
         throw new Error(`${at}: unknown source ${s}; use kind/name, e.g. slack/acme`);
     }
+  }
+  // The research agent can read everything in a repo, so none may be or hold watch (its
+  // secrets), the home directory (its configs), or the temp directory (the MCP config).
+  const holds = (dir: string, path: string) => path === dir || path.startsWith(`${dir}/`);
+  const both = (p: string) => [resolve(p), existsSync(p) ? realpathSync(p) : resolve(p)];
+  const watch = both(root);
+  const guarded = [...watch, ...both(homedir()), ...both(tmpdir())];
+  for (const repo of parsed.data.research?.repos ?? []) {
+    const dirs = both(expand(repo));
+    if (dirs.some((d) => guarded.some((g) => holds(d, g)) || watch.some((w) => holds(w, d))))
+      throw new Error(
+        `research.repos: ${repo} is or holds watch, the home directory, or the temp directory`,
+      );
   }
   for (const s of parsed.data.standup.sources ?? []) {
     const kind = s.split("/")[0] as (typeof STANDUP_KINDS)[number];

@@ -49,6 +49,7 @@ test("look-ups stay within configured sources and the items worth a second pass"
       // Linked PRs are looked up without being asked for, once, in configured repos only.
       item(["m3"], "normal", ["Acme/API#9"]),
       item(["m1"], "low", ["acme/api#8"]), // below the threshold
+      item(["m9"], "normal", ["acme/api#10"]), // no such message
     ],
   };
 

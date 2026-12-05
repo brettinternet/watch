@@ -299,17 +299,19 @@ async function run(
   if (fresh.length > 0) {
     try {
       result = await triage(root, cfg, fresh, [], afterHours);
+      // Filled as research runs finish, so their cost is logged even if the second pass fails.
+      const research: ResearchLog[] = [];
       try {
-        let research: ResearchLog[];
-        ({
-          triage: result,
-          checked,
+        const sent = readState<Notified>(join(stateDir, "notified.json"));
+        ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
+          afterHours,
+          sent,
           research,
-        } = await verify(root, cfg, servers, fresh, result, afterHours));
-        if (research.length) log.research = research;
+        }));
       } catch (e) {
         failures.push(`context: ${message(e)}`); // the first pass still stands
       }
+      if (research.length) log.research = research;
     } catch (e) {
       failures.push(`llm: ${message(e)}`);
     }

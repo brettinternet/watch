@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { type Item, itemKey, minimalEnv, whenMatches } from "./actions";
-import { type Config, type Priority, rank, type Research } from "./config";
+import { type Config, expand, type Priority, rank, type Research } from "./config";
 import { agentJson, type Context, messageLine, toJsonSchema } from "./llm";
 import type { Signal } from "./signal";
 
@@ -62,8 +62,6 @@ export function picks(
     .slice(0, research.items);
 }
 
-export const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
-
 /** The named servers' definitions from this host's user-scope Claude config. */
 export function hostServers(names: string[], home = homedir()): Record<string, unknown> {
   if (!names.length) return {};
@@ -80,11 +78,21 @@ export function hostServers(names: string[], home = homedir()): Record<string, u
   return Object.fromEntries(names.map((n) => [n, all[n]]));
 }
 
-/** claude's own auth and endpoint settings, and nothing else beyond the minimal environment. */
+// claude's own auth and endpoint settings. Named, not by prefix: a parent Claude Code session
+// sets other CLAUDE_CODE_* variables that wire a child back to it.
+const CLAUDE_AUTH = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+];
+
+/** The minimal environment plus claude's auth settings. */
 function researchEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out = minimalEnv(env);
-  for (const [k, v] of Object.entries(env))
-    if (v && (k.startsWith("ANTHROPIC_") || k.startsWith("CLAUDE_CODE_"))) out[k] = v;
+  for (const k of CLAUDE_AUTH) if (env[k]) out[k] = env[k];
   return out;
 }
 

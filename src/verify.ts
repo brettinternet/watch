@@ -1,7 +1,7 @@
 import type { Item } from "./actions";
 import { type Config, type Priority, rank } from "./config";
 import { refs } from "./followups";
-import { raised } from "./items";
+import { type Notified, raised, repeat } from "./items";
 import { type Context, triage, type Triage } from "./llm";
 import { picks, research, type ResearchLog } from "./research";
 import { compareTs, type Signal } from "./signal";
@@ -63,17 +63,19 @@ function firstFound(alternatives: Lookup[]): Lookup {
 /** The first pass's items with their messages, raised to their minimum priorities. */
 function flagged(fresh: Signal[], first: Triage) {
   const at = (id: string) => fresh[Number(id.slice(1)) - 1];
-  return first.items.map((i) => {
-    const ids = i.ids.filter((id) => at(id)); // the LLM may name an id that doesn't exist
-    const signals = ids.map((id) => at(id)!);
-    const item: Item = {
-      priority: raised(i.priority, signals),
-      category: i.category,
-      reason: i.reason,
-      signals,
-    };
-    return { ids, verify: i.verify ?? [], item };
-  });
+  return first.items
+    .map((i) => {
+      const ids = i.ids.filter((id) => at(id)); // the LLM may name an id that doesn't exist
+      const signals = ids.map((id) => at(id)!);
+      const item: Item = {
+        priority: raised(i.priority, signals),
+        category: i.category,
+        reason: i.reason,
+        signals,
+      };
+      return { ids, verify: i.verify ?? [], item };
+    })
+    .filter((i) => i.ids.length);
 }
 
 /**
@@ -115,10 +117,11 @@ export function lookups(
 }
 
 /**
- * Runs the look-ups the LLM asked for, then research for items matching a research profile, and
- * triages once more with what they found; otherwise, or when nothing was found, keeps `first`. A
- * failed look-up or research run is logged and skipped. `checked` maps each signal key to the PRs
- * looked up for it, so its follow-up can watch them.
+ * Runs the look-ups the LLM asked for, then research for items matching a research profile that
+ * haven't already been notified (`sent`), and triages once more with what they found; otherwise,
+ * or when nothing was found, keeps `first`. A failed look-up or research run is logged and
+ * skipped; each research run is added to `research` as it finishes. `checked` maps each signal
+ * key to the PRs looked up for it, so its follow-up can watch them.
  */
 export async function verify(
   root: string,
@@ -126,21 +129,21 @@ export async function verify(
   servers: Map<string, SlackServer>,
   fresh: Signal[],
   first: Triage,
-  afterHours?: Priority,
-): Promise<{ triage: Triage; checked: Map<string, string[]>; research: ResearchLog[] }> {
+  opts: { afterHours?: Priority; sent: Notified; research: ResearchLog[] },
+): Promise<{ triage: Triage; checked: Map<string, string[]> }> {
+  const { afterHours } = opts;
   const minPriority = afterHours ?? cfg.notify.min_priority;
   const wanted = lookups(cfg, fresh, first, minPriority);
-  const researched = cfg.research
-    ? picks(cfg.research, flagged(fresh, first), minPriority, Date.now())
-    : [];
+  // An item already notified at its priority won't notify again, so researching it buys nothing.
+  const fresher = flagged(fresh, first).filter((f) => !repeat(opts.sent, f.item));
+  const researched = cfg.research ? picks(cfg.research, fresher, minPriority, Date.now()) : [];
   const checked = new Map<string, string[]>();
   for (const l of wanted) {
     const s = l.pr ? fresh[Number(l.for.slice(1)) - 1] : undefined;
     if (!l.pr || !s) continue; // the LLM may name an id that doesn't exist
     checked.set(s.key, [...(checked.get(s.key) ?? []), l.pr]);
   }
-  if (wanted.length === 0 && researched.length === 0)
-    return { triage: first, checked, research: [] };
+  if (wanted.length === 0 && researched.length === 0) return { triage: first, checked };
 
   const seen = new Set(fresh.map((s) => s.key));
   const context: Context = [];
@@ -159,25 +162,20 @@ export async function verify(
     }
   }
   // Each item's research sees what was looked up for it, and runs alongside the others.
-  const runs = await Promise.all(
-    researched.map((p) =>
-      research(
-        root,
-        cfg,
-        p,
-        context.filter((c) => p.ids.includes(c.for)),
-      ),
-    ),
+  const briefs = await Promise.all(
+    researched.map(async (p) => {
+      const forItem = context.filter((c) => p.ids.includes(c.for));
+      const { signal, log } = await research(root, cfg, p, forItem);
+      opts.research.push(log);
+      if (log.error) console.error(`research ${log.profile}: ${log.error}`);
+      return signal && { for: p.ids[0]!, signal };
+    }),
   );
-  runs.forEach(({ signal, log }, n) => {
-    if (log.error) console.error(`research ${log.profile}: ${log.error}`);
-    if (signal) context.push({ for: researched[n]!.ids[0]!, signal });
-  });
+  for (const b of briefs) if (b) context.push(b);
   const labels = [...wanted.map((l) => l.label), ...researched.map((p) => `research ${p.profile}`)];
   console.log(`context: ${context.length} entries from ${labels.join(", ")}`);
   return {
     triage: context.length ? await triage(root, cfg, fresh, context, afterHours) : first,
     checked,
-    research: runs.map((r) => r.log),
   };
 }

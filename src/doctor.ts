@@ -6,8 +6,8 @@
  */
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { type Config, loadConfig, sourceIds } from "./config";
-import { expand, probe } from "./research";
+import { type Config, expand, loadConfig, sourceIds } from "./config";
+import { probe } from "./research";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
 import { readChannels, readUsers, serverEnv } from "./sources/slack";
