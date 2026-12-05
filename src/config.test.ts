@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Config, loadConfig, unsafeTool } from "./config";
+import { afterWork, Config, loadConfig, nextWorkStart, unsafeTool } from "./config";
 
 test("research allows only named read tools from listed servers", () => {
   const servers = ["linear", "notion", "sentry", "chrome-devtools", "tell", "hum"];
@@ -76,4 +76,22 @@ test("exclude_channels normalizes leading # and rejects empty names", () => {
     "general",
   ]);
   for (const bad of [[""], ["#"]]) expect(() => parse(bad)).toThrow();
+});
+
+test("afterWork and nextWorkStart throw instead of looping on pathological work_hours.off", () => {
+  const work = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {},
+    work_hours: {
+      days: ["mon", "tue", "wed", "thu", "fri"],
+      start: 8,
+      end: 17,
+      off: ["2026-01-01..2099-12-31"],
+    },
+  }).work_hours;
+  const from = new Date(2026, 4, 1, 9, 0).getTime();
+  expect(() => afterWork(work, from, 3_600_000)).toThrow("work_hours");
+  expect(() => nextWorkStart(work, from)).toThrow("work_hours");
 });

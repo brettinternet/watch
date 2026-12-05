@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { advance, compareTs, prune, type Signal, unseen } from "./signal";
+import {
+  advance,
+  compareTs,
+  MAX_CATCHUP_MS,
+  nextCollected,
+  prune,
+  type Signal,
+  sourceWindows,
+  unseen,
+} from "./signal";
 
 const sig = (channel: string, ts: string): Signal => ({
   key: `acme:${channel}:${ts}`,
@@ -61,4 +70,86 @@ test("sources sharing a name across kinds keep separate cursors", () => {
   const linear = { ...sig("ENG-7", "1700000000.000200"), kind: "linear" };
   const jira = { ...sig("ENG-7", "1700000000.000100"), kind: "jira" };
   expect(unseen([jira], advance({}, [linear]), "0")).toEqual([jira]);
+});
+
+test("per-source work-hours windows isolate a failing source from healthy sources", () => {
+  const day = 86_400_000;
+  const now = Date.parse("2026-05-10T10:00:00Z");
+  const from = now - day; // 24h max_age
+  const minTs = String(Math.floor(from / 1000));
+  const sources = [{ id: "slack/acme" }, { id: "feed/broken" }];
+
+  // feed/broken has been failing for 5 days; slack/acme succeeded 15m ago.
+  const workCollected = {
+    "slack/acme": new Date(now - 15 * 60_000).toISOString(),
+    "feed/broken": new Date(now - 5 * day).toISOString(),
+  };
+  const { windows } = sourceWindows({
+    sources,
+    workCollected,
+    afterHours: false,
+    from,
+    now,
+  });
+
+  expect(windows["slack/acme"]).toBeUndefined();
+  expect(windows["feed/broken"]).toBe(String(Math.floor((now - 5 * day) / 1000)));
+
+  // Healthy slack/acme cursors older than 24h prune normally; failing feed/broken cursors stay.
+  const oldTs = String(Math.floor((now - 3 * day) / 1000));
+  const freshTs = String(Math.floor((now - 3_600_000) / 1000));
+  const cursors = {
+    "slack/acme": { "#old": oldTs, "#new": freshTs },
+    "feed/broken": { status: oldTs },
+  };
+  expect(prune(cursors, minTs, windows)).toEqual({
+    "slack/acme": { "#new": freshTs },
+    "feed/broken": { status: oldTs },
+  });
+});
+
+test("per-source windows migrate from last-work-run, clamp catch-up, and preserve retention after hours", () => {
+  const day = 86_400_000;
+  const now = Date.parse("2026-05-30T10:00:00Z");
+  const from = now - day;
+  const sources = [{ id: "slack/acme" }, { id: "feed/broken" }];
+
+  // Legacy fallback migrates unscheduled sources missing from collected.json and clamps at MAX_CATCHUP_MS.
+  const ancient = now - 30 * day;
+  const migrated = sourceWindows({
+    sources,
+    workCollected: {},
+    afterHours: false,
+    from,
+    now,
+    lastWorkFallback: ancient,
+  });
+  const clampedTs = String(Math.floor((now - MAX_CATCHUP_MS) / 1000));
+  expect(migrated.windows).toEqual({ "slack/acme": clampedTs, "feed/broken": clampedTs });
+
+  // After a partial work-hours run, only the healthy source advances; the failed one preserves its timestamp.
+  const fri = Date.parse("2026-05-22T17:50:00Z");
+  const updated = nextCollected({
+    sources,
+    previous: {},
+    ran: new Set(["slack/acme"]),
+    afterHours: false,
+    now,
+    lastWorkFallback: fri,
+  });
+  expect(updated).toEqual({
+    "slack/acme": new Date(now).toISOString(),
+    "feed/broken": new Date(fri).toISOString(),
+  });
+
+  // After hours, unscheduled sources do not extend windows, but retentionBounds keeps their work-hours time.
+  const afterHours = sourceWindows({
+    sources,
+    workCollected: { "slack/acme": new Date(fri).toISOString() },
+    afterHours: true,
+    from,
+    now,
+  });
+  expect(afterHours.windows).toEqual({});
+  expect(afterHours.retentionBounds).toEqual([fri]);
 });

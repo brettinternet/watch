@@ -1,4 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { actionRuns, itemKey, loudPriority, loudRuns, runAction } from "./actions";
 import { runBuiltins } from "./builtins";
@@ -34,14 +41,16 @@ import { recheck } from "./recheck";
 import {
   advance,
   type CollectCtx,
+  type Collected,
   type Cursors,
   latest,
+  nextCollected,
   prune,
   readState,
   type Signal,
   sourceId,
+  sourceWindows,
   unseen,
-  type Windows,
   writeState,
 } from "./signal";
 import { collectAirQuality } from "./sources/airquality";
@@ -69,15 +78,6 @@ import type { ResearchLog } from "./research";
 import { verify } from "./verify";
 
 const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
-
-/** kind/name source → ISO time of its last handled collection. */
-type Collected = Record<string, string>;
-/** Per source, the later of two collection times. */
-const later = (a: Collected, b: Collected): Collected => {
-  const next = { ...a };
-  for (const [id, at] of Object.entries(b)) if (!next[id] || at > next[id]) next[id] = at;
-  return next;
-};
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -164,14 +164,14 @@ async function run(
   const failures: string[] = [];
   log.failures = failures;
 
-  // A work-hours run reaches back to the previous one, so held messages older than max_age count.
-  // Read last-work-run unconditionally so after-hours runs keep notified.json entries back to it.
+  // Each source tracks its own work-hours collection timestamp in collected.json (with one-time
+  // migration from legacy last-work-run), so one failing source never freezes `from` or blocks
+  // cursor pruning for healthy sources.
   const lastWorkPath = join(stateDir, "last-work-run");
   const lastWorkRecorded = existsSync(lastWorkPath)
     ? Date.parse(readFileSync(lastWorkPath, "utf8")) || undefined
     : undefined;
-  const lastWork = !afterHours && lastWorkRecorded ? lastWorkRecorded : Infinity;
-  const from = Math.min(now - cfg.max_age, lastWork);
+  const from = now - cfg.max_age;
   const minTs = String(Math.floor(from / 1000));
   const since = new Date(from).toISOString();
   const ctx: CollectCtx = {
@@ -190,24 +190,22 @@ async function run(
   );
   const workCollected = readState<Collected>(join(stateDir, "collected.json"));
   const ownCollected = afterHours ? readState<Collected>(collectedPath) : workCollected;
-  const lastCollected = afterHours ? later(workCollected, ownCollected) : ownCollected;
-  const scheduled = sourceEntries(cfg).flatMap(([id, s]) =>
-    s.schedule ? [[id, s.schedule] as const] : [],
-  );
-  const windows: Windows = {};
-  const skipped = new Set<string>();
-  const windowBounds: number[] = [];
-  for (const [id, schedule] of scheduled) {
-    const last = lastCollected[id] ? Date.parse(lastCollected[id]) : undefined;
-    if (last !== undefined && Number.isFinite(last)) {
-      if (last < from) windows[id] = String(Math.floor(last / 1000));
-      windowBounds.push(last);
-    }
-    const workLast = workCollected[id] ? Date.parse(workCollected[id]) : undefined;
-    if (workLast !== undefined && Number.isFinite(workLast)) windowBounds.push(workLast);
-    if (!due(schedule, last, now)) skipped.add(id);
-  }
-  const notifiedFrom = retentionFrom(from, lastWorkRecorded, windowBounds);
+  const sources = sourceEntries(cfg).map(([id, s]) => ({
+    id,
+    ...(s.schedule ? { schedule: s.schedule } : {}),
+  }));
+  const hasScheduled = sources.some((s) => s.schedule !== undefined);
+  const { windows, skipped, retentionBounds } = sourceWindows({
+    sources,
+    workCollected,
+    afterHoursCollected: afterHours ? ownCollected : undefined,
+    afterHours: Boolean(afterHours),
+    from,
+    now,
+    lastWorkFallback: lastWorkRecorded,
+    isDue: due,
+  });
+  const notifiedFrom = retentionFrom(from, undefined, retentionBounds);
   if (skipped.size) console.log(`not due: ${[...skipped].join(", ")}`);
   const ran = new Set<string>();
 
@@ -218,7 +216,6 @@ async function run(
   let fresh: Signal[] = [];
   let result: Triage | undefined;
   let checked = new Map<string, string[]>();
-  let collectFailed = false;
   const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
   const { earthquake, airquality, dependabot, kev } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
@@ -293,7 +290,6 @@ async function run(
       }
     }),
   );
-  collectFailed = failures.length > 0;
   all = collected.flat();
   // Each channel's messages stay together in time order, so triage reads them as conversations.
   fresh = unseen(all, cursors, minTs, windows)
@@ -562,16 +558,20 @@ async function run(
   log.followups = changes(ledgerBefore, ledger);
   if (digesting && dryRun) console.log(`would send the follow-up digest (${listed.length})`);
   else if (digesting) writeFileSync(lastDigestPath, new Date(now).toISOString(), { mode: 0o600 });
-  if (!dryRun && scheduled.length) {
-    const next: Collected = {};
-    for (const [id] of scheduled) {
-      const at = ran.has(id) ? new Date(now).toISOString() : ownCollected[id];
-      if (at) next[id] = at;
-    }
-    writeState(collectedPath, next);
+  if (!dryRun && (!afterHours || hasScheduled)) {
+    writeState(
+      collectedPath,
+      nextCollected({
+        sources,
+        previous: ownCollected,
+        ran,
+        afterHours: Boolean(afterHours),
+        now,
+        lastWorkFallback: lastWorkRecorded,
+      }),
+    );
+    if (!afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
-  if (!dryRun && !afterHours && !collectFailed)
-    writeFileSync(lastWorkPath, new Date(now).toISOString(), { mode: 0o600 });
 
   for (const f of failures) console.error(f);
   return failures.length > 0 ? 1 : notified ? 0 : NOOP;

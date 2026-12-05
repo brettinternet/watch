@@ -255,13 +255,34 @@ const SEARCH_LAG_S = 120;
 const searchAfter = (since: string) =>
   new Date(Date.parse(since) - 864e5).toISOString().slice(0, 10);
 
+const MAX_MY_PAGES = 5;
+
 /** My id, groups, and recent messages. Search finds me by my own messages. */
-async function whoAmI(call: Call, since: string, channels: Channel[]): Promise<Me> {
-  const recent = await call("conversations_search_messages", {
-    search_query: "from:me",
-    filter_date_after: searchAfter(since),
-    limit: 100,
-  });
+export async function whoAmI(call: Call, since: string, channels: Channel[]): Promise<Me> {
+  const recent: Row[] = [];
+  let cursor = "";
+  let truncated = false;
+  for (let page = 0; page < MAX_MY_PAGES; page++) {
+    const rows = await call("conversations_search_messages", {
+      search_query: "from:me",
+      filter_date_after: searchAfter(since),
+      limit: 100,
+      ...(cursor ? { cursor } : {}),
+    });
+    recent.push(...rows);
+    const next = rows.at(-1)?.Cursor || "";
+    if (!next || next === cursor) {
+      cursor = "";
+      break;
+    }
+    cursor = next;
+    if (page === MAX_MY_PAGES - 1) truncated = true;
+  }
+  if (truncated) {
+    console.warn(
+      `slack whoAmI: capped at ${recent.length} from:me messages (${MAX_MY_PAGES} pages); older replies may be missed`,
+    );
+  }
   const [any] = recent.length
     ? recent
     : await call("conversations_search_messages", { search_query: "from:me", limit: 1 });

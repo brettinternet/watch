@@ -471,12 +471,21 @@ export function inWorkHours(work: Config["work_hours"], at: Date): boolean {
 }
 
 const STEP_MS = 5 * 60_000;
+const DAY_MS = 86_400_000;
+const MAX_WORK_SEARCH_DAYS = 365;
 
 /** The time `ms` of work hours after `from`; the clock stops outside them. */
 export function afterWork(work: Config["work_hours"], from: number, ms: number): number {
   if (!work) return from + ms;
+  const limit = from + MAX_WORK_SEARCH_DAYS * DAY_MS;
   let at = from;
-  for (let left = ms; left > 0; at += STEP_MS) if (inWorkHours(work, new Date(at))) left -= STEP_MS;
+  for (let left = ms; left > 0; at += STEP_MS) {
+    if (at >= limit)
+      throw new Error(
+        `work_hours: no work hours found within ${MAX_WORK_SEARCH_DAYS} days; check work_hours.off`,
+      );
+    if (inWorkHours(work, new Date(at))) left -= STEP_MS;
+  }
   return at;
 }
 
@@ -484,9 +493,13 @@ export function afterWork(work: Config["work_hours"], from: number, ms: number):
 export function nextWorkStart(work: Config["work_hours"], from: number): number {
   const at = new Date(from);
   at.setHours(work?.start ?? 0, 0, 0, 0);
-  do at.setDate(at.getDate() + 1);
-  while (work && !workDay(work, at));
-  return at.getTime();
+  for (let days = 0; days < MAX_WORK_SEARCH_DAYS; days++) {
+    at.setDate(at.getDate() + 1);
+    if (!work || workDay(work, at)) return at.getTime();
+  }
+  throw new Error(
+    `work_hours: no work day found within ${MAX_WORK_SEARCH_DAYS} days; check work_hours.off`,
+  );
 }
 
 export const CONFIG_FILES = ["triage.yaml", "triage.local.yaml"];

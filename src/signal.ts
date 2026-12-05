@@ -60,6 +60,106 @@ export function compareTs(a: string, b: string): number {
 /** kind/name source → its own lower bound, when it reaches back further than the run's. */
 export type Windows = Record<string, string>;
 
+/** kind/name source → ISO time of its last handled collection. */
+export type Collected = Record<string, string>;
+
+/** Per source, the later of two collection times. */
+export function laterCollected(a: Collected, b: Collected): Collected {
+  const next = { ...a };
+  for (const [id, at] of Object.entries(b)) if (!next[id] || at > next[id]) next[id] = at;
+  return next;
+}
+
+export const MAX_CATCHUP_MS = 14 * 86_400_000;
+
+export type SourceWindowInput = { id: string; schedule?: string };
+
+const parseIso = (s: string | undefined): number | undefined => {
+  if (!s) return undefined;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : undefined;
+};
+
+/**
+ * Computes per-source lookback windows, skipped scheduled sources, and retention bounds from
+ * per-source collection timestamps. Each source tracks its own work-hours timestamp so one
+ * persistently failing source never freezes `from` or blocks cursor pruning for healthy sources.
+ */
+export function sourceWindows(opts: {
+  sources: readonly SourceWindowInput[];
+  workCollected: Collected;
+  afterHoursCollected?: Collected;
+  afterHours: boolean;
+  from: number;
+  now: number;
+  lastWorkFallback?: number;
+  maxCatchup?: number;
+  isDue?: (schedule: string, last: number | undefined, now: number) => boolean;
+}): { windows: Windows; skipped: Set<string>; retentionBounds: number[] } {
+  const maxCatchup = Math.max(opts.now - opts.from, opts.maxCatchup ?? MAX_CATCHUP_MS);
+  const floor = opts.now - maxCatchup;
+  const clamp = (t: number) => Math.max(t, floor);
+  const lastCollected =
+    opts.afterHours && opts.afterHoursCollected
+      ? laterCollected(opts.workCollected, opts.afterHoursCollected)
+      : opts.workCollected;
+  const fallback =
+    opts.lastWorkFallback !== undefined && Number.isFinite(opts.lastWorkFallback)
+      ? opts.lastWorkFallback
+      : undefined;
+
+  const windows: Windows = {};
+  const skipped = new Set<string>();
+  const retentionBounds: number[] = [];
+
+  for (const { id, schedule } of opts.sources) {
+    const workLast = parseIso(opts.workCollected[id]) ?? (schedule ? undefined : fallback);
+    if (workLast !== undefined) {
+      const boundedWork = clamp(workLast);
+      retentionBounds.push(boundedWork);
+      if (!opts.afterHours && boundedWork < opts.from)
+        windows[id] = String(Math.floor(boundedWork / 1000));
+    }
+    if (schedule) {
+      const last = parseIso(lastCollected[id]);
+      if (last !== undefined) {
+        const bounded = clamp(last);
+        retentionBounds.push(bounded);
+        if (opts.afterHours && bounded < opts.from)
+          windows[id] = String(Math.floor(bounded / 1000));
+      }
+      if (opts.isDue && !opts.isDue(schedule, last, opts.now)) skipped.add(id);
+    }
+  }
+
+  return { windows, skipped, retentionBounds };
+}
+
+/** Updates per-source collection timestamps for sources that succeeded this run. */
+export function nextCollected(opts: {
+  sources: readonly SourceWindowInput[];
+  previous: Collected;
+  ran: ReadonlySet<string>;
+  afterHours: boolean;
+  now: number;
+  lastWorkFallback?: number;
+}): Collected {
+  const atNow = new Date(opts.now).toISOString();
+  const fallback =
+    opts.lastWorkFallback !== undefined && Number.isFinite(opts.lastWorkFallback)
+      ? new Date(opts.lastWorkFallback).toISOString()
+      : undefined;
+  const next: Collected = {};
+  for (const { id, schedule } of opts.sources) {
+    if (opts.afterHours && !schedule) continue;
+    const at = opts.ran.has(id)
+      ? atNow
+      : (opts.previous[id] ?? (!opts.afterHours && !schedule ? fallback : undefined));
+    if (at) next[id] = at;
+  }
+  return next;
+}
+
 /** Signals not yet handled and no older than `minTs`, or their source's window. */
 export function unseen(
   signals: Signal[],

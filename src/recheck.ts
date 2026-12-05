@@ -39,8 +39,9 @@ export async function recheck(
   ledger: Followups,
   ids: string[],
   now: number,
+  run: typeof runAgent = runAgent,
 ): Promise<Followups> {
-  const threads: { id: string; ask: Anchor; messages: Signal[] }[] = [];
+  const threads: { id: string; ask: Anchor; messages: Signal[]; latestTs: string }[] = [];
   for (const id of new Set(ids)) {
     const loop = ledger[id]!;
     if (loop.anchors.some((a) => entity(a))) continue;
@@ -53,8 +54,10 @@ export async function recheck(
     try {
       const [found] = await slackContext(ask.source, server, [ask]);
       const messages = conversation(ask, found!);
-      if (messages.some((s) => compareTs(s.ts, ask.ts) > 0 && !s.fromMe))
-        threads.push({ id, ask, messages });
+      const afterTs =
+        loop.recheckedTs && compareTs(loop.recheckedTs, ask.ts) > 0 ? loop.recheckedTs : ask.ts;
+      if (messages.some((s) => compareTs(s.ts, afterTs) > 0 && !s.fromMe))
+        threads.push({ id, ask, messages, latestTs: messages.at(-1)!.ts });
     } catch (e) {
       console.error(`recheck ${id}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -72,9 +75,10 @@ export async function recheck(
     `## Loops\n\n<loops>\n${data.join("\n")}\n</loops>`,
     `## Output\n\nRespond with only a JSON object matching this JSON Schema:\n\n${JSON.stringify(jsonSchema)}`,
   ].join("\n\n");
-  const out = Output.parse(agentJson(cfg.llm.agent, await runAgent(cfg.llm, prompt, jsonSchema)));
+  const out = Output.parse(agentJson(cfg.llm.agent, await run(cfg.llm, prompt, jsonSchema)));
 
   const next = { ...ledger };
+  for (const t of threads) next[t.id] = { ...next[t.id]!, recheckedTs: t.latestTs };
   const at = new Date(now).toISOString();
   for (const { loop, reason } of out.handled) {
     const t = threads[Number(loop.slice(1)) - 1];

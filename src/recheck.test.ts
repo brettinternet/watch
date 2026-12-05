@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
-import { conversation } from "./recheck";
+import { Config } from "./config";
+import type { Followups } from "./followups";
+import { conversation, recheck } from "./recheck";
 import type { Signal } from "./signal";
+import type { SlackServer } from "./sources/slack";
 
 const msg = (ts: string, extra: Partial<Signal> = {}): Signal => ({
   key: `acme:#ops:${ts}`,
@@ -32,4 +35,74 @@ test("a recheck reads only the ask's own conversation, never unrelated channel c
   expect(
     conversation(dm, [...dms, msg("110.0", { channel: "@kim", thread: "90.0" })]).map((s) => s.ts),
   ).toEqual(["100.0", "120.0"]);
+});
+
+test("recheck records recheckedTs and skips unchanged threads on later runs", async () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: { agent: "claude" },
+    categories: { request: "x" },
+    notify: {},
+  });
+  const rows: Record<string, string>[] = [
+    { Channel: "C1", MsgID: "100.0", Text: "can you deploy?", UserID: "U2" },
+    { Channel: "C1", MsgID: "120.0", ThreadTs: "100.0", Text: "bump", UserID: "U3" },
+  ];
+  const server: SlackServer = {
+    users: new Map([
+      ["U1", { name: "Me" }],
+      ["U2", { name: "Sam" }],
+      ["U3", { name: "Pat" }],
+    ]),
+    channels: [{ id: "C1", name: "#ops" }],
+    me: { id: "U1", groups: new Set(), threads: new Set(), posts: new Map(), mine: [] },
+    call: async (tool) => (tool === "conversations_replies" ? rows : []),
+    callText: async () => "",
+    close: async () => {},
+  };
+  const servers = new Map([["acme", server]]);
+  const ledger: Followups = {
+    a1: {
+      ask: "Sam · #ops: deploy",
+      priority: "normal",
+      anchors: [
+        { key: "acme:#ops:100.0", kind: "slack", source: "acme", channel: "#ops", ts: "100.0" },
+      ],
+      opened: "2026-05-01T10:00:00Z",
+      next: "2026-05-01T14:00:00Z",
+      reminded: [],
+    },
+  };
+
+  let calls = 0;
+  let handled: { loop: string; reason: string }[] = [];
+  const fakeRun = async () => {
+    calls++;
+    return JSON.stringify({ structured_output: { handled } });
+  };
+
+  // First run: thread has a reply from Pat (120.0), LLM says still open -> records recheckedTs.
+  const afterFirst = await recheck(cfg, servers, ledger, ["a1"], 1_000, fakeRun);
+  expect(calls).toBe(1);
+  expect(afterFirst.a1!.recheckedTs).toBe("120.0");
+  expect(afterFirst.a1!.closed).toBeUndefined();
+
+  // Second run: unchanged thread -> skips LLM call completely.
+  const afterSecond = await recheck(cfg, servers, afterFirst, ["a1"], 2_000, fakeRun);
+  expect(calls).toBe(1);
+  expect(afterSecond).toEqual(afterFirst);
+
+  // Third run: a new reply arrives -> re-runs LLM, updates recheckedTs, and closes when handled.
+  rows.push({
+    Channel: "C1",
+    MsgID: "130.0",
+    ThreadTs: "100.0",
+    Text: "I handled it",
+    UserID: "U3",
+  });
+  handled = [{ loop: "L1", reason: "Pat handled it" }];
+  const afterThird = await recheck(cfg, servers, afterSecond, ["a1"], 3_000, fakeRun);
+  expect(calls).toBe(2);
+  expect(afterThird.a1!.recheckedTs).toBe("130.0");
+  expect(afterThird.a1!.closed?.reason).toBe("handled in Slack: Pat handled it");
 });

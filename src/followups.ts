@@ -26,6 +26,8 @@ export type Loop = {
   opened: string;
   next: string;
   reminded: string[];
+  /** Latest thread message ts inspected by recheck, so unchanged threads skip repeat LLM calls. */
+  recheckedTs?: string;
   /** Set only by the CLI or an action's agent. */
   snoozed?: string;
   /** Its todo in the app `followups.todo` syncs with, which then does the reminding. */
