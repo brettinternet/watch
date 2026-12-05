@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, unsafeTool } from "./config";
+import { Config, loadConfig, unsafeTool } from "./config";
 
 test("research allows only named read tools from listed servers", () => {
   const servers = ["linear", "notion", "sentry", "chrome-devtools", "tell", "hum"];
@@ -60,4 +60,20 @@ test("research repos can't expose watch, the home directory, or the temp directo
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test("exclude_channels normalizes leading # and rejects empty names", () => {
+  const parse = (exclude_channels: string[]) =>
+    Config.parse({
+      version: 1,
+      llm: {},
+      categories: { fyi: "x" },
+      notify: {},
+      sources: { slack: { acme: { exclude_channels } } },
+    });
+  expect(parse(["#random", "general"]).sources.slack.acme!.exclude_channels).toEqual([
+    "random",
+    "general",
+  ]);
+  for (const bad of [[""], ["#"]]) expect(() => parse(bad)).toThrow();
 });

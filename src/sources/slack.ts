@@ -257,9 +257,10 @@ export async function collectSlack(
   server: SlackServer,
 ): Promise<Signal[]> {
   const { call, users, channels } = server;
+  const excludedChannels = new Set(source.exclude_channels.map((c) => c.replace(/^#/, "")));
   // VIPs are never excluded.
   const excluded: Excluded = (r) =>
-    source.exclude_channels.includes(r.Channel!) &&
+    excludedChannels.has((r.Channel ?? "").replace(/^#/, "")) &&
     !ctx.vips.has(users.get(r.UserID ?? "")?.email ?? "");
   const unreads = toSignals(
     name,

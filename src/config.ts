@@ -73,7 +73,14 @@ const SlackSource = z
     thread_mentions: z.boolean().default(true), // also collect thread replies that mention me or are in my threads
     max_channels: z.number().int().positive().default(30),
     max_messages_per_channel: z.number().int().positive().default(10),
-    exclude_channels: z.array(z.string()).default([]),
+    exclude_channels: z
+      .array(
+        z
+          .string()
+          .transform((c) => c.replace(/^#/, ""))
+          .pipe(z.string().min(1)),
+      )
+      .default([]),
     // Channel name (with or without #) → minimum priority for its messages
     priority_channels: floors(z.string().min(1), (k) => k.replace(/^#/, "")),
     ...Common,

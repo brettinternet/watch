@@ -78,7 +78,7 @@ export async function runBuiltins(
     return (
       !!s &&
       !s.mentions_only &&
-      !s.exclude_channels.includes(channel) &&
+      !s.exclude_channels.some((c) => c.replace(/^#/, "") === channel.replace(/^#/, "")) &&
       count < s.max_messages_per_channel
     );
   });

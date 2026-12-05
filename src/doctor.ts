@@ -206,7 +206,7 @@ for (const [name, s] of Object.entries(sources?.mail ?? {})) {
   }
 }
 
-// VIPs and priority channels, checked against the Slack caches the last run synced
+// VIPs and configured Slack channels, checked against the Slack caches the last run synced
 const slackCache = (name: string) => join(root, ".state", "slack", name);
 const slackNames = Object.keys(sources?.slack ?? {});
 const vips = Object.keys(cfg?.vips ?? {});
@@ -226,14 +226,21 @@ if (vips.length && slackNames.length) {
   else report("ok", "vips", `${vips.length} found in Slack`);
 }
 for (const name of slackNames) {
-  const wanted = Object.keys(sources!.slack[name]!.priority_channels);
-  if (!wanted.length) continue;
-  const label = `slack/${name} priority_channels`;
+  const slack = sources!.slack[name]!;
+  const checks: [string, string[]][] = [
+    ["priority_channels", Object.keys(slack.priority_channels)],
+    ["exclude_channels", slack.exclude_channels],
+  ];
+  if (checks.every(([, wanted]) => !wanted.length)) continue;
   const known = new Set(readChannels(slackCache(name)).map((c) => c.name.replace(/^#/, "")));
-  const unknown = wanted.filter((c) => !known.has(c));
-  if (!known.size) report("warn", label, "not checked; no channel cache before the first run");
-  else if (unknown.length) report("warn", label, `unknown: ${unknown.join(", ")}`);
-  else report("ok", label, wanted.join(", "));
+  for (const [field, wanted] of checks) {
+    if (!wanted.length) continue;
+    const label = `slack/${name} ${field}`;
+    const unknown = wanted.filter((c) => !known.has(c));
+    if (!known.size) report("warn", label, "not checked; no channel cache before the first run");
+    else if (unknown.length) report("warn", label, `unknown: ${unknown.join(", ")}`);
+    else report("ok", label, wanted.join(", "));
+  }
 }
 
 // State
