@@ -189,3 +189,64 @@ test("verify runs wanted lookups concurrently while preserving deterministic con
     ["m3", "acme:#c:3.1"],
   ]);
 });
+
+test("mail look-up resolves only for configured apple mail sources", () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { request: "x" },
+    notify: {},
+    sources: {
+      mail: {
+        personal: { client: "apple" },
+        work: { client: "outlook" },
+      },
+    },
+  });
+  const fresh: Signal[] = [
+    {
+      key: "personal:<msg-1@example.com>",
+      source: "personal",
+      kind: "mail",
+      channel: "Inbox",
+      ts: "1",
+      time: "",
+      author: "Jane",
+      text: "Quick question — Can you check?",
+    },
+    {
+      key: "work:conv-2",
+      source: "work",
+      kind: "mail",
+      channel: "Inbox",
+      ts: "2",
+      time: "",
+      author: "Sam",
+      text: "Update",
+    },
+  ];
+  const first = {
+    title: "",
+    summary: "",
+    items: [
+      {
+        ids: ["m1"],
+        priority: "normal" as const,
+        category: "request",
+        reason: "",
+        verify: ["mail"],
+      },
+      {
+        ids: ["m2"],
+        priority: "normal" as const,
+        category: "request",
+        reason: "",
+        verify: ["mail"],
+      },
+    ],
+  };
+
+  expect(lookups(cfg, fresh, first, "normal").map(({ for: id, label }) => ({ id, label }))).toEqual(
+    [{ id: "m1", label: "mail of m1" }],
+  );
+});

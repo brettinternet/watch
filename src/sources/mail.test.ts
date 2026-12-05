@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { advance, type CollectCtx, prune, unseen } from "../signal";
 import {
+  type AppleBodyRow,
   type AppleRow,
+  appleBodyToSignal,
   appleToSignals,
   collectMail,
   isOutlookTab,
@@ -51,6 +53,67 @@ test("appleToSignals keeps the address as email and drops undated rows", () => {
       text: "Can you review?",
     },
   ]);
+});
+
+test("appleToSignals appends non-empty snippets and ignores blank ones", () => {
+  const rows: AppleRow[] = [
+    {
+      id: "<1@acme.com>",
+      subject: "Quick question",
+      sender: "Jane <jane@acme.com>",
+      date: "2026-11-23T15:00:00.000Z",
+      unread: true,
+      snippet: "Could you sign off\n  before 3pm?",
+    },
+    {
+      id: "<2@acme.com>",
+      subject: "FYI",
+      sender: "Sam <sam@acme.com>",
+      date: "2026-11-23T15:05:00.000Z",
+      unread: true,
+      snippet: "   \n\t ",
+    },
+    {
+      id: "<3@acme.com>",
+      subject: "",
+      sender: "pat@acme.com",
+      date: "2026-11-23T15:10:00.000Z",
+      unread: true,
+      snippet: "Attached the updated deck.",
+    },
+  ];
+  expect(appleToSignals("work", rows).map((s) => s.text)).toEqual([
+    "Quick question — Could you sign off before 3pm?",
+    "FYI",
+    "(no subject) — Attached the updated deck.",
+  ]);
+});
+
+test("appleBodyToSignal uses a distinct key for verify context and skips empty bodies", () => {
+  const row: AppleBodyRow = {
+    id: "<1@acme.com>",
+    subject: "Quick question",
+    sender: "Jane <jane@acme.com>",
+    date: "2026-11-23T15:00:00.000Z",
+    unread: true,
+    body: "Full body\nwith details.",
+  };
+  expect(appleBodyToSignal("work", row)).toEqual([
+    {
+      key: "work:<1@acme.com>:body",
+      source: "work",
+      kind: "mail",
+      channel: "Inbox",
+      ts: "1795446000.000",
+      time: "2026-11-23T15:00:00.000Z",
+      author: "Jane",
+      email: "jane@acme.com",
+      text: "Quick question — Full body with details.",
+    },
+  ]);
+  expect(appleBodyToSignal("work", null)).toEqual([]);
+  expect(appleBodyToSignal("work", { ...row, body: "   " })).toEqual([]);
+  expect(appleBodyToSignal("work", { ...row, date: "invalid" })).toEqual([]);
 });
 
 test("isOutlookTab matches the configured URL and the migrated cloud.microsoft host", () => {

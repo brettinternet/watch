@@ -1,20 +1,71 @@
 #!/usr/bin/osascript -l JavaScript
 // Reads recent Mail.app inbox messages (all accounts) for watch's `mail` source (client: apple).
-// Prints a JSON array of { id, subject, sender, date, unread }. Read-only.
+// List mode (default): prints a JSON array of { id, subject, sender, date, unread, snippet }.
+// Body mode (--id): prints a JSON object { id, subject, sender, date, unread, body } or null.
+// Read-only.
 // Usage: scripts/mail-apple [--unread-only] [--limit N]
-// Bulk property reads (one Apple event each) keep it fast; any failure exits nonzero so watch
-// changes nothing.
+//        scripts/mail-apple --id <messageId> [--max-chars N]
+// Bulk property reads (one Apple event each) keep listing fast; per-message content() is read only
+// for the top `limit` messages, and any per-message read error falls back to an empty snippet.
 ObjC.import("Foundation");
+
+const SNIPPET_CHARS = 400;
+const DEFAULT_BODY_CHARS = 2000;
+
+function cleanText(raw, maxChars) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u200b-\u200d\ufeff\u034f\u00ad]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars - 1) + "…" : cleaned;
+}
+
+function readById(inbox, targetId, maxChars) {
+  let matches;
+  try {
+    matches = inbox.messages.whose({ messageId: targetId });
+    if (!matches || matches.length === 0) return "null";
+  } catch (e) {
+    return "null";
+  }
+  try {
+    const msg = matches.at(0);
+    const date = msg.dateReceived();
+    if (!date) return "null";
+    let body = "";
+    try {
+      body = cleanText(msg.content(), maxChars);
+    } catch (e) {}
+    return JSON.stringify({
+      id: String(msg.messageId()),
+      subject: msg.subject() || "",
+      sender: msg.sender() || "",
+      date: date.toISOString(),
+      unread: !msg.readStatus(),
+      body,
+    });
+  } catch (e) {
+    return "null";
+  }
+}
 
 function run(argv) {
   let unreadOnly = false;
   let limit = 30;
+  let targetId = null;
+  let maxChars = DEFAULT_BODY_CHARS;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--unread-only") unreadOnly = true;
     else if (argv[i] === "--limit") limit = parseInt(argv[++i], 10) || limit;
+    else if (argv[i] === "--id") targetId = argv[++i] || null;
+    else if (argv[i] === "--max-chars") maxChars = parseInt(argv[++i], 10) || maxChars;
   }
   const Mail = Application("Mail");
   const inbox = Mail.inbox; // the unified inbox across every account
+  if (targetId !== null) return readById(inbox, targetId, maxChars);
+
   const sel = unreadOnly ? inbox.messages.whose({ readStatus: false }) : inbox.messages;
 
   let ids, subjects, senders, dates, reads;
@@ -30,6 +81,7 @@ function run(argv) {
 
   const rows = ids
     .map((id, i) => ({
+      i,
       id: String(id),
       subject: subjects[i] || "",
       sender: senders[i] || "",
@@ -38,5 +90,23 @@ function run(argv) {
     }))
     .filter((r) => r.date);
   rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-  return JSON.stringify(rows.slice(0, limit));
+
+  const top = rows.slice(0, limit).map((r) => {
+    let snippet = "";
+    try {
+      const msg = sel.at(r.i);
+      if (String(msg.messageId()) === r.id) {
+        snippet = cleanText(msg.content(), SNIPPET_CHARS);
+      }
+    } catch (e) {}
+    return {
+      id: r.id,
+      subject: r.subject,
+      sender: r.sender,
+      date: r.date,
+      unread: r.unread,
+      snippet,
+    };
+  });
+  return JSON.stringify(top);
 }

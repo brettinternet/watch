@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import type { AppleMailSource, MailSource, OutlookMailSource } from "../config";
 import { fetchJson } from "../http";
 import { type CollectCtx, readState, type Signal, writeState } from "../signal";
+import type { Resolver } from "../verify";
 
 const APPLE_SCRIPT = resolve(import.meta.dir, "../../scripts/mail-apple");
 const APPLE_TIMEOUT = 30_000;
@@ -40,6 +41,17 @@ export type AppleRow = {
   sender: string;
   date: string;
   unread: boolean;
+  snippet?: string;
+};
+
+/** One full-body message read from scripts/mail-apple --id. */
+export type AppleBodyRow = {
+  id: string;
+  subject: string;
+  sender: string;
+  date: string;
+  unread: boolean;
+  body: string;
 };
 
 export function appleToSignals(name: string, rows: AppleRow[]): Signal[] {
@@ -47,6 +59,8 @@ export function appleToSignals(name: string, rows: AppleRow[]): Signal[] {
     const when = Date.parse(r.date);
     if (Number.isNaN(when) || !r.id) return [];
     const { name: author, email } = parseSender(r.sender);
+    const subject = r.subject || "(no subject)";
+    const snippet = r.snippet?.replace(/\s+/g, " ").trim();
     return [
       {
         key: `${name}:${r.id}`,
@@ -57,23 +71,37 @@ export function appleToSignals(name: string, rows: AppleRow[]): Signal[] {
         time: new Date(when).toISOString(),
         author: author || r.sender || "unknown",
         ...(email ? { email } : {}),
-        text: r.subject || "(no subject)",
+        text: snippet ? `${subject} — ${snippet}` : subject,
       },
     ];
   });
 }
 
-async function collectAppleMail(name: string, source: AppleMailSource): Promise<Signal[]> {
-  const argv = [
-    "osascript",
-    "-l",
-    "JavaScript",
-    APPLE_SCRIPT,
-    "--limit",
-    String(source.max_messages),
+export function appleBodyToSignal(name: string, row: AppleBodyRow | null): Signal[] {
+  if (!row || !row.id) return [];
+  const when = Date.parse(row.date);
+  const body = row.body?.replace(/\s+/g, " ").trim();
+  if (Number.isNaN(when) || !body) return [];
+  const { name: author, email } = parseSender(row.sender);
+  const subject = row.subject || "(no subject)";
+  return [
+    {
+      // Distinct from `${name}:${row.id}` so verify's seen-key dedupe keeps the fuller body.
+      key: `${name}:${row.id}:body`,
+      source: name,
+      kind: "mail",
+      channel: "Inbox",
+      ts: (when / 1000).toFixed(3),
+      time: new Date(when).toISOString(),
+      author: author || row.sender || "unknown",
+      ...(email ? { email } : {}),
+      text: `${subject} — ${body}`,
+    },
   ];
-  if (source.unread_only) argv.push("--unread-only");
-  const proc = Bun.spawn(argv, {
+}
+
+async function runAppleMail(args: string[]): Promise<string> {
+  const proc = Bun.spawn(["osascript", "-l", "JavaScript", APPLE_SCRIPT, ...args], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -89,9 +117,45 @@ async function collectAppleMail(name: string, source: AppleMailSource): Promise<
       stderr.trim() || (proc.killed ? `timed out after ${APPLE_TIMEOUT}ms` : `exit ${code}`);
     throw new Error(`mail-apple: ${err}`);
   }
-  const out = stdout.trim();
+  return stdout.trim();
+}
+
+async function collectAppleMail(name: string, source: AppleMailSource): Promise<Signal[]> {
+  const args = ["--limit", String(source.max_messages)];
+  if (source.unread_only) args.push("--unread-only");
+  const out = await runAppleMail(args);
   return appleToSignals(name, out ? (JSON.parse(out) as AppleRow[]) : []);
 }
+
+async function fetchAppleMailBody(
+  name: string,
+  messageId: string,
+  maxChars: number,
+): Promise<Signal[]> {
+  const out = await runAppleMail(["--id", messageId, "--max-chars", String(maxChars)]);
+  return appleBodyToSignal(name, out ? (JSON.parse(out) as AppleBodyRow | null) : null);
+}
+
+/** Looks up a fuller plain-text body for an Apple Mail item when triage asks for `"mail"`. */
+export const resolveMail: Resolver = (want, item, cfg) => {
+  if (want !== "mail") return [];
+  const id = item.ids.findLast((id) => {
+    const s = item.at(id);
+    return s?.kind === "mail" && cfg.sources.mail[s.source]?.client === "apple";
+  });
+  const signal = id && item.at(id);
+  if (!id || !signal) return [];
+  const prefix = `${signal.source}:`;
+  const messageId = signal.key.startsWith(prefix) ? signal.key.slice(prefix.length) : "";
+  if (!messageId) return [];
+  return [
+    {
+      for: id,
+      label: `mail of ${id}`,
+      fetch: () => fetchAppleMailBody(signal.source, messageId, cfg.max_text),
+    },
+  ];
+};
 
 // --- Outlook on the web (Chrome DevTools) ---
 

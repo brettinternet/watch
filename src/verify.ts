@@ -8,6 +8,7 @@ import { compareTs, type Signal } from "./signal";
 import { resolvePr } from "./sources/github";
 import { resolveJiraIssue } from "./sources/jira";
 import { resolveIssue } from "./sources/linear";
+import { resolveMail } from "./sources/mail";
 import { resolveThread, type SlackServer } from "./sources/slack";
 
 const ITEMS = 3; // most flagged items per run that get look-ups and a second pass
@@ -39,7 +40,13 @@ export type Wanting = { ids: string[]; at: (id: string) => Signal | undefined };
 export type Resolver = (want: string, item: Wanting, cfg: Config) => Lookup[];
 
 /** Each source kind's resolver, in the order their alternatives are tried. */
-const RESOLVERS: Resolver[] = [resolveThread, resolvePr, resolveIssue, resolveJiraIssue];
+const RESOLVERS: Resolver[] = [
+  resolveThread,
+  resolveMail,
+  resolvePr,
+  resolveIssue,
+  resolveJiraIssue,
+];
 
 /** Tries each look-up in turn, e.g. an issue id in every tracker, and keeps the first found. */
 function firstFound(alternatives: Lookup[]): Lookup {
