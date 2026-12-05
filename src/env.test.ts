@@ -24,6 +24,16 @@ test("a workspace's MCP server sees only that workspace's tokens", () => {
   expect(() => serverEnv("missing", env, "/cache")).toThrow("SLACK_MISSING_XOXC_TOKEN");
 });
 
+test("serverEnv stays read-only by default and enables mark_read only when requested", () => {
+  const ro = serverEnv("acme", env, "/cache");
+  expect(ro.SLACK_MCP_ENABLED_TOOLS).not.toContain("conversations_mark");
+  expect(ro.SLACK_MCP_MARK_TOOL).toBeUndefined();
+
+  const rw = serverEnv("acme", env, "/cache", { markRead: true });
+  expect(rw.SLACK_MCP_ENABLED_TOOLS).toContain("conversations_mark");
+  expect(rw.SLACK_MCP_MARK_TOOL).toBe("true");
+});
+
 test("xoxc/xoxd without the desktop client fingerprint is refused", () => {
   const { SLACK_ACME_USER_AGENT: _agent, ...noAgent } = env;
   const { SLACK_ACME_CUSTOM_TLS: _tls, ...noTls } = env;

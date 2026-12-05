@@ -205,7 +205,8 @@ async function run(
   const ran = new Set<string>();
 
   // One slack-mcp-server per source for the whole run: a single Slack session covers
-  // collection, the context pass, and follow-up checks, instead of re-authenticating between them.
+  // collection, the context pass, follow-up checks, and built-in mark_read, instead of
+  // re-authenticating between them.
   let all: Signal[] = [];
   let fresh: Signal[] = [];
   let result: Triage | undefined;
@@ -213,11 +214,12 @@ async function run(
   let collectFailed = false;
   const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
   const { earthquake, airquality, dependabot, kev } = cfg.sources;
+  const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
   const collectors: [string, (ctx: CollectCtx) => Promise<Signal[]>][] = [
     ...Object.entries(slack).map(([name, source]) => [
       `slack/${name}`,
       async (ctx: CollectCtx) => {
-        const server = await openServer(name, ctx);
+        const server = await openServer(name, ctx, { markRead });
         servers.set(name, server);
         return collectSlack(name, source, ctx, server);
       },
@@ -403,8 +405,6 @@ async function run(
   } catch (e) {
     failures.push(`recheck: ${message(e)}`); // reminders go out unchecked
   }
-  // Close Slack sessions before actions, which may run long-lived agents.
-  await closeSlack(servers);
   const reminders = remindable(ledger);
   const listed = listable(ledger);
   const still = stillOpen(
@@ -536,10 +536,12 @@ async function run(
       });
     const built = await runBuiltins(
       runs.filter((r) => r.action.do),
-      { stateDir, cfg, all, items, ledger, now, dryRun, env: process.env },
+      { stateDir, cfg, all, items, ledger, now, dryRun, servers },
     );
     ledger = built.ledger;
     failures.push(...built.failures);
+    // Close Slack sessions before command actions, which may run long-lived agents.
+    await closeSlack(servers);
     // Saved before commands run, so their agents can dismiss or snooze the loops just opened.
     if (!dryRun && commands.length) saveFollowups(ledgerFile, ledger);
     for (const { name, action, item } of commands) {
@@ -551,6 +553,7 @@ async function run(
     }
     if (!dryRun) writeState(cursorsPath, prune(advance(cursors, fresh), minTs, windows));
   }
+  await closeSlack(servers);
   for (const c of changes(ledgerBefore, ledger)) console.log(`follow-up ${c}`);
   const { todo } = cfg.followups;
   if (todo && dryRun) console.log(`would sync follow-ups with ${todo.join(" ")}`);

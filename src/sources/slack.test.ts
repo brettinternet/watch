@@ -75,6 +75,7 @@ test("collectSlack excludes channels with or without # while keeping VIPs", asyn
       { Channel: "#random", MsgID: "3", Text: "urgent", UserID: "U3" },
       { Channel: "#ops", MsgID: "4", Text: "deploy", UserID: "U2" },
     ],
+    callText: async () => "",
     close: async () => {},
   };
   const signals = await collectSlack(

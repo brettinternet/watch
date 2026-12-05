@@ -2,12 +2,11 @@
  * Built-in actions run inside triage with no agent, on the category and priority triage already
  * assigned, so they behave the same on every host whatever its agent setup.
  */
-import { join } from "node:path";
 import { channelIds, type Item } from "./actions";
 import { type Action, type BUILTINS, type Config, nextWorkStart } from "./config";
 import { type Followups, settleKeys } from "./followups";
 import { compareTs, type Signal } from "./signal";
-import { callText, connectServer, lastRead, serverEnv, THREAD_STREAM } from "./sources/slack";
+import { lastRead, type SlackServer, THREAD_STREAM } from "./sources/slack";
 
 export type Run = { name: string; action: Action; item: Item };
 type Mark = { source: string; channel: string; ts: string };
@@ -53,7 +52,7 @@ export async function runBuiltins(
     ledger: Followups;
     now: number;
     dryRun: boolean;
-    env: Record<string, string | undefined>;
+    servers: Map<string, Pick<SlackServer, "callText">>;
   },
 ): Promise<{ ledger: Followups; failures: string[] }> {
   const { stateDir, cfg, now, dryRun } = ctx;
@@ -89,25 +88,21 @@ export async function runBuiltins(
       for (const m of ms) console.log(`would mark slack/${source} ${m.channel} read`);
       continue;
     }
+    const server = ctx.servers.get(source);
+    if (!server) {
+      failures.push(`mark_read slack/${source}: no open Slack session`);
+      continue;
+    }
     try {
-      const client = await connectServer(source, {
-        ...serverEnv(source, ctx.env, join(stateDir, "slack", source)),
-        SLACK_MCP_ENABLED_TOOLS: "conversations_unreads,conversations_mark",
-        SLACK_MCP_MARK_TOOL: "true",
-      });
-      try {
-        const read = await lastRead(client, cfg.sources.slack[source]);
-        const id = channelIds(stateDir, source);
-        for (const m of ms) {
-          const channel = id(m.channel);
-          const last = channel === undefined ? undefined : read.get(channel);
-          // Gone from unreads or read further since the scan: marking would move the marker back.
-          if (channel === undefined || last === undefined || last >= m.ts) continue;
-          await callText(client, "conversations_mark", { channel_id: channel, ts: m.ts });
-          console.log(`marked slack/${source} ${m.channel} read`);
-        }
-      } finally {
-        await client.close();
+      const read = await lastRead(server.callText, cfg.sources.slack[source]);
+      const id = channelIds(stateDir, source);
+      for (const m of ms) {
+        const channel = id(m.channel);
+        const last = channel === undefined ? undefined : read.get(channel);
+        // Gone from unreads or read further since the scan: marking would move the marker back.
+        if (channel === undefined || last === undefined || last >= m.ts) continue;
+        await server.callText("conversations_mark", { channel_id: channel, ts: m.ts });
+        console.log(`marked slack/${source} ${m.channel} read`);
       }
     } catch (e) {
       failures.push(`mark_read slack/${source}: ${e instanceof Error ? e.message : String(e)}`);

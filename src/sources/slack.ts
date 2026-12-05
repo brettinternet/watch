@@ -18,6 +18,7 @@ export function serverEnv(
   name: string,
   env: Record<string, string | undefined>,
   cacheDir: string,
+  { markRead = false }: { markRead?: boolean } = {},
 ): Record<string, string> {
   const prefix = `SLACK_${name.toUpperCase()}_`;
   const out: Record<string, string> = {};
@@ -37,11 +38,13 @@ export function serverEnv(
       `${prefix}USER_AGENT and ${prefix}CUSTOM_TLS=true are required; re-run \`task setup:slack -- ${name}\` before using the xoxc/xoxd tokens`,
     );
   }
+  const tools =
+    "conversations_unreads,conversations_replies,conversations_history,conversations_search_messages,usergroups_me";
   return {
     ...out,
     // usergroups_me can also join and leave groups, but only this code calls it, with action list.
-    SLACK_MCP_ENABLED_TOOLS:
-      "conversations_unreads,conversations_replies,conversations_history,conversations_search_messages,usergroups_me",
+    SLACK_MCP_ENABLED_TOOLS: markRead ? `${tools},conversations_mark` : tools,
+    ...(markRead ? { SLACK_MCP_MARK_TOOL: "true" } : {}),
     SLACK_MCP_USERS_CACHE: join(cacheDir, "users_cache.json"),
     SLACK_MCP_CHANNELS_CACHE: join(cacheDir, "channels_cache_v2.json"),
     SLACK_MCP_LOG_LEVEL: out.SLACK_MCP_LOG_LEVEL ?? "warn",
@@ -75,10 +78,15 @@ export function webApi(name: string, env: Record<string, string | undefined>): W
 }
 
 type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<string, string>[]>;
+export type CallText = (tool: string, args: Record<string, unknown>) => Promise<string>;
 
-/** A workspace's running server, reused for collection and context so one triage run opens
- * one Slack session per source instead of re-authenticating for the context pass. */
-export type SlackServer = Workspace & { call: Call; close: () => Promise<void> };
+/** A workspace's running server, reused across collection, context, follow-ups, and built-in
+ * mark_read so one triage run opens one Slack session per source. */
+export type SlackServer = Workspace & {
+  call: Call;
+  callText: CallText;
+  close: () => Promise<void>;
+};
 
 /** What turns this workspace's message rows into signals. */
 type Workspace = { users: Users; channels: Channel[]; me: Me };
@@ -107,10 +115,12 @@ export const THREAD_STREAM = "thread-mentions";
  * source's own filters. Fixed-width "seconds.micros" timestamps compare as strings.
  */
 export async function lastRead(
-  client: Client,
+  client: Client | CallText,
   source: SlackSource | undefined,
 ): Promise<Map<string, string>> {
-  const text = await callText(client, "conversations_unreads", {
+  const invoke: CallText =
+    typeof client === "function" ? client : (tool, args) => callText(client, tool, args);
+  const text = await invoke("conversations_unreads", {
     include_messages: false,
     channel_types: source?.channel_types,
     mentions_only: source?.mentions_only,
@@ -182,16 +192,31 @@ export function agentCacheDir(stateDir: string, name: string): string {
   return cacheDir;
 }
 
-/** Starts this workspace's server, which only exposes read tools. Caller must `close()` it. */
-export async function openServer(name: string, ctx: CollectCtx): Promise<SlackServer> {
+/**
+ * Starts this workspace's server. Exposes read tools by default; `markRead` also enables
+ * `conversations_mark` for triage's built-in `mark_read` action. Caller must `close()` it.
+ */
+export async function openServer(
+  name: string,
+  ctx: CollectCtx,
+  { markRead = false }: { markRead?: boolean } = {},
+): Promise<SlackServer> {
   const cacheDir = join(ctx.stateDir, "slack", name);
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-  const client = await connectServer(name, serverEnv(name, ctx.env, cacheDir));
-  const call: Call = async (tool, args) => parseCsv(await callText(client, tool, args));
+  const client = await connectServer(name, serverEnv(name, ctx.env, cacheDir, { markRead }));
+  const text: CallText = (tool, args) => callText(client, tool, args);
+  const call: Call = async (tool, args) => parseCsv(await text(tool, args));
   try {
     const channels = readChannels(cacheDir);
     const me = await whoAmI(call, ctx.since, channels);
-    return { call, users: readUsers(cacheDir), channels, me, close: () => client.close() };
+    return {
+      call,
+      callText: text,
+      users: readUsers(cacheDir),
+      channels,
+      me,
+      close: () => client.close(),
+    };
   } catch (e) {
     await client.close();
     throw e;
