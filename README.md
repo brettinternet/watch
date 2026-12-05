@@ -223,9 +223,11 @@ work_hours:
 
 Slack and HTTP requests retry twice with jitter on transient 5xx, 429 (`Retry-After`), and network errors. An isolated first failure on one non-critical source (`weather`, `traffic`, `earthquake`, `airquality`, `dependabot`, `kev`, `hackernews`, `feed`) warns without exiting 1 (tracked in `.state/source-failures.json`); consecutive failures, simultaneous multi-source failures, and any critical source failure exit 1 immediately. A failed LLM call or notification leaves messages for the next run. A failed look-up is only logged; a failed second call keeps the first pass but exits 1.
 
-Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source counts, items, notified, actions, follow-ups, failures; no message text). It isn't pruned.
+Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source counts, items, notified, actions, follow-ups, research, failures). Raw message text is excluded, though `items[].reason` and `followups` contain LLM paraphrases. Once the file exceeds 2 MB, it is automatically pruned to keep the last 30 days.
 
 ```sh
+task stats                  # summary of the last 7 days
+task stats -- --days 30     # custom window
 jq -c 'select(.notified)' .state/runs.jsonl
 ```
 

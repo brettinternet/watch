@@ -1,11 +1,4 @@
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { actionRuns, itemKey, loudPriority, loudRuns, runAction } from "./actions";
 import { runBuiltins } from "./builtins";
@@ -77,37 +70,12 @@ import { collectWeather } from "./sources/weather";
 import { syncTodos } from "./todo";
 import { refreshOwners } from "./owners";
 import type { ResearchLog } from "./research";
+import { appendRunLog, type RunLog } from "./stats";
 import { verify } from "./verify";
 
 const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-/** One line of `.state/runs.jsonl`: what a run collected, decided, and did. No message text. */
-type RunLog = {
-  at: string;
-  exit?: number;
-  afterHours?: Priority;
-  /** Signals collected per source that ran. */
-  sources?: Record<string, number>;
-  new?: number;
-  priority?: Priority;
-  items?: {
-    key: string;
-    priority: Priority;
-    category: string;
-    reason: string;
-    signals: string[];
-    repeat?: true;
-  }[];
-  notified?: boolean;
-  actions?: string[];
-  followups?: string[];
-  /** Research runs: the item, profile, duration, cost, and any error. */
-  research?: ResearchLog[];
-  warnings?: string[];
-  failures?: string[];
-};
 
 async function main(dryRun: boolean): Promise<number> {
   const root = resolve(import.meta.dir, "..");
@@ -125,7 +93,7 @@ async function main(dryRun: boolean): Promise<number> {
     if (!dryRun) {
       const stateDir = join(root, ".state");
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      appendFileSync(join(stateDir, "runs.jsonl"), `${JSON.stringify(log)}\n`, { mode: 0o600 });
+      appendRunLog(join(stateDir, "runs.jsonl"), log);
     }
   }
 }
