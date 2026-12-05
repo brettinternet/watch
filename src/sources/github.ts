@@ -216,20 +216,55 @@ export type PrState = {
   reviewDecision: string;
   reviewRequests: { login?: string; slug?: string }[];
   latestReviews: { author: { login?: string } | null; state: string }[];
-  statusCheckRollup: { conclusion?: string; status?: string; state?: string }[];
+  statusCheckRollup: {
+    name?: string; // a check run's
+    context?: string; // a commit status's
+    conclusion?: string;
+    status?: string;
+    state?: string;
+  }[];
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  comments: {
+    id: string;
+    author: { login?: string } | null;
+    body: string;
+    createdAt: string;
+    url: string;
+    isMinimized: boolean;
+  }[];
+  reviews: {
+    id: string;
+    author: { login?: string } | null;
+    body: string;
+    state: string;
+    submittedAt: string;
+  }[];
 };
 
-/** A PR's current state as one line for triage context, looked up on the LLM's request. */
+let viewer: Promise<string> | undefined;
+/** My login, to mark my own comments; empty when it can't be read, so nothing is marked. */
+const viewerLogin = (env: CollectCtx["env"]) =>
+  (viewer ??= gh(["api", "user", "--jq", ".login"], env).then(
+    (out) => out.trim(),
+    () => "",
+  ));
+
+/** A PR's current state and latest discussion for triage context, looked up on the LLM's request. */
 export async function prState(
   name: string,
   repo: string,
   n: number,
   env: CollectCtx["env"],
-): Promise<Signal> {
+): Promise<Signal[]> {
   const fields =
-    "number,title,url,state,isDraft,author,updatedAt,reviewDecision,reviewRequests,latestReviews,statusCheckRollup";
-  const out = await gh(["pr", "view", String(n), "--repo", repo, "--json", fields], env);
-  return prStateToSignal(name, repo, JSON.parse(out) as PrState);
+    "number,title,url,state,isDraft,author,updatedAt,reviewDecision,reviewRequests,latestReviews,statusCheckRollup,additions,deletions,changedFiles,comments,reviews";
+  const [out, me] = await Promise.all([
+    gh(["pr", "view", String(n), "--repo", repo, "--json", fields], env),
+    viewerLogin(env),
+  ]);
+  return prStateToSignals(name, repo, JSON.parse(out) as PrState, me);
 }
 
 /** A PR in a configured repo, asked for as "owner/repo#N". */
@@ -250,17 +285,30 @@ export const resolvePr: Resolver = (want, item, cfg) => {
       for: item.ids[0]!,
       label: `${scope.repo}#${n}`,
       pr: `github:${scope.repo.toLowerCase()}#${n}`,
-      fetch: async ({ env }) => [await prState(scope.source, scope.repo, n, env)],
+      fetch: ({ env }) => prState(scope.source, scope.repo, n, env),
     },
   ];
 };
 
 const FAILED = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR"]);
 
-export function prStateToSignal(name: string, repo: string, p: PrState): Signal {
+const DISCUSSION = 3; // latest comments and reviews looked up with a PR
+const FAILED_NAMES = 3; // failing checks named
+
+/** Markdown without HTML tags or comments, as bots post them, on one line. */
+const plain = (body: string) =>
+  body
+    .replace(/<!--[\s\S]*?-->|<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+export function prStateToSignals(name: string, repo: string, p: PrState, me: string): Signal[] {
   const by = (state: string) =>
     p.latestReviews.filter((r) => r.state === state).map((r) => `@${r.author?.login ?? "?"}`);
   const checks = p.statusCheckRollup;
+  const failed = checks
+    .filter((c) => FAILED.has(c.conclusion ?? c.state ?? ""))
+    .map((c) => c.name ?? c.context ?? "?");
   const status = [
     p.state.toLowerCase() + (p.isDraft ? " draft" : ""),
     ...(p.state === "OPEN" && p.reviewDecision
@@ -277,24 +325,67 @@ export function prStateToSignal(name: string, repo: string, p: PrState): Signal 
       : []),
     ...(checks.length
       ? [
-          checks.some((c) => FAILED.has(c.conclusion ?? c.state ?? ""))
-            ? "checks failing"
+          failed.length
+            ? `checks failing: ${failed.slice(0, FAILED_NAMES).join(", ")}${failed.length > FAILED_NAMES ? ` and ${failed.length - FAILED_NAMES} more` : ""}`
             : checks.some((c) => (c.status && c.status !== "COMPLETED") || c.state === "PENDING")
               ? "checks running"
               : "checks passing",
         ]
       : []),
+    `+${p.additions} −${p.deletions} in ${p.changedFiles} ${p.changedFiles === 1 ? "file" : "files"}`,
   ];
-  const ms = Date.parse(p.updatedAt);
-  return {
-    key: `${name}:${repo}:#${p.number}:state`,
+  const signal = (
+    id: string,
+    author: string | undefined,
+    at: string,
+    text: string,
+    url: string,
+  ) => ({
+    key: `${name}:${repo}:#${p.number}:${id}`,
     source: name,
     kind: "github",
     channel: repo,
-    ts: (ms / 1000).toFixed(3),
-    time: p.updatedAt,
-    author: p.author?.login ?? "unknown",
-    text: `PR #${p.number} "${p.title}": ${status.join(" · ")} — ${p.url}`,
-    url: p.url,
-  };
+    ts: (Date.parse(at) / 1000).toFixed(3),
+    time: at,
+    author: author ?? "unknown",
+    text,
+    url,
+  });
+  const discussion = [
+    ...p.comments
+      .filter((c) => !c.isMinimized && plain(c.body))
+      .map((c) =>
+        signal(
+          c.id,
+          c.author?.login,
+          c.createdAt,
+          `comment on PR #${p.number}: ${plain(c.body)}`,
+          c.url,
+        ),
+      ),
+    ...p.reviews
+      .filter((r) => plain(r.body))
+      .map((r) =>
+        signal(
+          r.id,
+          r.author?.login,
+          r.submittedAt,
+          `review (${r.state.toLowerCase().replace("_", " ")}) on PR #${p.number}: ${plain(r.body)}`,
+          p.url,
+        ),
+      ),
+  ]
+    .sort((a, b) => a.time.localeCompare(b.time))
+    .slice(-DISCUSSION)
+    .map((s): Signal => (me && s.author === me ? { ...s, fromMe: true } : s));
+  return [
+    signal(
+      "state",
+      p.author?.login,
+      p.updatedAt,
+      `PR #${p.number} "${p.title}": ${status.join(" · ")} — ${p.url}`,
+      p.url,
+    ),
+    ...discussion,
+  ];
 }
