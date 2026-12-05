@@ -3,7 +3,7 @@ import { Config } from "./config";
 import type { Followups } from "./followups";
 import { conversation, recheck } from "./recheck";
 import type { Signal } from "./signal";
-import type { SlackServer } from "./sources/slack";
+import { SLACK_CONCURRENCY, type SlackServer } from "./sources/slack";
 
 const msg = (ts: string, extra: Partial<Signal> = {}): Signal => ({
   key: `acme:#ops:${ts}`,
@@ -105,4 +105,91 @@ test("recheck records recheckedTs and skips unchanged threads on later runs", as
   expect(calls).toBe(2);
   expect(afterThird.a1!.recheckedTs).toBe("130.0");
   expect(afterThird.a1!.closed?.reason).toBe("handled in Slack: Pat handled it");
+});
+
+test("recheck fetches Slack threads with bounded concurrency and keeps loop order deterministic", async () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: { agent: "claude" },
+    categories: { request: "x" },
+    notify: {},
+  });
+  const count = 6;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const server: SlackServer = {
+    users: new Map([
+      ["U1", { name: "Me" }],
+      ["U2", { name: "Sam" }],
+      ["U3", { name: "Pat" }],
+    ]),
+    channels: [{ id: "C1", name: "#ops" }],
+    me: { id: "U1", groups: new Set(), threads: new Set(), posts: new Map(), mine: [] },
+    call: async (tool, args) => {
+      if (tool !== "conversations_replies") return [];
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const ts = args.thread_ts as string;
+      const idx = Number(ts.split(".")[0]) - 100;
+      // Later threads resolve faster to ensure L1..Ln ordering still follows `ids`.
+      await Bun.sleep((count - idx) * 5);
+      inFlight--;
+      const rows: Record<string, string>[] = [
+        { Channel: "C1", MsgID: ts, Text: `ask ${idx}`, UserID: "U2" },
+        {
+          Channel: "C1",
+          MsgID: `${200 + idx}.0`,
+          ThreadTs: ts,
+          Text: `reply ${idx}`,
+          UserID: "U3",
+        },
+      ];
+      return rows;
+    },
+    callText: async () => "",
+    close: async () => {},
+  };
+
+  const ledger: Followups = {};
+  const ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const id = `a${i}`;
+    ids.push(id);
+    ledger[id] = {
+      ask: `Sam · #ops: ask ${i}`,
+      priority: "normal",
+      anchors: [
+        {
+          key: `acme:#ops:${100 + i}.0`,
+          kind: "slack",
+          source: "acme",
+          channel: "#ops",
+          ts: `${100 + i}.0`,
+        },
+      ],
+      opened: "2026-05-01T10:00:00Z",
+      next: "2026-05-01T14:00:00Z",
+      reminded: [],
+    };
+  }
+
+  let promptSeen = "";
+  const next = await recheck(
+    cfg,
+    new Map([["acme", server]]),
+    ledger,
+    ids,
+    1_000,
+    async (_llm, prompt) => {
+      promptSeen = prompt;
+      return JSON.stringify({ structured_output: { handled: [{ loop: "L1", reason: "done" }] } });
+    },
+  );
+
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(SLACK_CONCURRENCY);
+  // L1 must map to a0 (first id), not whichever thread resolved fastest.
+  expect(promptSeen.indexOf("ask 0")).toBeLessThan(promptSeen.indexOf("ask 5"));
+  expect(next.a0!.closed?.reason).toBe("handled in Slack: done");
+  expect(next.a5!.closed).toBeUndefined();
 });

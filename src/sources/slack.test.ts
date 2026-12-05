@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { Config } from "../config";
-import { collectSlack, toSignals, whoAmI } from "./slack";
+import {
+  collectSlack,
+  myReactions,
+  SLACK_CONCURRENCY,
+  slackContext,
+  toSignals,
+  whoAmI,
+} from "./slack";
 
 const ws = {
   users: new Map([
@@ -134,4 +141,91 @@ test("whoAmI paginates >100 from:me messages via cursor and warns when capped", 
   } finally {
     console.warn = origWarn;
   }
+});
+
+test("Slack RPCs overlap in whoAmI, collectSlack, and slackContext, and myReactions bounds concurrency", async () => {
+  const gate = () => {
+    let release!: () => void;
+    const p = new Promise<void>((r) => {
+      release = r;
+    });
+    return { p, release };
+  };
+
+  // whoAmI overlaps usergroups_me with from:me.
+  const fromMeStarted = gate();
+  let groupsSawFromMe = false;
+  let fromMeDone = false;
+  await whoAmI(
+    async (tool) => {
+      if (tool === "conversations_search_messages") {
+        fromMeStarted.release();
+        await Bun.sleep(10);
+        fromMeDone = true;
+        return [{ Channel: "C1", MsgID: "100.0", UserID: "U1" }];
+      }
+      if (tool === "usergroups_me") {
+        await fromMeStarted.p;
+        groupsSawFromMe = !fromMeDone;
+        return [{ id: "S1" }];
+      }
+      return [];
+    },
+    "2026-05-01T00:00:00Z",
+    [{ id: "C1", name: "#ops" }],
+  );
+  expect(groupsSawFromMe).toBe(true);
+
+  // collectSlack overlaps conversations_unreads with both threadReplies searches.
+  let active = 0;
+  let maxActive = 0;
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {},
+    sources: { slack: { acme: { thread_mentions: true } } },
+  });
+  const server = {
+    ...ws,
+    call: async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await Bun.sleep(15);
+      active--;
+      return [];
+    },
+    callText: async () => "",
+    close: async () => {},
+  };
+  await collectSlack(
+    "acme",
+    cfg.sources.slack.acme!,
+    { since: "2026-05-01T00:00:00Z", stateDir: "/tmp", env: {}, vips: new Set() },
+    server,
+  );
+  expect(maxActive).toBe(3);
+
+  // slackContext overlaps conversations_replies and conversations_history.
+  active = 0;
+  maxActive = 0;
+  await slackContext("acme", server, [{ channel: "#ops", ts: "100.0" }]);
+  expect(maxActive).toBe(2);
+
+  // myReactions runs concurrently up to SLACK_CONCURRENCY and skips deleted messages.
+  active = 0;
+  maxActive = 0;
+  const messages = Array.from({ length: 10 }, (_, i) => ({ channel: "#ops", ts: `${100 + i}.0` }));
+  const reacted = await myReactions("acme", server, {}, messages, async (_method, args) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await Bun.sleep(10);
+    active--;
+    if (args?.timestamp === "103.0") throw new Error("slack/acme reactions.get: message_not_found");
+    return { ok: true, message: { reactions: [{ name: "white_check_mark", users: ["U1"] }] } };
+  });
+  expect(maxActive).toBeGreaterThan(1);
+  expect(maxActive).toBeLessThanOrEqual(SLACK_CONCURRENCY);
+  expect(reacted.size).toBe(9);
+  expect(reacted.has("#ops:103.0")).toBe(false);
 });

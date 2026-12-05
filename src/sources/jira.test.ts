@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type Issue, issueStateToSignals, issuesToSignals } from "./jira";
+import { type Issue, issueStateToSignals, issuesToSignals, jiraMyself } from "./jira";
 
 const ME = "me-1";
 const person = (accountId: string) => ({
@@ -102,4 +102,42 @@ test("a looked-up issue marks my comments and keeps only people's latest", () =>
   ]);
   // Same keys as collected comments, so one already in the run isn't repeated as context.
   expect(comments[0]!.key).toBe("acme:OPS-7:c2");
+});
+
+test("jiraMyself caches per workspace URL and evicts on rejection", async () => {
+  const srcA = { url: "https://cache-a.atlassian.net/" };
+  const srcASlashless = { url: "https://cache-a.atlassian.net" };
+  const srcB = { url: "https://cache-b.atlassian.net" };
+
+  let calls = 0;
+  let failNext = true;
+  const fakeGet = (async (source: { url: string }) => {
+    calls++;
+    await Bun.sleep(5);
+    if (failNext) {
+      failNext = false;
+      throw new Error("transient 503");
+    }
+    return { accountId: `id:${source.url}`, displayName: "Me", accountType: "atlassian" };
+  }) as unknown as typeof import("./jira").jiraGet;
+
+  // A transient failure is not cached.
+  await expect(jiraMyself("work", srcA, "auth", fakeGet)).rejects.toThrow("transient 503");
+  expect(calls).toBe(1);
+
+  // Concurrent and subsequent calls for the same workspace share one fetch.
+  const [u1, u2] = await Promise.all([
+    jiraMyself("work", srcA, "auth", fakeGet),
+    jiraMyself("work", srcASlashless, "auth", fakeGet),
+  ]);
+  const u3 = await jiraMyself("work", srcA, "auth", fakeGet);
+  expect(u1.accountId).toBe("id:https://cache-a.atlassian.net/");
+  expect(u2).toEqual(u1);
+  expect(u3).toEqual(u1);
+  expect(calls).toBe(2);
+
+  // A different workspace URL fetches separately.
+  const uB = await jiraMyself("other", srcB, "auth", fakeGet);
+  expect(uB.accountId).toBe("id:https://cache-b.atlassian.net");
+  expect(calls).toBe(3);
 });

@@ -64,10 +64,9 @@ import { collectKev } from "./sources/kev";
 import { collectLinear } from "./sources/linear";
 import { collectMail } from "./sources/mail";
 import {
-  collectSlack,
   directWebApiAllowed,
   myReactions,
-  openServer,
+  openAndCollectSlack,
   type SlackServer,
 } from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
@@ -223,9 +222,9 @@ async function run(
     ...Object.entries(slack).map(([name, source]) => [
       `slack/${name}`,
       async (ctx: CollectCtx) => {
-        const server = await openServer(name, ctx, { markRead });
+        const { server, signals } = await openAndCollectSlack(name, source, ctx, { markRead });
         servers.set(name, server);
-        return collectSlack(name, source, ctx, server);
+        return signals;
       },
     ]),
     ...Object.entries(github).map(([name, source]) => [

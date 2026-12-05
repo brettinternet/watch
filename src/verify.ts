@@ -129,7 +129,12 @@ export async function verify(
   servers: Map<string, SlackServer>,
   fresh: Signal[],
   first: Triage,
-  opts: { afterHours?: Priority; sent: Notified; research: ResearchLog[] },
+  opts: {
+    afterHours?: Priority;
+    sent: Notified;
+    research: ResearchLog[];
+    triage?: typeof triage;
+  },
 ): Promise<{ triage: Triage; checked: Map<string, string[]> }> {
   const { afterHours } = opts;
   const minPriority = afterHours ?? cfg.notify.min_priority;
@@ -147,15 +152,18 @@ export async function verify(
 
   const seen = new Set(fresh.map((s) => s.key));
   const context: Context = [];
-  for (const l of wanted) {
-    let found: Signal[];
-    try {
-      found = await l.fetch({ env: process.env, servers });
-    } catch (e) {
+  const settled = await Promise.allSettled(
+    wanted.map((l) => l.fetch({ env: process.env, servers })),
+  );
+  for (let i = 0; i < wanted.length; i++) {
+    const l = wanted[i]!;
+    const res = settled[i]!;
+    if (res.status === "rejected") {
+      const e = res.reason;
       console.error(`look-up ${l.label}: ${e instanceof Error ? e.message : String(e)}`);
       continue;
     }
-    for (const s of found.sort((a, b) => compareTs(a.ts, b.ts))) {
+    for (const s of [...res.value].sort((a, b) => compareTs(a.ts, b.ts))) {
       if (seen.has(s.key)) continue;
       seen.add(s.key);
       context.push({ for: l.for, signal: s });
@@ -175,7 +183,9 @@ export async function verify(
   const labels = [...wanted.map((l) => l.label), ...researched.map((p) => `research ${p.profile}`)];
   console.log(`context: ${context.length} entries from ${labels.join(", ")}`);
   return {
-    triage: context.length ? await triage(root, cfg, fresh, context, afterHours) : first,
+    triage: context.length
+      ? await (opts.triage ?? triage)(root, cfg, fresh, context, afterHours)
+      : first,
     checked,
   };
 }

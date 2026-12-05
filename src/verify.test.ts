@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { Config } from "./config";
+import type { Context } from "./llm";
 import type { Signal } from "./signal";
-import { lookups } from "./verify";
+import type { SlackServer } from "./sources/slack";
+import { lookups, verify } from "./verify";
 
 test("look-ups stay within configured sources and the items worth a second pass", () => {
   const cfg = Config.parse({
@@ -60,5 +62,130 @@ test("look-ups stay within configured sources and the items worth a second pass"
     { id: "m1", label: "Acme/API#7", pr: "github:acme/api#7" },
     { id: "m1", label: "ENG-4", pr: undefined },
     { id: "m3", label: "Acme/API#9", pr: "github:acme/api#9" },
+  ]);
+});
+
+test("verify runs wanted lookups concurrently while preserving deterministic context order", async () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { request: "x" },
+    notify: {},
+    sources: { slack: { acme: {} } },
+  });
+  const fresh: Signal[] = [
+    {
+      key: "acme:#a:1.0",
+      source: "acme",
+      kind: "slack",
+      channel: "#a",
+      ts: "1.0",
+      time: "",
+      author: "Sam",
+      text: "first",
+    },
+    {
+      key: "acme:#b:2.0",
+      source: "acme",
+      kind: "slack",
+      channel: "#b",
+      ts: "2.0",
+      time: "",
+      author: "Pat",
+      text: "second",
+    },
+    {
+      key: "acme:#c:3.0",
+      source: "acme",
+      kind: "slack",
+      channel: "#c",
+      ts: "3.0",
+      time: "",
+      author: "Kim",
+      text: "third",
+    },
+  ];
+  const first = {
+    title: "",
+    summary: "",
+    items: [
+      {
+        ids: ["m1"],
+        priority: "normal" as const,
+        category: "request",
+        reason: "",
+        verify: ["thread"],
+      },
+      {
+        ids: ["m2"],
+        priority: "normal" as const,
+        category: "request",
+        reason: "",
+        verify: ["thread"],
+      },
+      {
+        ids: ["m3"],
+        priority: "normal" as const,
+        category: "request",
+        reason: "",
+        verify: ["thread"],
+      },
+    ],
+  };
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const server: SlackServer = {
+    users: new Map([["U2", { name: "Sam" }]]),
+    channels: [
+      { id: "CA", name: "#a" },
+      { id: "CB", name: "#b" },
+      { id: "CC", name: "#c" },
+    ],
+    me: { id: "U1", groups: new Set(), threads: new Set(), posts: new Map(), mine: [] },
+    call: async (tool, args) => {
+      if (tool !== "conversations_replies") return [];
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      // Resolve #c fastest, #a slowest, and fail #b to prove order stays [m1, m3].
+      const ch = args.channel_id as string;
+      await Bun.sleep(ch === "#a" ? 30 : ch === "#b" ? 10 : 5);
+      inFlight--;
+      if (ch === "#b") throw new Error("boom");
+      const id = ch === "#a" ? "CA" : "CC";
+      return [
+        {
+          Channel: id,
+          MsgID: ch === "#a" ? "1.1" : "3.1",
+          ThreadTs: ch === "#a" ? "1.0" : "3.0",
+          Text: `reply ${ch}`,
+          UserID: "U2",
+        },
+      ];
+    },
+    callText: async () => "",
+    close: async () => {},
+  };
+
+  let seenContext: Context = [];
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    await verify("/tmp", cfg, new Map([["acme", server]]), fresh, first, {
+      sent: {},
+      research: [],
+      triage: async (_root, _cfg, _fresh, ctx) => {
+        seenContext = ctx ?? [];
+        return first;
+      },
+    });
+  } finally {
+    console.error = origError;
+  }
+
+  expect(maxInFlight).toBe(3);
+  expect(seenContext.map((c) => [c.for, c.signal.key])).toEqual([
+    ["m1", "acme:#a:1.1"],
+    ["m3", "acme:#c:3.1"],
   ]);
 });

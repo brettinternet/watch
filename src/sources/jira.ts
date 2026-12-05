@@ -45,6 +45,27 @@ export const jiraGet = <T>(
     },
   });
 
+const myselfCache = new Map<string, Promise<User>>();
+
+/** Current Jira user, cached per workspace per process; transient failures are not cached. */
+export function jiraMyself(
+  name: string,
+  source: JiraSource,
+  auth: string,
+  get: typeof jiraGet = jiraGet,
+): Promise<User> {
+  const key = `${name}:${source.url.replace(/\/$/, "")}`;
+  let pending = myselfCache.get(key);
+  if (!pending) {
+    pending = get<User>(source, auth, "/rest/api/2/myself").catch((e) => {
+      myselfCache.delete(key);
+      throw e;
+    });
+    myselfCache.set(key, pending);
+  }
+  return pending;
+}
+
 /** Comments and assignments from people on issues I'm assigned, reported, or watch. */
 export async function collectJira(
   name: string,
@@ -52,7 +73,8 @@ export async function collectJira(
   ctx: CollectCtx,
 ): Promise<Signal[]> {
   const auth = jiraAuth(name, ctx.env);
-  const me = await jiraGet<User>(source, auth, "/rest/api/2/myself");
+  const mePromise = jiraMyself(name, source, auth);
+  mePromise.catch(() => {});
   // Relative JQL dates avoid the profile time zone that absolute ones are read in.
   const minutes = Math.ceil((Date.now() - Date.parse(ctx.since)) / 60_000) + 1;
   const jql = `updated >= -${minutes}m AND (assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser())`;
@@ -77,6 +99,7 @@ export async function collectJira(
     issues.push(...page.issues);
     nextPageToken = page.nextPageToken;
   } while (nextPageToken);
+  const me = await mePromise;
   return issuesToSignals(name, source.url, me.accountId, issues, ctx.since);
 }
 
@@ -172,7 +195,7 @@ export const resolveJiraIssue: Resolver = (want, item, cfg) =>
         fetch: async ({ env }) => {
           const auth = jiraAuth(name, env);
           const [me, issue] = await Promise.all([
-            jiraGet<User>(source, auth, "/rest/api/2/myself"),
+            jiraMyself(name, source, auth),
             jiraGet<IssueState>(
               source,
               auth,

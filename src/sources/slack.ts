@@ -216,15 +216,54 @@ export function agentCacheDir(stateDir: string, name: string): string {
   return cacheDir;
 }
 
+export const SLACK_CONCURRENCY = 4;
+
+/** Runs `fn` over `items` with at most `limit` in flight, preserving input order. */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try {
+        results[i] = await fn(items[i]!, i);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return results;
+}
+
+function fetchUnreads(call: Call, source: SlackSource): Promise<Row[]> {
+  return call("conversations_unreads", {
+    include_messages: true,
+    channel_types: source.channel_types,
+    mentions_only: source.mentions_only,
+    max_channels: source.max_channels,
+    max_messages_per_channel: source.max_messages_per_channel,
+  });
+}
+
 /**
- * Starts this workspace's server. Exposes read tools by default; `markRead` also enables
- * `conversations_mark` for triage's built-in `mark_read` action. Caller must `close()` it.
+ * Starts this workspace's server and collects its signals, overlapping `conversations_unreads`
+ * with `whoAmI`. Exposes read tools by default; `markRead` also enables `conversations_mark` for
+ * triage's built-in `mark_read` action. Caller must `close()` the returned server.
  */
-export async function openServer(
+export async function openAndCollectSlack(
   name: string,
+  source: SlackSource,
   ctx: CollectCtx,
   { markRead = false }: { markRead?: boolean } = {},
-): Promise<SlackServer> {
+): Promise<{ server: SlackServer; signals: Signal[] }> {
   const cacheDir = join(ctx.stateDir, "slack", name);
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   const client = await connectServer(name, serverEnv(name, ctx.env, cacheDir, { markRead }));
@@ -232,8 +271,11 @@ export async function openServer(
   const call: Call = async (tool, args) => parseCsv(await text(tool, args));
   try {
     const channels = readChannels(cacheDir);
+    const unreadsPromise = fetchUnreads(call, source);
+    // Prevent unhandled rejection if whoAmI throws before unreadsPromise is awaited.
+    unreadsPromise.catch(() => {});
     const me = await whoAmI(call, ctx.since, channels);
-    return {
+    const server: SlackServer = {
       call,
       callText: text,
       users: readUsers(cacheDir),
@@ -241,6 +283,8 @@ export async function openServer(
       me,
       close: () => client.close(),
     };
+    const signals = await collectSlack(name, source, ctx, server, unreadsPromise);
+    return { server, signals };
   } catch (e) {
     await client.close();
     throw e;
@@ -259,6 +303,10 @@ const MAX_MY_PAGES = 5;
 
 /** My id, groups, and recent messages. Search finds me by my own messages. */
 export async function whoAmI(call: Call, since: string, channels: Channel[]): Promise<Me> {
+  const groupsPromise = call("usergroups_me", { action: "list" }).catch((e: unknown) => {
+    console.warn(`usergroups_me: ${e instanceof Error ? e.message : String(e)}`);
+    return [];
+  });
   const recent: Row[] = [];
   let cursor = "";
   let truncated = false;
@@ -287,10 +335,7 @@ export async function whoAmI(call: Call, since: string, channels: Channel[]): Pr
     ? recent
     : await call("conversations_search_messages", { search_query: "from:me", limit: 1 });
   const id = any?.UserID ?? "";
-  const groups = await call("usergroups_me", { action: "list" }).catch((e: unknown) => {
-    console.warn(`usergroups_me: ${e instanceof Error ? e.message : String(e)}`);
-    return [];
-  });
+  const groups = await groupsPromise;
   const channel = channelNamer(channels);
   const threads = new Set<string>();
   const posts = new Map<string, string[]>();
@@ -325,6 +370,7 @@ export async function collectSlack(
   source: SlackSource,
   ctx: CollectCtx,
   server: SlackServer,
+  unreadsPromise?: Promise<Row[]>,
 ): Promise<Signal[]> {
   const { call, users, channels } = server;
   const excludedChannels = new Set(source.exclude_channels.map((c) => c.replace(/^#/, "")));
@@ -332,22 +378,19 @@ export async function collectSlack(
   const excluded: Excluded = (r) =>
     excludedChannels.has((r.Channel ?? "").replace(/^#/, "")) &&
     !ctx.vips.has(users.get(r.UserID ?? "")?.email ?? "");
+  const [unreadRows, replies] = await Promise.all([
+    unreadsPromise ?? fetchUnreads(call, source),
+    source.thread_mentions ? threadReplies(name, server, ctx, excluded) : Promise.resolve([]),
+  ]);
   const unreads = toSignals(
     name,
     server,
-    await call("conversations_unreads", {
-      include_messages: true,
-      channel_types: source.channel_types,
-      mentions_only: source.mentions_only,
-      max_channels: source.max_channels,
-      max_messages_per_channel: source.max_messages_per_channel,
-    }),
+    unreadRows,
     excluded,
     source.url ? linker(source.url, channels) : undefined,
   );
   if (!source.thread_mentions) return unreads;
   const seen = new Set(unreads.map((s) => s.key));
-  const replies = await threadReplies(name, server, ctx, excluded);
   return [...unreads, ...replies.filter((s) => !seen.has(s.key))];
 }
 
@@ -371,9 +414,11 @@ async function threadReplies(
       filter_date_after: searchAfter(ctx.since),
       limit: 100,
     });
-  const mentions = await search({ search_query: `<@${id}>` });
   // with: matches threads I'm in, however long ago I joined them.
-  const mine = await search({ filter_users_with: id });
+  const [mentions, mine] = await Promise.all([
+    search({ search_query: `<@${id}>` }),
+    search({ filter_users_with: id }),
+  ]);
   const channel = channelNamer(server.channels);
   const settled = Date.now() / 1000 - SEARCH_LAG_S;
   const replies = (rows: Row[]) =>
@@ -416,22 +461,22 @@ export async function slackContext(
   signals: Pick<Signal, "channel" | "ts" | "thread">[],
 ): Promise<Signal[][]> {
   const channel = channelNamer(server.channels);
-  const out: Signal[][] = [];
-  for (const s of signals) {
-    const thread = await server.call("conversations_replies", {
-      channel_id: s.channel,
-      thread_ts: s.thread ?? s.ts,
-      limit: "30",
-    });
-    const recent = await server.call("conversations_history", {
-      channel_id: s.channel,
-      limit: "15",
-    });
+  return mapLimit(signals, SLACK_CONCURRENCY, async (s) => {
+    const [thread, recent] = await Promise.all([
+      server.call("conversations_replies", {
+        channel_id: s.channel,
+        thread_ts: s.thread ?? s.ts,
+        limit: "30",
+      }),
+      server.call("conversations_history", {
+        channel_id: s.channel,
+        limit: "15",
+      }),
+    ]);
     // History rows carry the resolved channel id.
     const rows = [...recent, ...thread].map((r) => ({ ...r, Channel: channel(r.Channel ?? "") }));
-    out.push(toSignals(name, server, rows));
-  }
-  return out;
+    return toSignals(name, server, rows);
+  });
 }
 
 /**
@@ -445,31 +490,29 @@ export async function myReactions(
   server: SlackServer,
   env: Record<string, string | undefined>,
   messages: { channel: string; ts: string }[],
+  api?: WebApi,
 ): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
-  if (!server.me.id || !messages.length || !directWebApiAllowed(name, env)) return out;
-  const api = webApi(name, env);
+  if (!server.me.id || !messages.length || (!api && !directWebApiAllowed(name, env))) return out;
+  const callApi = api ?? webApi(name, env);
   const ids = new Map(server.channels.map((c) => [c.name, c.id]));
-  for (const { channel, ts } of messages) {
+  const entries = await mapLimit(messages, SLACK_CONCURRENCY, async ({ channel, ts }) => {
     let res: { message?: { reactions?: { name: string; users?: string[] }[] } };
     try {
-      res = await api("reactions.get", {
+      res = await callApi("reactions.get", {
         channel: ids.get(channel) ?? channel,
         timestamp: ts,
         full: "true",
       });
     } catch (e) {
       // A deleted message or a channel I left can't be answered by reacting.
-      if (/message_not_found|channel_not_found/.test(String(e))) continue;
+      if (/message_not_found|channel_not_found/.test(String(e))) return undefined;
       throw e;
     }
     const mine = (res.message?.reactions ?? []).filter((r) => r.users?.includes(server.me.id));
-    if (mine.length)
-      out.set(
-        `${channel}:${ts}`,
-        mine.map((r) => r.name),
-      );
-  }
+    return mine.length ? ([`${channel}:${ts}`, mine.map((r) => r.name)] as const) : undefined;
+  });
+  for (const entry of entries) if (entry) out.set(entry[0], entry[1]);
   return out;
 }
 

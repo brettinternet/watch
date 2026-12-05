@@ -3,7 +3,7 @@ import type { Config } from "./config";
 import { type Anchor, entity, type Followups } from "./followups";
 import { agentJson, clip, messageLine, runAgent, toJsonSchema } from "./llm";
 import { compareTs, type Signal } from "./signal";
-import { type SlackServer, slackContext } from "./sources/slack";
+import { mapLimit, SLACK_CONCURRENCY, type SlackServer, slackContext } from "./sources/slack";
 
 const Output = z.object({
   handled: z
@@ -41,7 +41,8 @@ export async function recheck(
   now: number,
   run: typeof runAgent = runAgent,
 ): Promise<Followups> {
-  const threads: { id: string; ask: Anchor; messages: Signal[]; latestTs: string }[] = [];
+  const candidates: { id: string; loop: Followups[string]; ask: Anchor; server: SlackServer }[] =
+    [];
   for (const id of new Set(ids)) {
     const loop = ledger[id]!;
     if (loop.anchors.some((a) => entity(a))) continue;
@@ -51,17 +52,26 @@ export async function recheck(
       .at(-1);
     const server = ask && servers.get(ask.source);
     if (!ask || !server) continue;
-    try {
-      const [found] = await slackContext(ask.source, server, [ask]);
-      const messages = conversation(ask, found!);
-      const afterTs =
-        loop.recheckedTs && compareTs(loop.recheckedTs, ask.ts) > 0 ? loop.recheckedTs : ask.ts;
-      if (messages.some((s) => compareTs(s.ts, afterTs) > 0 && !s.fromMe))
-        threads.push({ id, ask, messages, latestTs: messages.at(-1)!.ts });
-    } catch (e) {
-      console.error(`recheck ${id}: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    candidates.push({ id, loop, ask, server });
   }
+  const fetched = await mapLimit(
+    candidates,
+    SLACK_CONCURRENCY,
+    async ({ id, loop, ask, server }) => {
+      try {
+        const [found] = await slackContext(ask.source, server, [ask]);
+        const messages = conversation(ask, found!);
+        const afterTs =
+          loop.recheckedTs && compareTs(loop.recheckedTs, ask.ts) > 0 ? loop.recheckedTs : ask.ts;
+        if (messages.some((s) => compareTs(s.ts, afterTs) > 0 && !s.fromMe))
+          return { id, ask, messages, latestTs: messages.at(-1)!.ts };
+      } catch (e) {
+        console.error(`recheck ${id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return undefined;
+    },
+  );
+  const threads = fetched.filter((t): t is NonNullable<typeof t> => t !== undefined);
   if (!threads.length) return ledger;
 
   const jsonSchema = toJsonSchema(Output);
