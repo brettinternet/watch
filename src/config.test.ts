@@ -95,3 +95,30 @@ test("afterWork and nextWorkStart throw instead of looping on pathological work_
   expect(() => afterWork(work, from, 3_600_000)).toThrow("work_hours");
   expect(() => nextWorkStart(work, from)).toThrow("work_hours");
 });
+
+test("slow-moving sources default to non-15m schedules and allow cron or false overrides", () => {
+  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
+  const defaults = Config.parse({
+    ...base,
+    sources: {
+      kev: { mine: { match: ["Apple"] } },
+      dependabot: { mine: { owners: ["octocat"] } },
+      airquality: { home: { lat: 37, lon: -122 } },
+    },
+  });
+  expect(defaults.sources.kev.mine?.schedule).toBe("0 8,14,20 * * *");
+  expect(defaults.sources.dependabot.mine?.schedule).toBe("0 */2 * * *");
+  expect(defaults.sources.airquality.home?.schedule).toBe("0 6,12,18 * * *");
+
+  const overridden = Config.parse({
+    ...base,
+    sources: {
+      kev: { mine: { match: ["Apple"], schedule: "*/30 * * * *" } },
+      dependabot: { mine: { owners: ["octocat"], schedule: false } },
+      airquality: { home: { lat: 37, lon: -122, schedule: false } },
+    },
+  });
+  expect(overridden.sources.kev.mine?.schedule).toBe("*/30 * * * *");
+  expect(overridden.sources.dependabot.mine?.schedule).toBeUndefined();
+  expect(overridden.sources.airquality.home?.schedule).toBeUndefined();
+});

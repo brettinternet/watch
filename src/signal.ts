@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { Priority } from "./config";
+import type { HttpCache } from "./http";
 
 /** One message or event from a source. `ts` orders signals within a channel. */
 export type Signal = {
@@ -44,6 +45,8 @@ export type CollectCtx = {
   since: string;
   /** Lowercased VIP emails, which skip a source's exclusions. */
   vips: Set<string>;
+  /** Shared conditional-GET ETag/Last-Modified cache persisted by main. */
+  httpCache?: HttpCache;
 };
 
 /** Compares decimal timestamps exactly; Number() would lose Slack's microsecond digits. */
@@ -219,4 +222,55 @@ export function readState<T extends object>(path: string): T {
 export function writeState(path: string, state: object): void {
   writeFileSync(`${path}.tmp`, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
+}
+
+/** kind/name source → consecutive collection failures. */
+export type SourceFailures = Record<string, number>;
+
+/** Public/ambient source kinds where a single isolated run failure warns instead of paging. */
+export const NON_CRITICAL_KINDS: ReadonlySet<string> = new Set([
+  "weather",
+  "traffic",
+  "earthquake",
+  "airquality",
+  "dependabot",
+  "kev",
+  "hackernews",
+  "feed",
+]);
+
+/**
+ * Updates consecutive per-source failure streaks and partitions this run's source failures into
+ * `hard` (exit 1 → page `on_failure`) and `transient` (log warning only).
+ *
+ * Policy: an isolated first failure (`streak === 1`) on a single non-critical source is tolerated
+ * so transient upstream blips do not page. Critical sources (slack, github, linear, jira, mail),
+ * simultaneous failures across multiple sources, and consecutive failures (`streak >= 2`) always
+ * escalate as hard failures.
+ */
+export function updateSourceFailures(opts: {
+  previous: SourceFailures;
+  ran: ReadonlySet<string>;
+  failed: ReadonlyMap<string, string>;
+  skipped: ReadonlySet<string>;
+}): { next: SourceFailures; hard: string[]; transient: string[] } {
+  const next: SourceFailures = {};
+  for (const [id, count] of Object.entries(opts.previous)) {
+    if (opts.skipped.has(id) && count > 0) next[id] = count;
+  }
+  const hard: string[] = [];
+  const transient: string[] = [];
+  const singleFailure = opts.failed.size === 1;
+  for (const [id, detail] of opts.failed) {
+    const count = (opts.previous[id] ?? 0) + 1;
+    next[id] = count;
+    const kind = id.split("/")[0] ?? "";
+    const msg = `source ${id}: ${detail}`;
+    if (singleFailure && NON_CRITICAL_KINDS.has(kind) && count < 2) {
+      transient.push(`${msg} (transient 1/2)`);
+    } else {
+      hard.push(msg);
+    }
+  }
+  return { next, hard, transient };
 }

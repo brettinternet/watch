@@ -8,6 +8,7 @@ import {
   type Signal,
   sourceWindows,
   unseen,
+  updateSourceFailures,
 } from "./signal";
 
 const sig = (channel: string, ts: string): Signal => ({
@@ -152,4 +153,59 @@ test("per-source windows migrate from last-work-run, clamp catch-up, and preserv
   });
   expect(afterHours.windows).toEqual({});
   expect(afterHours.retentionBounds).toEqual([fri]);
+});
+
+test("updateSourceFailures tolerates one isolated non-critical blip and escalates streaks or critical sources", () => {
+  // Single non-critical source failure (streak 1): transient warning, not hard failure.
+  const first = updateSourceFailures({
+    previous: {},
+    ran: new Set(["slack/acme"]),
+    failed: new Map([["feed/status", "HTTP 503"]]),
+    skipped: new Set(["kev/mine"]),
+  });
+  expect(first.hard).toEqual([]);
+  expect(first.transient).toHaveLength(1);
+  expect(first.next).toEqual({ "feed/status": 1 });
+
+  // Consecutive failure on the same non-critical source (streak 2): escalates to hard failure.
+  const second = updateSourceFailures({
+    previous: first.next,
+    ran: new Set(["slack/acme"]),
+    failed: new Map([["feed/status", "HTTP 503"]]),
+    skipped: new Set(["kev/mine"]),
+  });
+  expect(second.hard).toEqual(["source feed/status: HTTP 503"]);
+  expect(second.transient).toEqual([]);
+  expect(second.next).toEqual({ "feed/status": 2 });
+
+  // Recovery clears the streak, while a skipped source keeps its prior count.
+  const recovered = updateSourceFailures({
+    previous: { "feed/status": 2, "kev/mine": 1 },
+    ran: new Set(["feed/status"]),
+    failed: new Map(),
+    skipped: new Set(["kev/mine"]),
+  });
+  expect(recovered.hard).toEqual([]);
+  expect(recovered.next).toEqual({ "kev/mine": 1 });
+
+  // Critical source or simultaneous multi-source failures escalate immediately on streak 1.
+  const critical = updateSourceFailures({
+    previous: {},
+    ran: new Set(),
+    failed: new Map([["slack/acme", "token expired"]]),
+    skipped: new Set(),
+  });
+  expect(critical.hard).toEqual(["source slack/acme: token expired"]);
+
+  const multi = updateSourceFailures({
+    previous: {},
+    ran: new Set(),
+    failed: new Map([
+      ["feed/a", "timeout"],
+      ["kev/mine", "timeout"],
+    ]),
+    skipped: new Set(),
+  });
+  expect(multi.hard).toHaveLength(2);
+  expect(multi.transient).toEqual([]);
 });

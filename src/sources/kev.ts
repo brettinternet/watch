@@ -1,6 +1,9 @@
 import type { KevSource } from "../config";
-import { fetchJson } from "../http";
-import type { Signal } from "../signal";
+import { fetchConditional, type RetryOptions } from "../http";
+import type { CollectCtx, Signal } from "../signal";
+
+export const KEV_URL =
+  "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
 export type Vuln = {
   cveID: string;
@@ -14,10 +17,19 @@ export type Vuln = {
 };
 
 /** CISA's catalog of vulnerabilities exploited in the wild, matched to software I use. */
-export async function collectKev(name: string, source: KevSource): Promise<Signal[]> {
-  const { vulnerabilities } = await fetchJson<{ vulnerabilities: Vuln[] }>(
-    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+export async function collectKev(
+  name: string,
+  source: KevSource,
+  ctx?: Pick<CollectCtx, "httpCache">,
+  opts?: { url?: string; retry?: RetryOptions },
+): Promise<Signal[]> {
+  const res = await fetchConditional(
+    opts?.url ?? KEV_URL,
+    {},
+    { cache: ctx?.httpCache, retry: opts?.retry },
   );
+  if (!res) return [];
+  const { vulnerabilities } = (await res.json()) as { vulnerabilities: Vuln[] };
   return vulnsToSignals(name, source, vulnerabilities);
 }
 

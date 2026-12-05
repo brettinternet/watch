@@ -54,12 +54,15 @@ const Cron = z.string().refine(
   { message: "use a cron expression like 0 9 * * 1-5" },
 );
 
+/** Cron schedule, or `false` to run on every triage pass (clearing a source's default). */
+const Schedule = z.union([Cron, z.literal(false)]).transform((s) => (s === false ? undefined : s));
+
 /** Fields every source accepts. */
 const Common = {
   // Trusted guidance for triaging this source's signals, e.g. what to look for or skip
   instructions: z.string().min(1).optional(),
   // Collect at the first run after each occurrence instead of every run
-  schedule: Cron.optional(),
+  schedule: Schedule.optional(),
 };
 
 const Name = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "use lowercase letters, digits, - or _");
@@ -165,16 +168,30 @@ const EarthquakeSource = z
   .strict();
 export type EarthquakeSource = z.infer<typeof EarthquakeSource>;
 
-const AirQualitySource = z.object({ ...Point, ...Common }).strict(); // US AQI forecast from Open-Meteo
+// US AQI 48h forecast from Open-Meteo; defaults to 3x/day (override with schedule or false)
+const AirQualitySource = z
+  .object({ ...Point, ...Common, schedule: Schedule.prefault("0 6,12,18 * * *") })
+  .strict();
 export type AirQualitySource = z.infer<typeof AirQualitySource>;
 
+// GitHub Dependabot alerts; defaults to every 2 hours (override with schedule or false)
 const DependabotSource = z
-  .object({ owners: z.array(z.string().min(1)).min(1), ...Common })
+  .object({
+    owners: z.array(z.string().min(1)).min(1),
+    ...Common,
+    schedule: Schedule.prefault("0 */2 * * *"),
+  })
   .strict();
 export type DependabotSource = z.infer<typeof DependabotSource>;
 
-// CISA Known Exploited Vulnerabilities whose vendor or product contains any match
-const KevSource = z.object({ match: z.array(z.string().min(1)).min(1), ...Common }).strict();
+// CISA Known Exploited Vulnerabilities; defaults to 3x/day (override with schedule or false)
+const KevSource = z
+  .object({
+    match: z.array(z.string().min(1)).min(1),
+    ...Common,
+    schedule: Schedule.prefault("0 8,14,20 * * *"),
+  })
+  .strict();
 export type KevSource = z.infer<typeof KevSource>;
 
 // No separators: a name is also the SLACK_<NAME>_ (LINEAR_, JIRA_) env prefix, which must not

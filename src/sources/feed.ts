@@ -1,6 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 import type { FeedSource } from "../config";
-import type { Signal } from "../signal";
+import { fetchConditional, type RetryOptions } from "../http";
+import type { CollectCtx, Signal } from "../signal";
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -29,12 +30,18 @@ function linkOf(e: Entry): string {
 }
 
 /** New items in an RSS or Atom feed. */
-export async function collectFeed(name: string, source: FeedSource): Promise<Signal[]> {
-  const res = await fetch(source.url, {
-    headers: { "User-Agent": "watch-triage" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`GET ${source.url}: HTTP ${res.status}`);
+export async function collectFeed(
+  name: string,
+  source: FeedSource,
+  ctx?: Pick<CollectCtx, "httpCache">,
+  opts?: { retry?: RetryOptions },
+): Promise<Signal[]> {
+  const res = await fetchConditional(
+    source.url,
+    { headers: { "User-Agent": "watch-triage" } },
+    { cache: ctx?.httpCache, retry: opts?.retry },
+  );
+  if (!res) return [];
   return feedToSignals(name, await res.text());
 }
 

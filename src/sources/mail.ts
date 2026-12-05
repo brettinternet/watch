@@ -221,7 +221,7 @@ async function evaluate(
 ): Promise<EvalResult> {
   let targets: Target[];
   try {
-    targets = await fetchJson<Target[]>(`${cdp}/json`);
+    targets = await fetchJson<Target[]>(`${cdp}/json`, {}, { retries: 0 });
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
     return { ok: false, reason: `Chrome DevTools unreachable at ${cdp} (${detail})` };

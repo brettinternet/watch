@@ -127,10 +127,10 @@ sources:
         rust:
             url: https://blog.rust-lang.org/feed.xml
             instructions: Releases and security advisories are normal; skip everything else. # trusted, overrides prompt defaults
-            schedule: "0 9 * * 1-5" # local cron; default: every run
+            schedule: "0 9 * * 1-5" # local cron, or false for every run
 ```
 
-A scheduled source is collected at the first run after each occurrence (missed ones catch up on wake) and reaches back to its last collection, even past `max_age`. State: `.state/collected.json`, and `.state/after-hours-collected.json` for after-hours runs.
+A scheduled source is collected at the first run after each occurrence (missed ones catch up on wake) and reaches back to its last collection, even past `max_age`. Slow-moving sources ship with default schedules (`airquality`: `0 6,12,18 * * *`, `dependabot`: `0 */2 * * *`, `kev`: `0 8,14,20 * * *`); override with a cron expression or `schedule: false` in `triage.local.yaml`. State: `.state/collected.json`, and `.state/after-hours-collected.json` for after-hours runs. `feed` and `kev` also cache `ETag` and `Last-Modified` validators in `.state/http-cache.json` and skip parsing on `304 Not Modified`.
 
 ## VIPs and priority channels
 
@@ -221,7 +221,7 @@ work_hours:
 | 78   | Noon noop: nothing reached the threshold              |
 | 1    | failure; Noon's `on_failure` notifies once per streak |
 
-Slack transient errors retry twice. A failed LLM call or notification leaves messages for the next run. A failed look-up is only logged; a failed second call keeps the first pass but exits 1.
+Slack and HTTP requests retry twice with jitter on transient 5xx, 429 (`Retry-After`), and network errors. An isolated first failure on one non-critical source (`weather`, `traffic`, `earthquake`, `airquality`, `dependabot`, `kev`, `hackernews`, `feed`) warns without exiting 1 (tracked in `.state/source-failures.json`); consecutive failures, simultaneous multi-source failures, and any critical source failure exit 1 immediately. A failed LLM call or notification leaves messages for the next run. A failed look-up is only logged; a failed second call keeps the first pass but exits 1.
 
 Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source counts, items, notified, actions, follow-ups, failures; no message text). It isn't pruned.
 

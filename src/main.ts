@@ -34,6 +34,7 @@ import {
   watchedPrs,
   watchedSlackReactions,
 } from "./followups";
+import type { HttpCache } from "./http";
 import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
 import { joinSummary, triage, type Triage } from "./llm";
 import { assembleNotifications, notify, tellArgv } from "./notify";
@@ -48,9 +49,11 @@ import {
   prune,
   readState,
   type Signal,
+  type SourceFailures,
   sourceId,
   sourceWindows,
   unseen,
+  updateSourceFailures,
   writeState,
 } from "./signal";
 import { collectAirQuality } from "./sources/airquality";
@@ -102,6 +105,7 @@ type RunLog = {
   followups?: string[];
   /** Research runs: the item, profile, duration, cost, and any error. */
   research?: ResearchLog[];
+  warnings?: string[];
   failures?: string[];
 };
 
@@ -173,11 +177,15 @@ async function run(
   const from = now - cfg.max_age;
   const minTs = String(Math.floor(from / 1000));
   const since = new Date(from).toISOString();
+  const httpCachePath = join(stateDir, "http-cache.json");
+  const httpCache = readState<HttpCache>(httpCachePath);
+  const httpCacheBefore = JSON.stringify(httpCache);
   const ctx: CollectCtx = {
     stateDir,
     env: process.env,
     since,
     vips: new Set(Object.keys(cfg.vips)),
+    httpCache,
   };
 
   // A scheduled source runs at the first run after each occurrence and reaches back to its last
@@ -263,16 +271,20 @@ async function run(
       `dependabot/${name}`,
       (ctx: CollectCtx) => collectDependabot(name, source, ctx),
     ]),
-    ...Object.entries(kev).map(([name, source]) => [`kev/${name}`, () => collectKev(name, source)]),
+    ...Object.entries(kev).map(([name, source]) => [
+      `kev/${name}`,
+      (ctx: CollectCtx) => collectKev(name, source, ctx),
+    ]),
     ...Object.entries(hackernews).map(([name, source]) => [
       `hackernews/${name}`,
       (ctx: CollectCtx) => collectHackernews(name, source, ctx),
     ]),
     ...Object.entries(feed).map(([name, source]) => [
       `feed/${name}`,
-      () => collectFeed(name, source),
+      (ctx: CollectCtx) => collectFeed(name, source, ctx),
     ]),
   ] as [string, (ctx: CollectCtx) => Promise<Signal[]>][];
+  const sourceFailed = new Map<string, string>();
   const collected = await Promise.all(
     collectors.map(async ([id, collect]) => {
       if (skipped.has(id)) return [];
@@ -284,11 +296,30 @@ async function run(
         ran.add(id);
         return signals;
       } catch (e) {
-        failures.push(`source ${id}: ${message(e)}`);
+        sourceFailed.set(id, message(e));
         return [];
       }
     }),
   );
+  const sourceFailuresPath = join(stateDir, "source-failures.json");
+  const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
+  const {
+    next: nextSourceFailures,
+    hard: hardSourceFailures,
+    transient: transientSourceFailures,
+  } = updateSourceFailures({
+    previous: prevSourceFailures,
+    ran,
+    failed: sourceFailed,
+    skipped,
+  });
+  failures.push(...hardSourceFailures);
+  if (transientSourceFailures.length) {
+    log.warnings = transientSourceFailures;
+    for (const w of transientSourceFailures) console.warn(w);
+  }
+  if (!dryRun && JSON.stringify(nextSourceFailures) !== JSON.stringify(prevSourceFailures))
+    writeState(sourceFailuresPath, nextSourceFailures);
   all = collected.flat();
   // Each channel's messages stay together in time order, so triage reads them as conversations.
   fresh = unseen(all, cursors, minTs, windows)
@@ -576,6 +607,8 @@ async function run(
     );
     if (!afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
+  if (!dryRun && !afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
+    writeState(httpCachePath, httpCache);
 
   for (const f of failures) console.error(f);
   return failures.length > 0 ? 1 : notified ? 0 : NOOP;
