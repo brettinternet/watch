@@ -13,6 +13,8 @@ export type Signal = {
   author: string;
   /** Author's email when the source exposes it; matches `vips`. */
   email?: string;
+  /** Author's job title from their profile, which they set themselves. */
+  authorTitle?: string;
   text: string;
   thread?: string;
   /** Cursor stream within the source when it differs from `channel`. */

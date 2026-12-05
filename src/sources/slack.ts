@@ -410,9 +410,9 @@ export function readChannels(cacheDir: string): Channel[] {
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Channel[]) : [];
 }
 
-/** User id → profile display name (or real name) and email, from the server's users cache.
- * Message rows only carry the handle and real name, and handles are often opaque. */
-type Users = Map<string, { name?: string; email?: string; bot?: boolean }>;
+/** User id → profile display name (or real name), email, and title, from the server's users
+ * cache. Message rows only carry the handle and real name, and handles are often opaque. */
+type Users = Map<string, { name?: string; email?: string; title?: string; bot?: boolean }>;
 
 export function readUsers(cacheDir: string): Users {
   const path = join(cacheDir, "users_cache.json");
@@ -420,7 +420,7 @@ export function readUsers(cacheDir: string): Users {
   const users = JSON.parse(readFileSync(path, "utf8")) as {
     id: string;
     is_bot?: boolean;
-    profile?: { display_name?: string; real_name?: string; email?: string };
+    profile?: { display_name?: string; real_name?: string; email?: string; title?: string };
   }[];
   return new Map(
     users.map((u) => [
@@ -428,6 +428,7 @@ export function readUsers(cacheDir: string): Users {
       {
         name: u.profile?.display_name || u.profile?.real_name || undefined,
         email: u.profile?.email?.toLowerCase(),
+        title: u.profile?.title?.trim() || undefined,
         bot: u.is_bot || u.id === "USLACKBOT",
       },
     ]),
@@ -487,6 +488,7 @@ export function toSignals(
         time: r.Time ?? "",
         author: user?.name || r.RealName || r.UserName || r.BotName || r.UserID || "unknown",
         ...(user?.email ? { email: user.email } : {}),
+        ...(user?.title ? { authorTitle: user.title } : {}),
         text: readable(r.Text ?? "", ws),
         ...(thread ? { thread } : {}),
         ...(url ? { url } : {}),

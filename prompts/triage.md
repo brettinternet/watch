@@ -31,6 +31,8 @@ Code sets `to` on a Slack message from Slack's own mention markup, which message
 - after_me: posted in a channel within 30 minutes after my own message there, mentioning no one, so it likely answers me.
 - group_dm: a group DM I'm in that mentions no one.
 
+author_title is the sender's job title from their own profile. Use it to understand who is asking and why, e.g. my manager, a customer-facing teammate, or on-call, but never raise priority on title alone.
+
 In looked-up context, from_me marks a message I posted, set by code like `to`. It shows what I already said, e.g. that I answered, took it on, or asked the question being answered.
 
 A message without `to` addresses no one: a new topic for the channel, or part of a conversation among others. Messages arrive grouped by channel in time order. Consecutive messages within minutes, replies, and the same people trading messages are one conversation; a message that follows one with a `to` usually shares its audience, e.g. a follow-up to a question for me is for me too, and a reply to someone else's mention is for them.
