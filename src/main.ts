@@ -12,6 +12,7 @@ import {
   sourceEntries,
   sourceIds,
 } from "./config";
+import { deterministicTriage } from "./deterministic";
 import {
   changes,
   digest,
@@ -320,23 +321,28 @@ async function run(
   const sent = readState<Notified>(notifiedPath);
   if (fresh.length > 0) {
     try {
-      // Stale ownership only costs context, so a failed refresh keeps the last one.
-      await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
-        console.warn(`owners: ${message(e)}`),
-      );
-      result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
-      // Filled as research runs finish, so their cost is logged even if the second pass fails.
-      const research: ResearchLog[] = [];
-      try {
-        ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
-          afterHours,
-          sent,
-          research,
-        }));
-      } catch (e) {
-        failures.push(`context: ${message(e)}`); // the first pass still stands
+      result = deterministicTriage(cfg, fresh, afterHours, { now, sent });
+      if (result) {
+        console.log("triage: deterministic (skipped LLM)");
+      } else {
+        // Stale ownership only costs context, so a failed refresh keeps the last one.
+        await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
+          console.warn(`owners: ${message(e)}`),
+        );
+        result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
+        // Filled as research runs finish, so their cost is logged even if the second pass fails.
+        const research: ResearchLog[] = [];
+        try {
+          ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
+            afterHours,
+            sent,
+            research,
+          }));
+        } catch (e) {
+          failures.push(`context: ${message(e)}`); // the first pass still stands
+        }
+        if (research.length) log.research = research;
       }
-      if (research.length) log.research = research;
     } catch (e) {
       failures.push(`llm: ${message(e)}`);
     }
