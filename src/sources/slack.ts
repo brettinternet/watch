@@ -24,7 +24,8 @@ export function serverEnv(
   const out: Record<string, string> = {};
   for (const key of ["PATH", "HOME", "TMPDIR"]) if (env[key]) out[key] = env[key];
   for (const [key, value] of Object.entries(env)) {
-    if (key.startsWith(prefix) && value) out[`SLACK_MCP_${key.slice(prefix.length)}`] = value;
+    if (key.startsWith(prefix) && value && key !== `${prefix}DIRECT_WEB_API`)
+      out[`SLACK_MCP_${key.slice(prefix.length)}`] = value;
   }
   const browser = out.SLACK_MCP_XOXC_TOKEN && out.SLACK_MCP_XOXD_TOKEN;
   if (!browser && !out.SLACK_MCP_XOXP_TOKEN) {
@@ -54,13 +55,36 @@ export function serverEnv(
 export type WebApi = (method: string, args?: Record<string, string>) => Promise<any>;
 
 /**
- * Slack's internal web API with this workspace's desktop session, for what slack-mcp-server
- * lacks. It skips the server's custom TLS, which Enterprise Grid may notice.
+ * Whether this workspace allows direct Slack web API calls via Bun's fetch (using the desktop
+ * User-Agent, without slack-mcp-server's custom TLS). Enabled by default for desktop-session
+ * (`xoxc`/`xoxd`) workspaces; set `SLACK_<NAME>_DIRECT_WEB_API=false` to restrict the workspace
+ * strictly to slack-mcp-server's custom TLS.
+ */
+export function directWebApiAllowed(
+  name: string,
+  env: Record<string, string | undefined>,
+): boolean {
+  const prefix = `SLACK_${name.toUpperCase()}_`;
+  if (!env[`${prefix}XOXC_TOKEN`] || !env[`${prefix}XOXD_TOKEN`]) return false;
+  return env[`${prefix}DIRECT_WEB_API`]?.toLowerCase() !== "false";
+}
+
+/**
+ * Slack's internal web API with this workspace's desktop session, for endpoints
+ * slack-mcp-server lacks (reactions.get, agenda Home tab, thread mark_read, saved.add, and
+ * doctor's auth.test). Uses Bun's fetch with the required desktop User-Agent (not
+ * slack-mcp-server's custom TLS); governed by `SLACK_<NAME>_DIRECT_WEB_API`.
  */
 export function webApi(name: string, env: Record<string, string | undefined>): WebApi {
   const out = serverEnv(name, env, "");
+  const prefix = `SLACK_${name.toUpperCase()}_`;
   const token = out.SLACK_MCP_XOXC_TOKEN;
-  if (!token) throw new Error(`needs SLACK_${name.toUpperCase()}_XOXC_TOKEN/XOXD_TOKEN`);
+  if (!token) throw new Error(`needs ${prefix}XOXC_TOKEN/XOXD_TOKEN`);
+  if (env[`${prefix}DIRECT_WEB_API`]?.toLowerCase() === "false") {
+    throw new Error(
+      `${prefix}DIRECT_WEB_API=false disables direct web API calls (only slack-mcp-server's custom TLS is allowed)`,
+    );
+  }
   return async (method, args = {}) => {
     const form = new FormData();
     form.set("token", token);
@@ -402,7 +426,7 @@ export async function myReactions(
   messages: { channel: string; ts: string }[],
 ): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
-  if (!server.me.id) return out;
+  if (!server.me.id || !messages.length || !directWebApiAllowed(name, env)) return out;
   const api = webApi(name, env);
   const ids = new Map(server.channels.map((c) => [c.name, c.id]));
   for (const { channel, ts } of messages) {

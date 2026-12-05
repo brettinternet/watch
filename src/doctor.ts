@@ -1,8 +1,9 @@
 /**
  * Read-only setup and state checks: `task doctor`. Prints one `ok|warn|fail name: detail` line
  * per check, then Tell's and Noon's own doctors and recent runs. Exits 1 if any check fails.
- * Never prints secrets. Only xoxp gets a live Slack check; desktop-session tokens are not
- * requested through Bun's differently fingerprinted HTTP/TLS client.
+ * Never prints secrets. Live Slack checks follow the same `SLACK_<NAME>_DIRECT_WEB_API` policy as
+ * `webApi()`: `xoxp` always live-checks, and `xoxc`/`xoxd` live-checks unless direct web API
+ * calls are disabled.
  */
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -10,7 +11,7 @@ import { type Config, expand, loadConfig, sourceIds } from "./config";
 import { probe } from "./research";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
-import { readChannels, readUsers, serverEnv } from "./sources/slack";
+import { directWebApiAllowed, readChannels, readUsers, serverEnv, webApi } from "./sources/slack";
 import { trafficEvents } from "./sources/traffic";
 
 const root = resolve(import.meta.dir, "..");
@@ -46,14 +47,29 @@ async function slackAuth(name: string) {
     return report("fail", `slack/${name}`, (e as Error).message);
   }
   const xoxp = env.SLACK_MCP_XOXP_TOKEN;
-  // Bun's fetch cannot reproduce slack-mcp-server's custom TLS fingerprint. Don't risk session
-  // revocation with a differently fingerprinted live check for desktop-session credentials.
-  if (!xoxp)
-    return report(
-      "warn",
-      `slack/${name}`,
-      "xoxc/xoxd not live-tested; auth.test cannot use slack-mcp-server's custom TLS",
-    );
+  if (!xoxp) {
+    if (!directWebApiAllowed(name, process.env)) {
+      return report(
+        "warn",
+        `slack/${name}`,
+        `xoxc/xoxd not live-tested; SLACK_${name.toUpperCase()}_DIRECT_WEB_API=false disables non-custom-TLS calls`,
+      );
+    }
+    try {
+      const body = (await webApi(name, process.env)("auth.test")) as {
+        user?: string;
+        team?: string;
+      };
+      report("ok", `slack/${name}`, `${body.user} @ ${body.team} (direct web API)`);
+    } catch (e) {
+      report(
+        "fail",
+        `slack/${name}`,
+        `${(e as Error).message}; re-run: task setup:slack -- ${name}`,
+      );
+    }
+    return;
+  }
   try {
     const res = await fetch("https://slack.com/api/auth.test", {
       method: "POST",

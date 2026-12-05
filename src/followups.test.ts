@@ -333,3 +333,28 @@ test("with reminders off, a digest lists what still waits and keeps it open unti
   const friday = update(ledger, evidence(at(27, 17), [dm], []), cfg);
   expect(open(friday).map((l) => l.ask)).toEqual(["Sam · @sam: can you approve the rollout?"]);
 });
+
+test("watchedSlackReactions skips already-replied anchors and entity-linked loops", () => {
+  const asked = at(23, 9);
+  const root = ts(asked - 60_000);
+  const unanswered = slack("check this?", asked, { channel: "#ops", thread: root, to: "me" });
+  const answered = slack("replied already?", asked, { channel: "@sam", key: "acme:@sam:2" });
+  const pr = review(7, asked - 1_000);
+  const prAsk = slack("review acme/api#7", asked, { channel: "#eng", key: "acme:#eng:3" });
+  const ledger = track(
+    {},
+    [
+      item([unanswered], "normal", "request"),
+      item([answered], "normal", "request"),
+      item([prAsk], "normal", "request"),
+    ],
+    [unanswered, answered, prAsk],
+    opts(asked, true, [pr]),
+  );
+  const mine = new Map([["acme", [{ channel: "@sam", ts: ts(asked + 60_000) }]]]);
+  const watched = F.watchedSlackReactions(ledger, mine).get("acme") ?? [];
+  expect(watched.map((a) => `${a.channel}:${a.ts}`)).toEqual([
+    `#ops:${unanswered.ts}`,
+    `#ops:${root}`,
+  ]);
+});

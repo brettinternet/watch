@@ -25,6 +25,7 @@ import {
   track,
   update as updateFollowups,
   watchedPrs,
+  watchedSlackReactions,
 } from "./followups";
 import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
 import { clip, joinSummary, triage, type Triage } from "./llm";
@@ -53,7 +54,13 @@ import { collectJira } from "./sources/jira";
 import { collectKev } from "./sources/kev";
 import { collectLinear } from "./sources/linear";
 import { collectMail } from "./sources/mail";
-import { collectSlack, myReactions, openServer, type SlackServer } from "./sources/slack";
+import {
+  collectSlack,
+  directWebApiAllowed,
+  myReactions,
+  openServer,
+  type SlackServer,
+} from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
 import { syncTodos } from "./todo";
@@ -344,16 +351,9 @@ async function run(
   // My reactions on Slack asks and their thread roots answer them; reading them needs the
   // desktop session's web API.
   const reacted = new Map<string, Map<string, string[]>>();
-  const asked = Map.groupBy(
-    [
-      ...new Map(
-        Object.values(ledgerBefore)
-          .flatMap((l) => (l.closed ? [] : l.anchors.filter((a) => a.kind === "slack")))
-          .flatMap((a) => [a, ...(a.thread ? [{ ...a, ts: a.thread }] : [])])
-          .map((a) => [`${a.source}:${a.channel}:${a.ts}`, a]),
-      ).values(),
-    ],
-    (a) => a.source,
+  const asked = watchedSlackReactions(
+    ledgerBefore,
+    new Map([...servers].map(([name, server]) => [name, server.me.mine])),
   );
   await Promise.all([
     ...watchedPrs(ledgerBefore, all).map(async (key) => {
@@ -365,7 +365,7 @@ async function run(
       }
     }),
     ...[...servers]
-      .filter(([name]) => asked.has(name) && process.env[`SLACK_${name.toUpperCase()}_XOXC_TOKEN`])
+      .filter(([name]) => asked.has(name) && directWebApiAllowed(name, process.env))
       .map(async ([name, server]) => {
         try {
           reacted.set(name, await myReactions(name, server, process.env, asked.get(name)!));

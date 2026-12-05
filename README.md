@@ -162,6 +162,8 @@ They only affect collected messages: `mentions_only`, `channel_types`, or `max_c
 
 User-Agent and TLS reduce, but don't eliminate, the chance that Enterprise Grid session protection signs you out ([issue](https://github.com/korotovsky/slack-mcp-server/issues/62)). Re-run after a Slack update or when a run logs `invalid_auth`.
 
+Primary Slack traffic runs through `slack-mcp-server` with `CUSTOM_TLS=true`. Endpoints the server lacks — follow-up reaction checks (`reactions.get`), daily `agenda`, `slack-reply` thread `mark_read`/`save`, and `doctor`'s `auth.test` — use Bun's `fetch` with the desktop `USER_AGENT` (without `slack-mcp-server`'s custom TLS). Set `SLACK_<NAME>_DIRECT_WEB_API=false` in `.env.local` to disable all non-custom-TLS calls for a workspace and restrict it strictly to `slack-mcp-server`.
+
 Alternatives: `--app-dir <chromium profile>` plus a browser `SLACK_<NAME>_USER_AGENT`, [copying tokens by hand](https://github.com/korotovsky/slack-mcp-server/blob/master/docs/01-authentication-setup.md), or a long-lived `SLACK_<NAME>_XOXP_TOKEN` (User OAuth) instead of `xoxc`/`xoxd`.
 
 ## Per-clone files
@@ -451,6 +453,6 @@ task triage -- --dry-run
 task doctor   # setup, credentials, Noon and Tell readiness; no side effects
 ```
 
-`doctor` live-checks `xoxp`, Linear, and Jira; `xoxc`/`xoxd` aren't live-tested without slack-mcp-server's custom TLS.
+`doctor` live-checks Slack (`xoxp`, and `xoxc`/`xoxd` via `webApi()` unless `SLACK_<NAME>_DIRECT_WEB_API=false`), Linear, and Jira.
 
 To add a source kind: a schema in `src/config.ts`, a collector in `src/sources/` returning `Signal[]`, and an entry in `collectors` in `src/main.ts`.

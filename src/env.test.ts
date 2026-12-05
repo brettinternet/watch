@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { actionEnv } from "./actions";
-import { serverEnv } from "./sources/slack";
+import { directWebApiAllowed, serverEnv, webApi } from "./sources/slack";
 
 const env = {
   PATH: "/bin",
@@ -40,6 +40,17 @@ test("xoxc/xoxd without the desktop client fingerprint is refused", () => {
   expect(() => serverEnv("acme", noAgent, "/cache")).toThrow("task setup:slack -- acme");
   expect(() => serverEnv("acme", noTls, "/cache")).toThrow("SLACK_ACME_CUSTOM_TLS=true");
   expect(serverEnv("other", env, "/cache").SLACK_MCP_XOXP_TOKEN).toBe("xoxp-other");
+});
+
+test("SLACK_<NAME>_DIRECT_WEB_API=false blocks non-custom-TLS webApi calls and is not forwarded to MCP", () => {
+  expect(directWebApiAllowed("acme", env)).toBe(true);
+  expect(directWebApiAllowed("other", env)).toBe(false);
+
+  const strict = { ...env, SLACK_ACME_DIRECT_WEB_API: "false" };
+  expect(directWebApiAllowed("acme", strict)).toBe(false);
+  expect(directWebApiAllowed("acme", { ...env, SLACK_ACME_DIRECT_WEB_API: "FALSE" })).toBe(false);
+  expect(() => webApi("acme", strict)).toThrow("SLACK_ACME_DIRECT_WEB_API=false");
+  expect(serverEnv("acme", strict, "/cache").SLACK_MCP_DIRECT_WEB_API).toBeUndefined();
 });
 
 test("actions get no secrets or parent Noon context", () => {

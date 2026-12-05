@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { loadConfig, workDay } from "./config";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
-import { type WebApi, webApi } from "./sources/slack";
+import { directWebApiAllowed, type WebApi, webApi } from "./sources/slack";
 
 const NOOP = 78;
 const OUTLOOK_CALENDAR = "AFV5ECLBZ"; // Slack's app ID, the same in every workspace
@@ -91,9 +91,15 @@ async function main(dryRun: boolean): Promise<number> {
     return NOOP;
   }
 
+  const allowed = sources.filter((name) => directWebApiAllowed(name, process.env));
+  if (allowed.length === 0) {
+    console.log("no slack source with direct web API enabled; skipping");
+    return NOOP;
+  }
+
   let blocks: Block[] | undefined;
-  for (const name of sources) if ((blocks = await todayBlocks(webApi(name, process.env)))) break;
-  if (!blocks) throw new Error(`Outlook Calendar isn't installed in slack/${sources.join(", ")}`);
+  for (const name of allowed) if ((blocks = await todayBlocks(webApi(name, process.env)))) break;
+  if (!blocks) throw new Error(`Outlook Calendar isn't installed in slack/${allowed.join(", ")}`);
 
   const list = meetings(blocks);
   if (list.length === 0) {

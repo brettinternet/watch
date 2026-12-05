@@ -207,16 +207,7 @@ export function status(a: Anchor, ev: Evidence): { state: State; reason?: string
     case "slack": {
       const slack = ev.slack.get(a.source);
       if (!slack) return { state: "unknown" };
-      const root = a.thread ?? a.ts;
-      // In a channel, only a reply in the thread answers; in a DM, any later message does.
-      const dm = a.to === "dm" || a.to === "group_dm";
-      const replied = slack.mine.some(
-        (m) =>
-          m.channel === a.channel &&
-          compareTs(m.ts, a.ts) > 0 &&
-          (m.thread === root || (dm && !a.thread && !m.thread)),
-      );
-      if (replied) return { state: "resolved", reason: "replied in Slack" };
+      if (slackReplied(a, slack.mine)) return { state: "resolved", reason: "replied in Slack" };
       // Any reaction on the ask answers it; on its thread's root, only a ✅ does, e.g. a deploy
       // checked off on its commit message.
       if (slack.reacted.has(`${a.channel}:${a.ts}`))
@@ -255,6 +246,42 @@ function prsHandled(l: Loop, ev: Evidence): string | undefined {
     return undefined;
   });
   return reasons.every(Boolean) ? reasons[0] : undefined;
+}
+
+/** Whether my own Slack messages already reply to this anchor. */
+function slackReplied(a: Anchor, mine: Mine[]): boolean {
+  const root = a.thread ?? a.ts;
+  // In a channel, only a reply in the thread answers; in a DM, any later message does.
+  const dm = a.to === "dm" || a.to === "group_dm";
+  return mine.some(
+    (m) =>
+      m.channel === a.channel &&
+      compareTs(m.ts, a.ts) > 0 &&
+      (m.thread === root || (dm && !a.thread && !m.thread)),
+  );
+}
+
+/**
+ * Slack messages (and thread roots) to check for my reactions, grouped by source. Skips loops
+ * decided by a linked PR/issue and anchors already answered by my own reply.
+ */
+export function watchedSlackReactions(
+  ledger: Followups,
+  mineBySource: Map<string, Mine[]>,
+): Map<string, Anchor[]> {
+  return Map.groupBy(
+    [
+      ...new Map(
+        Object.values(ledger)
+          .filter((l) => !l.closed)
+          .flatMap((l) => deciding(l).filter((a) => a.kind === "slack"))
+          .filter((a) => !slackReplied(a, mineBySource.get(a.source) ?? []))
+          .flatMap((a) => [a, ...(a.thread ? [{ ...a, ts: a.thread }] : [])])
+          .map((a) => [`${a.source}:${a.channel}:${a.ts}`, a]),
+      ).values(),
+    ],
+    (a) => a.source,
+  );
 }
 
 /**
