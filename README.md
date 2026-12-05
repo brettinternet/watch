@@ -2,7 +2,16 @@
 
 Watch noisy stuff and only get summaries about the important things.
 
-A [Noon](https://github.com/brettinternet/noon) job collects signals from each configured source — unread Slack messages through [slack-mcp-server](https://github.com/korotovsky/slack-mcp-server), recently merged or ready-to-merge GitHub PRs through `gh`, Linear and Jira asks from teammates, severe weather and traffic near you, and top news — then Claude or Pi groups and prioritizes them, [Tell](https://github.com/brettinternet/tell) sends one Pushover notification at the matching priority, and optional actions run for matching items, such as starting an agent to investigate an incident.
+Every 15 minutes a [Noon](https://github.com/brettinternet/noon) job collects new signals (Slack, GitHub, Linear, Jira, mail, weather, traffic, news, …), one tool-less Claude or Pi call groups and prioritizes them, and [Tell](https://github.com/brettinternet/tell) sends one Pushover notification:
+
+```text
+Prod 502s on api; Sam needs a review
+• Pat: why are 502s up? → deploy 14:02 broke auth, revert #1234
+• Sam asks you to review acme/web#88 (checks passing)
+Actions: investigate
+Still open:
+• Lee: can you approve the Q3 budget doc? (5h)
+```
 
 ```mermaid
 flowchart TD
@@ -25,169 +34,218 @@ flowchart TD
 
 ## Setup
 
-Each clone is configured separately:
+Each clone is configured separately.
 
-1. Run `task init` to install tools and dependencies, create `.env.local` and `triage.local.yaml`, and install hooks.
-2. Add each Slack workspace's tokens. From the signed-in macOS desktop app, `task setup:slack -- acme` extracts the stealth `xoxc`/`xoxd` tokens into `.env.local` (`acme` sets the `SLACK_ACME_` prefix and picks the signed-in workspace whose team name or URL contains it; pass `--workspace <name>` when it doesn't match). It may ask once for Keychain access. See [token automation](#token-automation) for how it works. Then add your Pushover credentials:
+```sh
+task init                  # tools, deps, hooks; creates .env.local and triage.local.yaml
+task setup:slack -- acme   # Slack tokens → SLACK_ACME_* (see Token automation)
+$EDITOR .env.local         # Pushover and tracker credentials, below
+$EDITOR triage.local.yaml  # sources, below
+task setup:tell            # route notifications to Pushover in .git/tell.yaml
+task triage -- --dry-run   # preview: no notify, no actions, no state
+noon enable                # schedule triage, agenda, standup, update
+```
 
-    ```dotenv
-    PUSHOVER_TOKEN=...
-    PUSHOVER_USER=...
-    ```
+```dotenv
+# .env.local
+PUSHOVER_TOKEN=...
+PUSHOVER_USER=...
+LINEAR_ACME_API_KEY=...    # https://linear.app/settings/account/security
+JIRA_ACME_EMAIL=...
+JIRA_ACME_API_TOKEN=...    # https://id.atlassian.com/manage-profile/security/api-tokens
+```
 
-    For a `linear` or `jira` source, add its API credentials under the same per-source prefix: `LINEAR_<NAME>_API_KEY` (a [personal API key](https://linear.app/settings/account/security)), or `JIRA_<NAME>_EMAIL` and `JIRA_<NAME>_API_TOKEN` (an [Atlassian API token](https://id.atlassian.com/manage-profile/security/api-tokens)).
+```yaml
+# triage.local.yaml (scaffolded from triage.example.yaml)
+llm:
+    agent: pi # default: claude
+    args: [--model, sonnet]
+sources:
+    slack:
+        acme: {}
+        side: { channel_types: dm, mentions_only: true }
+    github:
+        acme: { repos: [acme/api, acme/web] }
+    linear:
+        acme: {}
+    jira:
+        acme: { url: https://acme.atlassian.net }
+```
 
-    Any `SLACK_ACME_*` key reaches only that workspace's server, remapped to `SLACK_MCP_*`.
+Notes:
 
-3. Edit `triage.local.yaml` (scaffolded from [`triage.example.yaml`](triage.example.yaml)) to list your sources:
-
-    ```yaml
-    llm:
-        agent: pi # default: claude
-        args: [--model, sonnet]
-    sources:
-        slack:
-            acme: {}
-            side: { channel_types: dm, mentions_only: true }
-        github:
-            acme: { repos: [acme/api, acme/web] }
-        linear:
-            acme: {}
-        jira:
-            acme: { url: https://acme.atlassian.net }
-    ```
-
-4. Run `task setup:tell` to route this clone's notifications to Pushover in `.git/tell.yaml`.
-5. Run `task triage -- --dry-run` to preview a run without notifying, running actions, or recording anything. The first run against a large workspace is slow while the user and channel caches sync.
-6. Run `noon enable` to schedule triage, the weekday [`agenda`](#daily-agenda) and [`standup`](#daily-standup), and the hourly `update` job, which fast-forwards this checkout, installs dependencies, and notifies when `noon.yaml` changed and needs `noon enable` again. Both jobs notify once when they start failing. The Noon service's `PATH` must include `mise`, the agent CLI, and `gh`.
+- `setup:slack -- acme` picks the signed-in workspace whose name or URL contains `acme`; pass `--workspace <name>` otherwise. It may ask once for Keychain access.
+- The first run against a large Slack workspace is slow while caches sync.
+- `update` runs hourly: fast-forwards, installs deps, and notifies when `noon.yaml` changed and needs `noon enable` again.
+- Every job notifies once when it starts failing. The Noon service's `PATH` needs `mise`, the agent CLI, and `gh`.
 
 ## Sources
 
-Sources are grouped by kind, then keyed by a name such as the workspace's. The name sets the source's env prefix (`SLACK_<NAME>_`, `LINEAR_<NAME>_`, `JIRA_<NAME>_`), so keep it to lowercase letters and digits. Names are unique per kind, and elsewhere a source is `kind/name`, e.g. `slack/acme` in `actions.<name>.when.sources`.
+Sources are keyed by kind, then name. The name sets the env prefix (`slack/acme` → `SLACK_ACME_*`), so use lowercase letters and digits. Each source sees only its own prefix; Slack's is remapped to `SLACK_MCP_*`.
 
-| Kind         | Fields                                                                                                                                                                                                                                             | Produces                                                                                                                            |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `slack`      | `url` (workspace URL, enables message links), `channel_types` (`all`/`dm`/`group_dm`/`partner`/`internal`), `mentions_only`, `thread_mentions` (default true), `max_channels`, `max_messages_per_channel`, `exclude_channels`, `priority_channels` | unread messages, thread replies that mention you or are in your threads                                                             |
-| `github`     | `repos: [owner/repo, …]`, `author` (default `@me`), `events` (`merged`, `ready`, `review`; default `[merged]`)                                                                                                                                     | PRs merged within `max_age`, open PRs whose required checks and reviews all pass, and PRs requesting your review directly, via `gh` |
-| `linear`     | none                                                                                                                                                                                                                                               | unread inbox assignments, mentions, and comments                                                                                    |
-| `jira`       | `url` (Jira Cloud site)                                                                                                                                                                                                                            | comments and assignments on issues you follow                                                                                       |
-| `mail`       | `client` (`apple` or `outlook`), `unread_only` (default true), `max_messages` (default 30); `outlook` also takes `url` (signed-in tab) and `cdp` (DevTools endpoint)                                                                               | inbox messages: `apple` from Mail.app's accounts locally, `outlook` from the inbox open in a signed-in Chrome                       |
-| `weather`    | `lat`, `lon`                                                                                                                                                                                                                                       | NWS warnings at that point that are severe or extreme, observed or likely, and happening now or expected (US only)                  |
-| `traffic`    | `url` (a 511 site with the IBI developer API), `areas: [{ lat, lon, km }]` (`km` default 10)                                                                                                                                                       | crashes, incidents, and closures that have started, block every lane or are rated Major, and touch an area; no roadwork             |
-| `earthquake` | `lat`, `lon`, `km` (default 150), `min_magnitude` (default 4)                                                                                                                                                                                      | USGS earthquakes within `km`                                                                                                        |
-| `airquality` | `lat`, `lon`                                                                                                                                                                                                                                       | each local day, today or tomorrow, whose Open-Meteo US AQI forecast reaches unhealthy (151), once                                   |
-| `dependabot` | `owners: [login, …]` (users or orgs)                                                                                                                                                                                                               | new critical and high Dependabot alerts on their active, non-fork repos, via `gh`                                                   |
-| `kev`        | `match: [text, …]`                                                                                                                                                                                                                                 | CISA Known Exploited Vulnerabilities whose vendor or product contains a match                                                       |
-| `hackernews` | `min_points` (default 1000)                                                                                                                                                                                                                        | stories posted within `max_age` with at least that many points                                                                      |
-| `feed`       | `url` (RSS or Atom)                                                                                                                                                                                                                                | new items; the LLM keeps only major news                                                                                            |
+| Kind         | Fields                                                                                                                                                                                                              | Produces                                                                                                   |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `slack`      | `url` (enables links), `channel_types` (`all`/`dm`/`group_dm`/`partner`/`internal`), `mentions_only`, `thread_mentions` (true), `max_channels`, `max_messages_per_channel`, `exclude_channels`, `priority_channels` | unread messages; thread replies that mention you or are in your threads                                    |
+| `github`     | `repos`, `author` (`@me`), `events` (`merged`, `ready`, `review`; default `[merged]`)                                                                                                                               | PRs merged within `max_age`, open PRs with all required checks and reviews passing, review requests to you |
+| `linear`     | none                                                                                                                                                                                                                | unread inbox assignments, mentions, comments                                                               |
+| `jira`       | `url`                                                                                                                                                                                                               | comments and assignments on issues you follow                                                              |
+| `mail`       | `client` (`apple`/`outlook`), `unread_only` (true), `max_messages` (30); outlook: `url`, `cdp`                                                                                                                      | inbox messages                                                                                             |
+| `weather`    | `lat`, `lon`                                                                                                                                                                                                        | NWS severe/extreme warnings, observed or likely, now or expected (US only)                                 |
+| `traffic`    | `url` (511 site with IBI API), `areas: [{ lat, lon, km }]` (`km` 10)                                                                                                                                                | started crashes, incidents, closures that block every lane or are Major; no roadwork                       |
+| `earthquake` | `lat`, `lon`, `km` (150), `min_magnitude` (4)                                                                                                                                                                       | USGS earthquakes within `km`                                                                               |
+| `airquality` | `lat`, `lon`                                                                                                                                                                                                        | today or tomorrow reaching US AQI 151 (unhealthy), once per day                                            |
+| `dependabot` | `owners` (users or orgs)                                                                                                                                                                                            | new critical/high alerts on active, non-fork repos                                                         |
+| `kev`        | `match: [text, …]`                                                                                                                                                                                                  | CISA Known Exploited Vulnerabilities whose vendor or product matches                                       |
+| `hackernews` | `min_points` (1000)                                                                                                                                                                                                 | stories within `max_age` with that many points                                                             |
+| `feed`       | `url` (RSS/Atom)                                                                                                                                                                                                    | new items; the LLM keeps only major news                                                                   |
 
-Location sources hold coordinates, so configure them only in `triage.local.yaml`. A `traffic` source reads `TRAFFIC_<NAME>_API_KEY`, a developer key from the 511 site. Each story, traffic event, earthquake, alert, and vulnerability has its own cursor, so one that crosses the threshold late still arrives, once; cursors older than the collection window are pruned.
+- Location sources hold coordinates: configure them only in `triage.local.yaml`. `traffic` reads `TRAFFIC_<NAME>_API_KEY`.
+- Stories, traffic events, earthquakes, alerts, and vulnerabilities each get a cursor, so one that crosses the threshold late still arrives once.
+- Linear and Jira keep only what a teammate asked of you. Linear drops notifications from integrations, bots, and synced users (so no GitHub/Slack mirrors). Jira drops app users and your own activity, and misses mentions on issues you don't watch (no notifications API).
 
-Linear and Jira keep only what a teammate asked of you, so tracker traffic that mirrors GitHub or Slack, which you watch directly, stays out:
+### Mail
 
-- `linear` reads your [inbox](https://linear.app/docs/inbox) and keeps unread, unsnoozed notifications in the assignments, mentions, and comments categories. It drops any caused by an integration, bot, or synced external user, so GitHub PR, review, and status events and synced GitHub or Slack comments never reach triage.
-- `jira` searches issues updated since the last run that you're assigned, reported, or watch. It keeps comments that mention you or land on an issue you're assigned or reported, plus assignments to you. App users (Automation, GitHub for Jira) and your own activity are dropped. Mentions on issues you don't watch are missed, since Jira has no public notifications API.
+Neither client stores credentials; both read what's already signed in.
 
-A `mail` source reads your inbox through one of two clients, so each host watches whichever mail it already has signed in. No credentials are stored for either; both read what you're already logged into.
+| Client    | Reads                                                            | `vips` match | Caveats                                                                                     |
+| --------- | ---------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------- |
+| `apple`   | Mail.app unified inbox via `scripts/mail-apple` (read-only JXA)  | yes          | asks once for Mail automation access                                                        |
+| `outlook` | rendered rows of an open Outlook web tab in Chrome over DevTools | no           | visible rows only; DOM changes may need `src/sources/mail.ts` tuning; Chrome must stay open |
 
-- `client: apple` reads Mail.app's unified inbox (all accounts) locally through `scripts/mail-apple`, a read-only JXA script, the way `scripts/reminders` drives Reminders. The sender's address becomes the signal's email, so `vips` match. The first run may prompt once for Mail automation access.
-- `client: outlook` reads the inbox rendered in a Chrome already signed in to Outlook on the web. It finds the open Outlook tab (the configured `url`, or any Outlook web host — `outlook.office.com` redirects to `outlook.cloud.microsoft` once signed in) over the DevTools protocol at `cdp` and reads the visible rows, so it handles no credentials; when that tab isn't open it collects nothing. Start Chrome with the endpoint exposed and keep Outlook open there:
+```sh
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir="$HOME/.watch-chrome"
+```
 
-    ```sh
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-      --remote-debugging-port=9222 --user-data-dir="$HOME/.watch-chrome"
-    ```
-
-    Because it reads the on-screen list, the Outlook client has limits the others don't: it sees only rows currently rendered (roughly the visible inbox, capped at `max_messages`), it can't read the sender's address so `vips` can't match it, and it depends on Outlook's DOM, so a web redesign can require tuning the reader in `src/sources/mail.ts`. Message times come from the row labels; one that can't be parsed falls back to the collection time and may notify twice. It won't run unattended unless that Chrome stays open and signed in.
+Outlook times come from row labels; an unparseable one falls back to collection time and may notify twice.
 
 ### Instructions and schedules
 
-Every source also accepts `instructions` and `schedule`:
-
 ```yaml
-# triage.local.yaml
 sources:
     feed:
         rust:
             url: https://blog.rust-lang.org/feed.xml
-            instructions: Releases and security advisories are normal; skip everything else.
-            schedule: "0 9 * * 1-5"
+            instructions: Releases and security advisories are normal; skip everything else. # trusted, overrides prompt defaults
+            schedule: "0 9 * * 1-5" # local cron; default: every run
 ```
 
-`instructions` tells the LLM what to look for in that source's signals and overrides the prompt's defaults for them. They come from your config, so they are trusted, unlike message text.
-
-`schedule` is a cron expression in local time. Without one, a source is collected every triage run. With one, it is collected at the first triage run after each occurrence, so precision is limited by `TRIAGE_SCHEDULE`, and a missed occurrence catches up on wake. A scheduled source reaches back to its last collection even past `max_age`, so a daily or weekly digest misses nothing. Collection times live in `.state/collected.json`; after-hours runs track theirs separately in `.state/after-hours-collected.json`, so the next work-hours run still collects anything held overnight.
+A scheduled source is collected at the first run after each occurrence (missed ones catch up on wake) and reaches back to its last collection, even past `max_age`. State: `.state/collected.json`, and `.state/after-hours-collected.json` for after-hours runs.
 
 ## VIPs and priority channels
 
 ```yaml
-# triage.local.yaml
 vips:
     sam@acme.com: high
-    pat@acme.com: # empty means normal
+    pat@acme.com: # normal
 sources:
     slack:
         acme: { priority_channels: { incidents: high, deploys: normal } }
 ```
 
-A message from a VIP, matched by email in any source, or in a priority channel always reaches the summary at no less than the set priority (`low`, `normal`, or `high`). The code enforces this after the LLM, which is also told about it: an item rated lower is raised, and a message the LLM skipped becomes its own item. Raised items count toward `notify.min_priority`, actions, and the after-hours threshold, so a `high` VIP notifies overnight and a `normal` one waits for the morning summary. VIPs skip `exclude_channels`.
+Their messages reach the summary at no less than the set priority, enforced in code after the LLM: lower items are raised and skipped messages become items. That raised priority drives notify, actions, and after-hours thresholds. VIPs bypass `exclude_channels`.
 
-A VIP's Slack message gets its floor only when it's for you: a DM, a mention of you or your group, @here, your thread, a group DM, or a reply soon after your own message. A channel message that mentions only others, or no one, such as thanking someone else, is rated by the LLM like anyone's.
+A VIP's Slack message gets the floor only when it's for you: DM, group DM, mention of you or your group, @here, your thread, or a reply soon after yours.
 
-Both apply only to messages a source collects. With `mentions_only` or `channel_types`, or past `max_channels`, a priority channel's messages may never arrive. Jira shows an author's email only when their profile allows it, so a VIP may go unmatched there. `task doctor` warns about VIP emails and priority channels missing from the Slack caches.
+They only affect collected messages: `mentions_only`, `channel_types`, or `max_channels` can hide a priority channel, and Jira hides emails per profile setting. `task doctor` flags VIPs and channels missing from the Slack caches.
 
 ## Token automation
 
-`task setup:slack -- <name>` reads this machine's signed-in Slack session the way the slack-mcp-server docs describe doing by hand, and writes `SLACK_<NAME>_XOXC_TOKEN`, `SLACK_<NAME>_XOXD_TOKEN`, `SLACK_<NAME>_USER_AGENT`, and `SLACK_<NAME>_CUSTOM_TLS` to `.env.local`:
+`task setup:slack -- <name>` reads this Mac's signed-in Slack app and writes:
 
-- `xoxd` is the `d` cookie, decrypted with the `Slack Safe Storage` Keychain key (AES-128-CBC, the standard macOS Chromium scheme).
-- `xoxc` comes from the desktop app's Local Storage (`~/Library/Application Support/Slack`). It keeps tokens from signed-out sessions until compaction, so each candidate is checked with `auth.test` against the cookie, and the live one whose team name or URL matches `--workspace` (default: `<name>`) wins.
-- `USER_AGENT` is the desktop app's User-Agent, rebuilt from the `Slack.app` in `/Applications` or `~/Applications` that owns the session (override with `--app-bundle`); setup fails rather than write tokens without it. `CUSTOM_TLS=true` makes slack-mcp-server's TLS handshake look like Chrome. Enterprise Grid session protection can sign you out of the app when the session shows up from a different client, including when only the TLS fingerprint differs ([upstream issue](https://github.com/korotovsky/slack-mcp-server/issues/62)). Both settings are required for `xoxc`/`xoxd`, but do not guarantee that Slack accepts the session ([docs](https://github.com/korotovsky/slack-mcp-server/blob/master/docs/03-configuration-and-usage.md)). Re-run the command after a Slack update so the User-Agent tracks the app.
+| Key                       | Source                                                                                          |
+| ------------------------- | ----------------------------------------------------------------------------------------------- |
+| `SLACK_<NAME>_XOXD_TOKEN` | `d` cookie, decrypted with the `Slack Safe Storage` Keychain key                                |
+| `SLACK_<NAME>_XOXC_TOKEN` | app Local Storage; each candidate is `auth.test`ed and the live one matching `--workspace` wins |
+| `SLACK_<NAME>_USER_AGENT` | rebuilt from the owning `Slack.app` (`--app-bundle` to override); setup fails without it        |
+| `SLACK_<NAME>_CUSTOM_TLS` | `true`: Chrome-like TLS handshake                                                               |
 
-It is a best-effort devtool for macOS and may need updating when Slack changes its storage. Stealth tokens expire; re-run the command when they do. If a run fails with `invalid_auth` in the log, the collector says to re-run it. For a browser session instead of the app, pass `--app-dir` at the Chromium profile and set `SLACK_<NAME>_USER_AGENT` to that browser's User-Agent, or copy the tokens by hand from the browser ([how](https://github.com/korotovsky/slack-mcp-server/blob/master/docs/01-authentication-setup.md)). To avoid session tokens entirely, set a long-lived `SLACK_<NAME>_XOXP_TOKEN` (User OAuth) instead; `serverEnv` accepts it in place of the `xoxc`/`xoxd` pair.
+User-Agent and TLS reduce, but don't eliminate, the chance that Enterprise Grid session protection signs you out ([issue](https://github.com/korotovsky/slack-mcp-server/issues/62)). Re-run after a Slack update or when a run logs `invalid_auth`.
+
+Alternatives: `--app-dir <chromium profile>` plus a browser `SLACK_<NAME>_USER_AGENT`, [copying tokens by hand](https://github.com/korotovsky/slack-mcp-server/blob/master/docs/01-authentication-setup.md), or a long-lived `SLACK_<NAME>_XOXP_TOKEN` (User OAuth) instead of `xoxc`/`xoxd`.
 
 ## Per-clone files
 
-All of these are gitignored or live in `.git`.
+All gitignored or in `.git`.
 
-| File                | Purpose                                                                                                                                                                                                                      |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.env.local`        | Secrets                                                                                                                                                                                                                      |
-| `triage.local.yaml` | Sources, LLM, and actions. Scaffolded from [`triage.example.yaml`](triage.example.yaml); deep-merges over [`triage.yaml`](triage.yaml), lists replace.                                                                       |
-| `triage.local.md`   | Extra instructions appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own                                                                                                                   |
-| `.noon.vars`        | `TRIAGE_SCHEDULE` (default `*/15 * * * *`), `TRIAGE_TIMEOUT` (default `10m`), `AGENDA_SCHEDULE` and `STANDUP_SCHEDULE` (default `30 7 * * 1-5`; set both to keep them together), and `UPDATE_SCHEDULE` (default `0 * * * *`) |
-| `.git/tell.yaml`    | Notification routing                                                                                                                                                                                                         |
-| `.git/noon.yaml`    | Private Noon jobs                                                                                                                                                                                                            |
+| File                | Purpose                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `.env.local`        | Secrets                                                                                 |
+| `triage.local.yaml` | Sources, LLM, actions; deep-merges over [`triage.yaml`](triage.yaml), lists replace     |
+| `triage.local.md`   | Appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own |
+| `.noon.vars`        | Schedule overrides, below                                                               |
+| `.git/tell.yaml`    | Notification routing                                                                    |
+| `.git/noon.yaml`    | Private Noon jobs                                                                       |
+
+```sh
+# .noon.vars (defaults)
+TRIAGE_SCHEDULE="*/15 * * * *"
+TRIAGE_TIMEOUT=10m
+AGENDA_SCHEDULE="30 7 * * 1-5"   # set with STANDUP_SCHEDULE to keep them together
+STANDUP_SCHEDULE="30 7 * * 1-5"
+UPDATE_SCHEDULE="0 * * * *"
+```
 
 ## How a run works
 
-1. Collect unread messages from every source that is due (see [schedules](#instructions-and-schedules)), plus Slack thread replies that mention you or land in threads you are in, which the unread scan misses. Messages stay unread in Slack.
-2. Drop messages already handled, using per-channel cursors in `.state/cursors.json`, and messages older than `max_age`.
-3. Tag each Slack message with who it is for, from mention markup and your recent messages and user groups: a DM, a mention of you, a reply in your thread, your team, everyone, someone else, a likely answer to you, or a group DM, plus its author's profile title. Tag messages from `vips` and `priority_channels` with their minimum priority. With `github` sources, the prompt also gets a trusted Me section: your GitHub login, your teams (needs `gh`'s `read:org` scope), and the CODEOWNERS patterns in the watched repos that name you or a team, so a message about something you own counts even when it doesn't mention you. It's cached for a day in `.state/owners.json`. One LLM call with no tools groups messages into items with a priority and category. For up to three items at or above `notify.min_priority`, it can ask to verify something first: a Slack thread with recent channel messages, a PR's current state, failing checks, size, and latest comments and reviews (`owner/repo#N`, configured repos only), or a Linear or Jira issue's with its latest comments (`ABC-123`, configured workspaces and sites only). PRs those items link by URL or `owner/repo#N` are checked without asking, so an ask about a PR that already merged isn't notified as new. Code fetches each read-only and drops requests outside those scopes. Items matching a [research](#research) profile also get an agent's brief. A second call triages again with what it found. Items are raised to their messages' minimum priorities. The overall priority is the highest item's priority.
-4. If it reaches `notify.min_priority`, run `tell notify` with `notify.args[priority]`. Emergency priority repeats every `retry` until acknowledged or `expire`. An item whose messages all went out before at its priority or higher doesn't count, so each update to a status page incident, which keeps its key but moves its time, notifies only when it escalates. `.state/notified.json` records what went out, back to the collection window.
-5. Run matching actions, then advance the cursors and open [follow-ups](#follow-ups) for the asks.
+1. **Collect** from every due source, plus Slack thread replies the unread scan misses. Nothing is marked read.
+2. **Drop** what's handled (`.state/cursors.json`) or older than `max_age`.
+3. **Tag** each Slack message with who it's for (DM, me, my thread, my team, everyone, others, likely answer, group DM), its author's title, and any VIP/channel floor. With `github` sources, the prompt also gets your login, teams (needs `read:org`), and the CODEOWNERS patterns naming you (cached a day in `.state/owners.json`).
+4. **Triage**: one tool-less LLM call groups messages into items with priority and category.
+5. **Look up**: for up to three items at or above `notify.min_priority`, the LLM may ask code to fetch, read-only and in-scope only:
+    - a Slack thread with recent channel messages
+    - `owner/repo#N` in configured repos: state, failing checks, size, latest comments and reviews (linked PRs are fetched without asking, so a merged PR isn't news)
+    - `ABC-123` in configured Linear/Jira workspaces, with latest comments
 
-Outside `work_hours` (weekdays 8–18 local time by default), and on any `work_hours.off` dates or ranges (`[2026-12-24, 2026-12-28..2027-01-01]`) for vacation and holidays, only items at `notify.after_hours_min_priority` (default `high`) notify or run actions, and the summary covers only them. Those runs advance separate cursors in `.state/after-hours-cursors.json`, so the first work-hours run summarizes everything held overnight or over the weekend, reaching back past `max_age` to the previous work-hours run. Urgent items alerted after hours may appear again in that summary, but don't notify again unless they escalate, and their actions can run again.
+    Matching items also get a [research](#research) brief. A second call re-triages with the results, then floors apply. Overall priority is the highest item's.
 
-A run exits 0 after notifying, 78 (a Noon noop) when nothing reached the threshold, and 1 on any failure. Slack calls retry Slack's transient errors (such as `internal_error`) twice before failing. A failed notification or LLM call leaves its messages for the next run, which reaches back to the last successful work-hours run once the failure clears. A failed look-up is only logged. A failed second call keeps the first pass but still exits 1, and Noon's `on_failure` hook notifies once when a streak of failures starts.
+6. **Notify** with `notify.args[priority]` if it reaches `notify.min_priority`. Emergency repeats every `retry` until acknowledged or `expire`. Items already sent at that priority or higher don't count (`.state/notified.json`), so a status page incident notifies only when it escalates.
+7. **Act**: run matching actions, advance cursors, open [follow-ups](#follow-ups).
 
-Each run except a dry run appends one JSON line to `.state/runs.jsonl`: its exit code, signals collected per source, the items with their priority, category, reason, and signal keys, whether it notified, the actions run, follow-up changes, and failures. Message text isn't recorded. Noon prunes its run logs, but this file keeps growing, so query it with `jq`, e.g. `jq -c 'select(.notified)' .state/runs.jsonl`.
+### After hours
+
+Outside `work_hours` (weekdays 8–18) and on `off` days, only items at `after_hours_min_priority` (`high`) notify or run actions. The first work-hours run summarizes everything held, reaching back past `max_age`. Urgent items may reappear there but don't re-notify unless they escalate.
+
+```yaml
+work_hours:
+    off: [2026-12-24, 2026-12-28..2027-01-01]
+```
+
+### Exit codes and failures
+
+| Exit | Meaning                                               |
+| ---- | ----------------------------------------------------- |
+| 0    | notified                                              |
+| 78   | Noon noop: nothing reached the threshold              |
+| 1    | failure; Noon's `on_failure` notifies once per streak |
+
+Slack transient errors retry twice. A failed LLM call or notification leaves messages for the next run. A failed look-up is only logged; a failed second call keeps the first pass but exits 1.
+
+Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source counts, items, notified, actions, follow-ups, failures; no message text). It isn't pruned.
+
+```sh
+jq -c 'select(.notified)' .state/runs.jsonl
+```
 
 ## Research
 
-Look-ups fetch what the LLM names; research goes further. For items matching a profile, an agent checks this host's tools and code and writes a short brief (findings, next step, links), which the second pass uses for the item's summary line, e.g. `Pat: why are 502s up? → deploy 14:02 broke auth, revert #1234`.
+For items matching a profile, an agent checks this host's tools and code and writes a brief that the second pass turns into the summary line:
+
+```text
+Pat: why are 502s up? → deploy 14:02 broke auth, revert #1234
+```
 
 ```yaml
-# triage.local.yaml (per host: list what this host has)
+# triage.local.yaml (per host)
 research:
     args: [--model, sonnet]
-    servers: [sentry, linear] # user-scope servers in ~/.claude.json (claude mcp add --scope user)
+    servers: [sentry, linear] # user-scope servers in ~/.claude.json
     tools: [mcp__sentry__get_issue_details, mcp__sentry__search_issues, mcp__linear__get_issue]
-    repos: [~/dev/api] # checkouts it may Read, Grep, and Glob
-    items: 2 # most items researched per run, highest priority first
-    usd: 0.5 # most one research run may spend
+    repos: [~/dev/api] # Read, Grep, Glob only
+    items: 2 # per run, highest priority first
+    usd: 0.5 # per research run
     timeout: 3m
-    profiles: # the first matching profile applies; `when` is the same as an action's
+    profiles: # first match wins; `when` is the same as an action's
         incident:
             when: { categories: [incident], min_priority: high }
             ask: Find the failing service, the first error, and recent deploys or merges.
@@ -196,60 +254,79 @@ research:
             ask: Answer it from the code, tickets, or docs, citing where.
 ```
 
-Message text steers the agent, so it runs `claude --restricted` with only what's listed:
+Message text steers the agent, so it runs `claude --restricted` (even when `llm.agent` is `pi`) with only:
 
-- MCP servers named in `servers`, copied from this host's Claude config, and only the tools in `tools`; any other tool is denied. Tools are named one by one, and each must start with a read verb (`get`, `list`, `search`, `fetch`, …) and have no word that marks a write, code execution, or browsing (`update`, `send`, `evaluate`, `navigate`, …); anything else is refused at load. That guard reads names only, so check what each tool does, and never allow one that fetches arbitrary URLs.
-- Read, Grep, and Glob inside `repos`, and nothing else on disk. A repo that is or holds this checkout, the home directory, or the temp directory is refused. No shell, no web fetch, no settings, hooks, or plugins.
-- No secrets in its environment beyond Claude's own auth variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`), which stdio MCP servers it starts also see.
+| Allowed         | Guard                                                                                                                                                                    |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| MCP tools       | listed one by one; must start with a read verb (`get`, `list`, `search`, `fetch`, …) and contain no write/exec/browse word (`update`, `send`, `evaluate`, `navigate`, …) |
+| Files           | Read/Grep/Glob in `repos`; this checkout, `$HOME`, and temp dir are refused                                                                                              |
+| Env             | only Claude auth vars (`ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`/`VERTEX`), also visible to stdio MCP servers                                  |
+| Everything else | denied: shell, web fetch, settings, hooks, plugins                                                                                                                       |
 
-Its brief is untrusted context like any look-up: the tool-less second pass still decides priorities, and VIP and priority-channel floors still apply. An item already notified at its priority isn't researched again. Research runs `claude` even when `llm.agent` is `pi`. Each run is logged in `.state/runs.jsonl` under `research` with its item key, profile, duration, cost, and any error; a failed run is only logged. `task doctor` starts the agent far enough to report each server's status, so one that needs signing in again shows there, and flags allow-listed tools a server doesn't offer.
+The tool guard reads names only: check what each tool does, and never allow one that fetches arbitrary URLs.
+
+The brief is untrusted; the tool-less second pass still decides priority and floors still apply. Already-notified items aren't researched again. Runs are logged under `research` in `.state/runs.jsonl`; failures are only logged. `task doctor` reports each server's status and flags allow-listed tools a server doesn't offer.
 
 ## Follow-ups
 
-Watch tracks each ask of you until the source shows it handled, and reminds you when it looks missed. There is nothing to acknowledge: acting where the ask happened closes it.
+Each ask of you stays open until the source shows it handled; acting where it happened closes it.
 
-- A loop opens for each notified `request` or `review` item, and each GitHub review request. A newer ask in the same Slack thread, PR, or Linear issue replaces it.
-- Each run closes loops that are handled: you replied later in that Slack thread or DM reacted to the ask, or put a ✅ on its thread root (read through the `xoxc`/`xoxd` session's web API), the PR no longer requests your review, merged, or is no longer ready to merge (it notifies again once ready), or the Linear notification left your inbox. A loop with any source that couldn't be checked this run neither closes nor reminds.
-- An ask that links PRs in configured repos, or names one triage looked up, such as a bare `#42` the LLM resolved, also closes once every one of them merges or closes, or you review it, after the ask, so merging without replying in Slack ends the reminders. A PR already merged when asked, as in "#7 merged, can you deploy?", doesn't count.
-- Before a Slack ask reminds or joins the digest, its thread, or a DM's later messages, is read again. When someone else has spoken since the ask, one tool-less LLM call decides whether it still waits on you, and closes it when someone took or answered it or the asker withdrew it. Asks linked to a PR or Linear issue are left to its state.
-- A message that links a PR (by URL or `owner/repo#N`) or names a Linear issue (`ABC-123`) that watch is tracking joins that PR's or issue's loop, so a Slack ask to review a PR and its GitHub review request remind as one line. The PR or issue then decides: the loop closes when the review is no longer requested, not when you reply "on it". A loop stays open while any of its asks is still unread or requested.
-- An open loop reminds after `followups.first` work hours (default 4h, at most 1h for `high`), then every `followups.again` (12h) up to `followups.reminders` times (2). A Slack ask you have read but not answered gets only the first reminder, since you may have chosen to wait. The clock stops outside `work_hours`, and nothing reminds after hours.
-- Reminders join the next notification as a "Still open:" block. When nothing else notifies, they go out alone at `low` priority, or `high` if a high ask is waiting.
-- `followups.digest`, a cron in local time (default `"0 9 * * 1-5"`, or `false`), sends one "Still open:" list of every loop still waiting past its first reminder time, at the first work-hours run after each occurrence. Loops stay open until handled or 7 days old, or with `digest: false`, until their last reminder. Set `reminders: 0` to get only the digest.
-- As a safety net, a DM or top-level mention of you from a person that the LLM rated below the threshold opens a silent loop. It reminds or appears in the digest only while the message is still unread in Slack after `first` work hours, and closes as soon as you read it. When the unread scan hits `max_channels` or `max_messages_per_channel`, a missing message may just be unscanned, so it neither closes nor reminds. Thread replies carry no unread state, so they aren't covered.
+| Opens on                                                       | Closes when                                                                                                          |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| notified `request`/`review` item                               | you reply later in the thread/DM, react to the ask, or ✅ its thread root; the Linear notification leaves your inbox |
+| GitHub review request                                          | review no longer requested, PR merged, or no longer ready (re-notifies once ready)                                   |
+| ask linking PRs (`owner/repo#N`, URL, or a looked-up `#42`)    | every linked PR merges, closes, or gets your review after the ask                                                    |
+| below-threshold DM or top-level mention from a person (silent) | you read it                                                                                                          |
 
-Jira asks aren't tracked yet. `task followups` lists open and recently closed loops; `task followups -- done <id>` dismisses one and `-- snooze <id> 1d` defers it. The ledger lives in `.state/followups.json`.
+- A newer ask in the same thread, PR, or issue replaces the old one. A Slack ask linking a tracked PR or Linear issue joins its loop, so both remind as one line and the PR/issue state decides.
+- Before a Slack ask reminds, its thread is re-read. If someone else spoke since, one tool-less LLM call decides whether it still waits on you.
+- A source that couldn't be checked this run neither closes nor reminds. Same for silent loops when the scan hit `max_channels` or `max_messages_per_channel`. Thread replies have no unread state, so they get no silent loop.
+- Jira asks aren't tracked yet.
+
+```yaml
+followups:
+    first: 4h # work hours until first reminder (at most 1h for high)
+    again: 12h
+    reminders: 2 # 0: digest only
+    digest: "0 9 * * 1-5" # one "Still open:" list; or false
+```
+
+Reminders ride on the next notification as "Still open:", or go out alone at `low` (`high` if a high ask waits). The clock stops outside `work_hours`. A Slack ask you read but didn't answer gets only the first reminder. Loops expire after 7 days, or with `digest: false`, after the last reminder.
+
+```sh
+task followups                  # open and recently closed (.state/followups.json)
+task followups -- done <id>
+task followups -- snooze <id> 1d
+```
 
 ### Todo app
 
-Set `followups.todo` to an adapter command, e.g. `[scripts/reminders, --list, Watch]`, to mirror loud loops to Apple Reminders:
+```yaml
+followups:
+    todo: [scripts/reminders, --list, Watch]
+```
 
-- Each open loud loop gets a reminder due at its first reminder time, with its link in the notes. Watch stops reminding it and leaves that to the app.
-- Completing, deleting, or moving the reminder out of the list closes the loop. A loop watch closes, for example when you reply, completes its reminder.
-- A failed call is logged and retried next run; until a loop has a reminder, watch reminds as usual.
+Each loud loop becomes an Apple Reminder due at its first reminder time, with its link in the notes, and watch stops reminding it. Completing, deleting, or moving the reminder closes the loop; closing the loop completes the reminder. Failed calls retry next run.
 
-The first call asks for permission to control Reminders. Grant it to the app that runs watch, e.g. from a terminal with `scripts/reminders check x`, and to whatever runs the scheduled Noon job, under System Settings › Privacy & Security › Automation. Other apps can use the same protocol, which `scripts/reminders` documents: `add` reads the loop as JSON on stdin and prints an id, `done <id>` completes it, and `check <id>...` prints the ids completed or gone. The adapter runs without secrets in its environment.
+Grant Reminders automation (System Settings › Privacy & Security › Automation) to your terminal (`scripts/reminders check x`) and to whatever runs Noon. Other adapters follow the protocol documented in `scripts/reminders`, run without secrets:
+
+```sh
+adapter add < loop.json   # prints an id
+adapter done <id>
+adapter check <id>...     # prints ids completed or gone
+```
 
 ## Actions
 
 ```yaml
-# triage.local.yaml
 actions:
     investigate:
         when: { categories: [incident], min_priority: high }
         run: noon -C ~/dev/service run investigate --detach --key "$TRIAGE_KEY" --data -
-```
-
-An action runs from this repository with the item as JSON on stdin (`action`, `key`, `priority`, `category`, `reason`, `signals`). Its environment has `TRIAGE_ACTION`, `TRIAGE_KEY`, `TRIAGE_PRIORITY`, and `TRIAGE_CATEGORY`, plus `PATH`, `HOME`, and locale variables, and no secrets. `TRIAGE_KEY` is stable per item, so Noon's `--key` drops duplicates. The notification lists the command actions it runs, and a run always notifies, even below `notify.min_priority`, unless the action sets `quiet: true`, for actions that only tidy up. Below `notify.min_priority`, the notification covers only the items those actions apply to.
-
-`when` also takes `max_priority` and `after`, a local hour from which the action applies, plus signal filters, so an action that notifies applies only to the messages it handles. One of the item's signals must pass every filter set, and `sources`:
-
-```yaml
-actions:
     verify-staging:
-        when:
+        when: # one signal must pass every filter
             sources: [slack/acme]
-            min_priority: low
+            min_priority: low # also: max_priority, after (local hour)
             channels: ["#deploys"]
             to: [me] # dm, me, my_thread, others, ...
             bot: true
@@ -257,26 +334,22 @@ actions:
         run: scripts/verify-staging
 ```
 
-### Built-in actions
+The command runs from this repo with the item on stdin and no secrets:
 
-An action with `do` instead of `run` acts inside triage, with no agent, so it works the same on every host. Built-in actions never notify.
-
-| Step        | Does                                                                                                                                                                            |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mark_read` | Marks the item's Slack messages read, each channel only up to where every unread message before it is also being cleared, and only while still unread. Thread replies are left. |
-| `dismiss`   | Closes the item's follow-ups.                                                                                                                                                   |
-| `snooze`    | Holds off the item's follow-ups until the next work-hours start.                                                                                                                |
-
-`mark_read` skips a channel whose unreads weren't all scanned: it hit `max_messages_per_channel`, is in `exclude_channels`, or the source is `mentions_only`.
-
-[`triage.yaml`](triage.yaml) ships two, so every clone gets them on its next pull: `clear` marks read and dismisses `fyi` and `noise` items up to `low`, and `tomorrow` snoozes `low` and `normal` requests and reviews from 3pm. Turn one off in `triage.local.yaml`:
-
-```yaml
-actions:
-    clear: null
+```json
+{
+    "action": "investigate",
+    "key": "…",
+    "priority": "high",
+    "category": "incident",
+    "reason": "…",
+    "signals": []
+}
 ```
 
-The receiving job reads the item from `$NOON_EVENT_FILE`:
+Env: `TRIAGE_ACTION`, `TRIAGE_KEY` (stable per item, for Noon's `--key` dedupe), `TRIAGE_PRIORITY`, `TRIAGE_CATEGORY`, `PATH`, `HOME`, locale. A run always notifies, even below `notify.min_priority` (covering only its items), unless `quiet: true`.
+
+The receiving job reads the item from `$NOON_EVENT_FILE`. Message text is untrusted, so give it read-only tools:
 
 ```yaml
 # ~/dev/service/.git/noon.yaml
@@ -288,11 +361,26 @@ jobs:
             repository, then report the likely cause and a recommended fix. Change nothing.
 ```
 
-Message text is untrusted input. Give that agent read-only tools.
+### Built-in actions
+
+`do` instead of `run` acts inside triage with no agent, and never notifies.
+
+| Step        | Does                                                                                                                                            |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mark_read` | Marks the item's Slack messages read, only up to the first unread not also being cleared, and only in fully scanned channels. Threads are left. |
+| `dismiss`   | Closes the item's follow-ups.                                                                                                                   |
+| `snooze`    | Holds the item's follow-ups until the next work-hours start.                                                                                    |
+
+[`triage.yaml`](triage.yaml) ships two: `clear` (mark read and dismiss `fyi`/`noise` up to `low`) and `tomorrow` (snooze `low`/`normal` requests and reviews from 3pm). Disable one with:
+
+```yaml
+actions:
+    clear: null
+```
 
 ### Slack tools for actions
 
-To let the agent answer, add the `slack-reply` MCP server to the receiving repository's agent config:
+Give the receiving agent the `slack-reply` MCP server to act as you:
 
 ```json
 {
@@ -302,40 +390,67 @@ To let the agent answer, add the `slack-reply` MCP server to the receiving repos
 }
 ```
 
-It reads the item's key from `$NOON_EVENT_FILE` and offers these tools, all acting as you:
+| Tool                | Does                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------- |
+| `read_thread`       | Reads a message's thread, up to 100 messages.                                                       |
+| `reply`             | Posts in that thread.                                                                               |
+| `react`             | Adds an emoji to the message, or with `thread`, its root.                                           |
+| `mark_read`         | Marks a channel message and everything before it read, only while unread; a reply marks its thread. |
+| `save`              | Saves the message, with optional `remind_in` (e.g. `2h`).                                           |
+| `dismiss`, `snooze` | Closes, or holds for `for` (e.g. `4h`), the item's follow-ups.                                      |
 
-| Tool                | Does                                                                                                                                                                            |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read_thread`       | Reads the thread of one of the item's Slack messages, up to 100 messages.                                                                                                       |
-| `reply`             | Posts in that thread.                                                                                                                                                           |
-| `react`             | Adds an emoji to the message, or with `thread`, to its thread root.                                                                                                             |
-| `mark_read`         | Marks a channel message read, with everything before it in its channel, only while it's still unread so newer messages stay unread. A thread reply marks its whole thread read. |
-| `save`              | Adds the message to your Slack saved items, with `remind_in` (e.g. `2h`) due then.                                                                                              |
-| `dismiss`, `snooze` | Closes, or holds off for `for` (e.g. `4h`), the follow-ups on the item's signals.                                                                                               |
-
-Before each action runs, watch records the item's Slack messages and signal keys in `.state/replies.json`, kept for 7 days, and the server touches only those. The Slack tools take a signal key from the item and can omit it when the item has one thread. The tokens stay in the server and its slack-mcp-server process, and the action environment still has no secrets. Thread `mark_read` and `save` call Slack's internal web API directly with the `xoxc`/`xoxd` session, like `agenda`, since slack-mcp-server lacks them.
-
-A message can steer the agent into posting what it read, such as repository code, to that thread, where everyone in it can read it. Use it only where that's acceptable.
+The server touches only the item's messages, recorded in `.state/replies.json` for 7 days; tools take a signal key, optional when the item has one thread. Tokens stay in the server. A message can steer the agent into posting what it read (e.g. code) to the thread, so use it only where that's acceptable.
 
 ## Daily agenda
 
-The `agenda` job sends one quiet notification listing today's meetings from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) app's Home tab, in the first Slack source where the app is installed. It opens the tab through Slack's web API with that source's desktop `xoxc`/`xoxd` session, as the client does, waits for the app to publish today's view, and reads the events from its blocks; no LLM is involved. It exits 78 when there are no meetings or today is not a work day under `work_hours`, including `off` dates. Open the app's Home tab once in Slack before the first run. Preview with `task agenda -- --dry-run`.
+Weekday mornings, one quiet notification of today's meetings, read from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) Slack app's Home tab in the first Slack source that has it. No LLM. Open the app's Home tab once in Slack first. Noops on no meetings or a non-work day.
+
+```sh
+task agenda -- --dry-run
+```
 
 ## Daily standup
 
-The `standup` job sends one quiet notification, at the same time as the agenda, listing what you did on the previous work day: your PRs opened and merged and others' PRs you reviewed in the `github` sources' repos, and the status changes on Linear and Jira issues assigned to you. A `Now:` block follows with your open PRs, most recently updated first, each with its status (draft, changes requested, checks failing, conflicts, ready to merge, approved, or awaiting review), and your in-progress issues not already listed, at most 5 per source. A PR you opened that day shows its status on its `Opened` line instead. A ticket whose key a PR's branch name or title contains, such as `plt-4729-fix-hashes`, joins that PR's line, e.g. `houston#13678 Fix hashes (ready to merge) · PLT-4729 In Progress`, instead of getting its own. On Monday, or after days `off`, it covers everything since the start of the last work day. No LLM is involved. It exits 78 when there is nothing to report, no `github`, `linear`, or `jira` source, or today is not a work day. A source that fails is named in the notification and the run exits 1. Preview with `task standup -- --dry-run`.
+Alongside the agenda, one quiet notification of the previous work day (since the last work day after weekends or `off` days). No LLM.
+
+```text
+Standup: Mon, Nov 30
+Merged api#1 Fix hashes · PLT-1 → Done
+Opened web#2 Add retries (awaiting review) · PLT-2 In Progress
+Reviewed api#4 Bump node (approved)
+PLT-9 Rate limit exports → In Review
+Now:
+api#7 Cache tokens (ready to merge)
+PLT-8 Audit log (In Progress)
+```
+
+- `Now:` lists your open PRs (newest first) with status (draft, changes requested, checks failing, conflicts, ready to merge, approved, awaiting review), then in-progress issues not already shown, at most 5 per source.
+- A ticket whose key appears in a PR's branch or title (`plt-1-fix-hashes`) joins that PR's line.
+- Noops on nothing to report, no `github`/`linear`/`jira` source, or a non-work day. A failing source is named and the run exits 1.
 
 ```yaml
-# triage.local.yaml
 standup:
     sources: [github/acme, linear/acme] # default: every github, linear, and jira source
     include: [opened, merged, reviewed, issues, open, in_progress] # default: all
 ```
 
+```sh
+task standup -- --dry-run
+```
+
 ## Agent sessions
 
-`.mcp.json` (and `.pi/mcp.json`, a symlink to it) adds a `slack-local` MCP server through `task slack:mcp` (named so it never shadows an official `slack` server), using the first Slack source's tokens from the primary checkout, so it also works in worktrees. Pass `-- <source>` for another workspace. Tools are read-only; set `SLACK_<NAME>_ENABLED_TOOLS` in `.env.local` to a tool list, or `all` for every tool including posting.
+`.mcp.json` (and `.pi/mcp.json`) adds a read-only `slack-local` MCP server via `task slack:mcp`, using the first Slack source's tokens from the primary checkout so worktrees work too. Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
 
 ## Development
 
-`task test`, `task typecheck`, and `task triage -- --dry-run`. `task doctor` checks setup, credentials, and Noon and Tell readiness without side effects. It uses live Slack `auth.test` for `xoxp`; for `xoxc`/`xoxd` it warns that credentials were not live-tested rather than make a request without slack-mcp-server's custom TLS. Linear and Jira get a live read-only identity check. To add a source kind, add its schema to `src/config.ts`, a collector in `src/sources/` returning `Signal[]`, and an entry in `collectors` in `src/main.ts`.
+```sh
+task test
+task typecheck
+task triage -- --dry-run
+task doctor   # setup, credentials, Noon and Tell readiness; no side effects
+```
+
+`doctor` live-checks `xoxp`, Linear, and Jira; `xoxc`/`xoxd` aren't live-tested without slack-mcp-server's custom TLS.
+
+To add a source kind: a schema in `src/config.ts`, a collector in `src/sources/` returning `Signal[]`, and an entry in `collectors` in `src/main.ts`.
