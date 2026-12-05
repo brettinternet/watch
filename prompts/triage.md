@@ -37,6 +37,8 @@ In looked-up context, from_me marks a message I posted, set by code like `to`. I
 
 A message without `to` addresses no one: a new topic for the channel, or part of a conversation among others. Messages arrive grouped by channel in time order. Consecutive messages within minutes, replies, and the same people trading messages are one conversation; a message that follows one with a `to` usually shares its audience, e.g. a follow-up to a question for me is for me too, and a reply to someone else's mention is for them.
 
+Something I own, per the Me section, is my work: a message about one of my repos, or a path or service my CODEOWNERS patterns cover, can matter to me even when it doesn't mention me, e.g. an incident in it.
+
 Rate by who it's for: dm, me, my_thread, and after_me are someone talking to me; my_team and group_dm usually include me; everyone and new topics are for me only when they concern my work or an incident; others and conversations among others are none or low unless they report an incident, name something I own, or decide something that affects me.
 
 ## Alerts and news

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { type Config, Priority, sourceEntries } from "./config";
+import { aboutMe } from "./owners";
 import { type Signal, sourceId } from "./signal";
 
 export const PROMPT_FILES = ["prompts/triage.md", "triage.local.md"];
@@ -96,10 +97,14 @@ export function buildPrompt(
       ? [`- ${id}: ${s.instructions.trim().replace(/\s+/g, " ")}`]
       : [],
   );
+  const me = aboutMe(root);
   const messages = signals.map((s, i) => messageLine(cfg, s, { id: `m${i + 1}` }));
   const extra = context.map((c) => messageLine(cfg, c.signal, { for: c.for }));
   return [
     ...instructions,
+    ...(me.length
+      ? [`## Me\n\nFrom my own GitHub account and repos, so trusted.\n\n${me.join("\n")}`]
+      : []),
     ...(afterHours
       ? [
           `## After hours\n\nIt is outside my work hours. The title and summary cover only items at ${afterHours} priority or higher; everything else waits for my next work-hours summary. Rate and list every item as usual.`,

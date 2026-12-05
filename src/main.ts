@@ -57,6 +57,7 @@ import { collectSlack, myReactions, openServer, type SlackServer } from "./sourc
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
 import { syncTodos } from "./todo";
+import { refreshOwners } from "./owners";
 import type { ResearchLog } from "./research";
 import { verify } from "./verify";
 
@@ -298,6 +299,10 @@ async function run(
 
   if (fresh.length > 0) {
     try {
+      // Stale ownership only costs context, so a failed refresh keeps the last one.
+      await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
+        console.warn(`owners: ${message(e)}`),
+      );
       result = await triage(root, cfg, fresh, [], afterHours);
       // Filled as research runs finish, so their cost is logged even if the second pass fails.
       const research: ResearchLog[] = [];

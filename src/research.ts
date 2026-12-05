@@ -12,6 +12,7 @@ import { z } from "zod";
 import { type Item, itemKey, minimalEnv, whenMatches } from "./actions";
 import { type Config, expand, type Priority, rank, type Research } from "./config";
 import { agentJson, type Context, messageLine, toJsonSchema } from "./llm";
+import { aboutMe } from "./owners";
 import type { Signal } from "./signal";
 
 const Brief = z.object({
@@ -181,7 +182,11 @@ export async function probe(
 
 function prompt(root: string, cfg: Config, pick: Pick, context: Context, jsonSchema: object) {
   const r = cfg.research!;
-  const about = join(root, "triage.local.md");
+  const local = join(root, "triage.local.md");
+  const about = [
+    ...(existsSync(local) ? [readFileSync(local, "utf8").trim()] : []),
+    ...(aboutMe(root).length ? [aboutMe(root).join("\n")] : []),
+  ];
   const lines = pick.item.signals.map((s, i) =>
     messageLine(cfg, s, { id: pick.ids[i] ?? `m${i + 1}` }),
   );
@@ -189,7 +194,7 @@ function prompt(root: string, cfg: Config, pick: Pick, context: Context, jsonSch
   return [
     "You research one item from my work messages and alerts, so my phone notification can say what to do without my opening anything.",
     `## Task\n\n${pick.ask}`,
-    ...(existsSync(about) ? [`## About me\n\n${readFileSync(about, "utf8").trim()}`] : []),
+    ...(about.length ? [`## About me\n\n${about.join("\n\n")}`] : []),
     [
       "## Rules",
       "",
