@@ -1,6 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { actionRuns, itemKey, loudPriority, loudRuns, runAction } from "./actions";
+import {
+  actionRuns,
+  type Item,
+  itemKey,
+  loudPriority,
+  loudRuns,
+  type Run,
+  runAction,
+} from "./actions";
 import { runBuiltins } from "./builtins";
 import {
   type Config,
@@ -20,6 +28,7 @@ import {
   type Evidence,
   type Followups,
   ledgerPath,
+  type Loop,
   remind,
   save as saveFollowups,
   stillOpen,
@@ -29,10 +38,21 @@ import {
   watchedSlackReactions,
 } from "./followups";
 import type { HttpCache } from "./http";
-import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
+import {
+  floorOf,
+  itemLine,
+  type Notified,
+  record,
+  repeat,
+  retentionFrom,
+  toItems,
+  type Triaged,
+} from "./items";
 import { capSignals, joinSummary, triage, type Triage } from "./llm";
-import { assembleNotifications, notify, tellArgv } from "./notify";
+import { assembleNotifications, type NotificationPlan, notify, tellArgv } from "./notify";
+import { refreshOwners } from "./owners";
 import { recheck } from "./recheck";
+import type { ResearchLog } from "./research";
 import {
   advance,
   type CollectCtx,
@@ -44,10 +64,12 @@ import {
   readState,
   type Signal,
   type SourceFailures,
+  type SourceWindowInput,
   sourceId,
   sourceWindows,
   unseen,
   updateSourceFailures,
+  type Windows,
   writeState,
 } from "./signal";
 import { collectAirQuality } from "./sources/airquality";
@@ -68,104 +90,60 @@ import {
 } from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
-import { syncTodos } from "./todo";
-import { refreshOwners } from "./owners";
-import type { ResearchLog } from "./research";
 import { appendRunLog, type RunLog } from "./stats";
+import { syncTodos } from "./todo";
 import { verify } from "./verify";
 
-const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
+export const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-async function main(dryRun: boolean): Promise<number> {
-  const root = resolve(import.meta.dir, "..");
-  const log: RunLog = { at: new Date().toISOString() };
-  const servers = new Map<string, SlackServer>();
-  try {
-    log.exit = await run(root, dryRun, log, servers);
-    return log.exit;
-  } catch (e) {
-    log.exit = 1;
-    log.failures = [...(log.failures ?? []), message(e)];
-    throw e;
-  } finally {
-    await closeSlack(servers);
-    if (!dryRun) {
-      const stateDir = join(root, ".state");
-      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      appendRunLog(join(stateDir, "runs.jsonl"), log);
-    }
-  }
-}
+export const exitCode = (failures: readonly string[], notified: boolean): number =>
+  failures.length > 0 ? 1 : notified ? 0 : NOOP;
 
-/** Closes the run's Slack sessions; a later call finds none left. */
-async function closeSlack(servers: Map<string, SlackServer>): Promise<void> {
-  const open = [...servers.values()];
-  servers.clear();
-  await Promise.all(open.map((s) => s.close().catch(() => {})));
-}
+export type RunPlan = {
+  now: number;
+  afterHours: Priority | undefined;
+  minPriority: Priority;
+  from: number;
+  minTs: string;
+  since: string;
+  cursors: Cursors;
+  cursorsFile: "cursors.json" | "after-hours-cursors.json";
+  collectedFile: "collected.json" | "after-hours-collected.json";
+  ownCollected: Collected;
+  sources: SourceWindowInput[];
+  hasScheduled: boolean;
+  windows: Windows;
+  skipped: Set<string>;
+  notifiedFrom: number;
+  lastWorkRecorded?: number;
+};
 
-async function run(
-  root: string,
-  dryRun: boolean,
-  log: RunLog,
-  servers: Map<string, SlackServer>,
-): Promise<number> {
-  const cfg: Config = loadConfig(root);
-  if (sourceIds(cfg).length === 0)
-    throw new Error("no sources configured; add one to triage.local.yaml");
-
-  const now = Date.now();
+/** Phase 1 (pure): resolve work-hours mode, lookback windows, due sources, and cursor snapshots. */
+export function planRun(opts: {
+  cfg: Config;
+  now: number;
+  handled: Cursors;
+  held: Cursors;
+  workCollected: Collected;
+  afterHoursCollected: Collected;
+  lastWorkRecorded?: number;
+}): RunPlan {
+  const { cfg, now, handled, held, workCollected, afterHoursCollected, lastWorkRecorded } = opts;
   const afterHours = inWorkHours(cfg.work_hours, new Date(now))
     ? undefined
     : cfg.notify.after_hours_min_priority;
   const minPriority = afterHours ?? cfg.notify.min_priority;
-  log.afterHours = afterHours;
-  if (afterHours) console.log(`after hours: holding anything below ${afterHours}`);
-
-  const stateDir = join(root, ".state");
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // After hours, scanned messages advance separate cursors, so they stay unhandled until the
   // next work-hours run summarizes them.
-  const handledPath = join(stateDir, "cursors.json");
-  const heldPath = join(stateDir, "after-hours-cursors.json");
-  const handled = readState<Cursors>(handledPath);
-  const cursors = afterHours ? latest(handled, readState<Cursors>(heldPath)) : handled;
-  const cursorsPath = afterHours ? heldPath : handledPath;
-  const failures: string[] = [];
-  log.failures = failures;
-
-  // Each source tracks its own work-hours collection timestamp in collected.json (with one-time
-  // migration from legacy last-work-run), so one failing source never freezes `from` or blocks
-  // cursor pruning for healthy sources.
-  const lastWorkPath = join(stateDir, "last-work-run");
-  const lastWorkRecorded = existsSync(lastWorkPath)
-    ? Date.parse(readFileSync(lastWorkPath, "utf8")) || undefined
-    : undefined;
+  const cursors = afterHours ? latest(handled, held) : handled;
+  const cursorsFile = afterHours ? "after-hours-cursors.json" : "cursors.json";
+  const collectedFile = afterHours ? "after-hours-collected.json" : "collected.json";
+  const ownCollected = afterHours ? afterHoursCollected : workCollected;
   const from = now - cfg.max_age;
   const minTs = String(Math.floor(from / 1000));
   const since = new Date(from).toISOString();
-  const httpCachePath = join(stateDir, "http-cache.json");
-  const httpCache = readState<HttpCache>(httpCachePath);
-  const httpCacheBefore = JSON.stringify(httpCache);
-  const ctx: CollectCtx = {
-    stateDir,
-    env: process.env,
-    since,
-    vips: new Set(Object.keys(cfg.vips)),
-    httpCache,
-  };
-
-  // A scheduled source runs at the first run after each occurrence and reaches back to its last
-  // collection. Like cursors, after-hours collections are tracked separately, so the next
-  // work-hours run still collects what they held.
-  const collectedPath = join(
-    stateDir,
-    afterHours ? "after-hours-collected.json" : "collected.json",
-  );
-  const workCollected = readState<Collected>(join(stateDir, "collected.json"));
-  const ownCollected = afterHours ? readState<Collected>(collectedPath) : workCollected;
   const sources = sourceEntries(cfg).map(([id, s]) => ({
     id,
     ...(s.schedule ? { schedule: s.schedule } : {}),
@@ -182,82 +160,119 @@ async function run(
     isDue: due,
   });
   const notifiedFrom = retentionFrom(from, undefined, retentionBounds);
-  if (skipped.size) console.log(`not due: ${[...skipped].join(", ")}`);
-  const ran = new Set<string>();
+  return {
+    now,
+    afterHours,
+    minPriority,
+    from,
+    minTs,
+    since,
+    cursors,
+    cursorsFile,
+    collectedFile,
+    ownCollected,
+    sources,
+    hasScheduled,
+    windows,
+    skipped,
+    notifiedFrom,
+    ...(lastWorkRecorded !== undefined ? { lastWorkRecorded } : {}),
+  };
+}
 
-  // One slack-mcp-server per source for the whole run: a single Slack session covers
-  // collection, the context pass, follow-up checks, and built-in mark_read, instead of
-  // re-authenticating between them.
-  let all: Signal[] = [];
-  let fresh: Signal[] = [];
-  let result: Triage | undefined;
-  let checked = new Map<string, string[]>();
+export type Collector = [id: string, collect: (ctx: CollectCtx) => Promise<Signal[]>];
+
+export type CollectResult = {
+  all: Signal[];
+  fresh: Signal[];
+  totalNew: number;
+  truncated: number;
+  ran: Set<string>;
+  sourceCounts: Record<string, number>;
+  nextSourceFailures: SourceFailures;
+  hardFailures: string[];
+  transientWarnings: string[];
+};
+
+function buildCollectors(cfg: Config, servers: Map<string, SlackServer>): Collector[] {
   const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
   const { earthquake, airquality, dependabot, kev } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
-  const collectors: [string, (ctx: CollectCtx) => Promise<Signal[]>][] = [
-    ...Object.entries(slack).map(([name, source]) => [
+  return [
+    ...Object.entries(slack).map(([name, source]): Collector => [
       `slack/${name}`,
-      async (ctx: CollectCtx) => {
+      async (ctx) => {
         const { server, signals } = await openAndCollectSlack(name, source, ctx, { markRead });
         servers.set(name, server);
         return signals;
       },
     ]),
-    ...Object.entries(github).map(([name, source]) => [
+    ...Object.entries(github).map(([name, source]): Collector => [
       `github/${name}`,
-      (ctx: CollectCtx) => collectGithub(name, source, ctx),
+      (ctx) => collectGithub(name, source, ctx),
     ]),
-    ...Object.keys(linear).map((name) => [
+    ...Object.keys(linear).map((name): Collector => [
       `linear/${name}`,
-      (ctx: CollectCtx) => collectLinear(name, ctx),
+      (ctx) => collectLinear(name, ctx),
     ]),
-    ...Object.entries(jira).map(([name, source]) => [
+    ...Object.entries(jira).map(([name, source]): Collector => [
       `jira/${name}`,
-      (ctx: CollectCtx) => collectJira(name, source, ctx),
+      (ctx) => collectJira(name, source, ctx),
     ]),
-    ...Object.entries(mail).map(([name, source]) => [
+    ...Object.entries(mail).map(([name, source]): Collector => [
       `mail/${name}`,
-      (ctx: CollectCtx) => collectMail(name, source, ctx),
+      (ctx) => collectMail(name, source, ctx),
     ]),
-    ...Object.entries(weather).map(([name, source]) => [
+    ...Object.entries(weather).map(([name, source]): Collector => [
       `weather/${name}`,
       () => collectWeather(name, source),
     ]),
-    ...Object.entries(traffic).map(([name, source]) => [
+    ...Object.entries(traffic).map(([name, source]): Collector => [
       `traffic/${name}`,
-      (ctx: CollectCtx) => collectTraffic(name, source, ctx),
+      (ctx) => collectTraffic(name, source, ctx),
     ]),
-    ...Object.entries(earthquake).map(([name, source]) => [
+    ...Object.entries(earthquake).map(([name, source]): Collector => [
       `earthquake/${name}`,
-      (ctx: CollectCtx) => collectEarthquake(name, source, ctx),
+      (ctx) => collectEarthquake(name, source, ctx),
     ]),
-    ...Object.entries(airquality).map(([name, source]) => [
+    ...Object.entries(airquality).map(([name, source]): Collector => [
       `airquality/${name}`,
       () => collectAirQuality(name, source),
     ]),
-    ...Object.entries(dependabot).map(([name, source]) => [
+    ...Object.entries(dependabot).map(([name, source]): Collector => [
       `dependabot/${name}`,
-      (ctx: CollectCtx) => collectDependabot(name, source, ctx),
+      (ctx) => collectDependabot(name, source, ctx),
     ]),
-    ...Object.entries(kev).map(([name, source]) => [
+    ...Object.entries(kev).map(([name, source]): Collector => [
       `kev/${name}`,
-      (ctx: CollectCtx) => collectKev(name, source, ctx),
+      (ctx) => collectKev(name, source, ctx),
     ]),
-    ...Object.entries(hackernews).map(([name, source]) => [
+    ...Object.entries(hackernews).map(([name, source]): Collector => [
       `hackernews/${name}`,
-      (ctx: CollectCtx) => collectHackernews(name, source, ctx),
+      (ctx) => collectHackernews(name, source, ctx),
     ]),
-    ...Object.entries(feed).map(([name, source]) => [
+    ...Object.entries(feed).map(([name, source]): Collector => [
       `feed/${name}`,
-      (ctx: CollectCtx) => collectFeed(name, source, ctx),
+      (ctx) => collectFeed(name, source, ctx),
     ]),
-  ] as [string, (ctx: CollectCtx) => Promise<Signal[]>][];
+  ];
+}
+
+/** Phase 2: run due collectors concurrently, partition failures, and normalize/sort/floor/cap fresh signals. */
+export async function collectPhase(opts: {
+  cfg: Config;
+  plan: RunPlan;
+  ctx: CollectCtx;
+  collectors: readonly Collector[];
+  prevSourceFailures: SourceFailures;
+}): Promise<CollectResult> {
+  const { cfg, plan, ctx, collectors, prevSourceFailures } = opts;
+  const ran = new Set<string>();
   const sourceFailed = new Map<string, string>();
   const collected = await Promise.all(
     collectors.map(async ([id, collect]) => {
-      if (skipped.has(id)) return [];
-      const window = windows[id];
+      if (plan.skipped.has(id)) return [];
+      const window = plan.windows[id];
       try {
         const signals = await collect(
           window ? { ...ctx, since: new Date(Number(window) * 1000).toISOString() } : ctx,
@@ -270,28 +285,19 @@ async function run(
       }
     }),
   );
-  const sourceFailuresPath = join(stateDir, "source-failures.json");
-  const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
   const {
     next: nextSourceFailures,
-    hard: hardSourceFailures,
-    transient: transientSourceFailures,
+    hard: hardFailures,
+    transient: transientWarnings,
   } = updateSourceFailures({
     previous: prevSourceFailures,
     ran,
     failed: sourceFailed,
-    skipped,
+    skipped: plan.skipped,
   });
-  failures.push(...hardSourceFailures);
-  if (transientSourceFailures.length) {
-    log.warnings = transientSourceFailures;
-    for (const w of transientSourceFailures) console.warn(w);
-  }
-  if (!dryRun && JSON.stringify(nextSourceFailures) !== JSON.stringify(prevSourceFailures))
-    writeState(sourceFailuresPath, nextSourceFailures);
-  all = collected.flat();
+  const all = collected.flat();
   // Each channel's messages stay together in time order, so triage reads them as conversations.
-  fresh = unseen(all, cursors, minTs, windows)
+  const unseenSignals = unseen(all, plan.cursors, plan.minTs, plan.windows)
     .sort(
       (a, b) =>
         sourceId(a).localeCompare(sourceId(b)) ||
@@ -302,57 +308,101 @@ async function run(
       const floor = floorOf(cfg, s);
       return floor ? { ...s, floor } : s;
     });
-  console.log(`${all.length} unread, ${fresh.length} new`);
-  log.sources = Object.fromEntries(
+  const sourceCounts = Object.fromEntries(
     [...ran].sort().map((id) => [id, all.filter((s) => sourceId(s) === id).length]),
   );
-  log.new = fresh.length;
   // Cap backlog spikes before triage so m1..mN stay aligned across triage, verify, toItems, and
   // cursor advancement (dropped signals keep their cursors untouched for the next run).
-  const capped = capSignals(cfg, fresh);
-  if (capped.truncated > 0) {
-    console.log(
-      `prompt capped: truncated ${capped.truncated} signals (kept ${capped.signals.length} of ${fresh.length})`,
-    );
-  }
-  fresh = capped.signals;
+  const capped = capSignals(cfg, unseenSignals);
+  return {
+    all,
+    fresh: capped.signals,
+    totalNew: unseenSignals.length,
+    truncated: capped.truncated,
+    ran,
+    sourceCounts,
+    nextSourceFailures,
+    hardFailures,
+    transientWarnings,
+  };
+}
 
-  const notifiedPath = join(stateDir, "notified.json");
-  const sent = readState<Notified>(notifiedPath);
-  if (fresh.length > 0) {
-    try {
-      result = deterministicTriage(cfg, fresh, afterHours, { now, sent });
-      if (result) {
-        console.log("triage: deterministic (skipped LLM)");
-      } else {
-        // Stale ownership only costs context, so a failed refresh keeps the last one.
-        await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
-          console.warn(`owners: ${message(e)}`),
-        );
-        result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
-        // Filled as research runs finish, so their cost is logged even if the second pass fails.
-        const research: ResearchLog[] = [];
-        try {
-          ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
-            afterHours,
-            sent,
-            research,
-          }));
-        } catch (e) {
-          failures.push(`context: ${message(e)}`); // the first pass still stands
-        }
-        if (research.length) log.research = research;
+type TriageEvaluation = {
+  result?: Triage;
+  checked: Map<string, string[]>;
+  research: ResearchLog[];
+  failures: string[];
+};
+
+/** Phase 3a: refresh owners, run triage, and verify/research context. */
+async function evaluateTriage(opts: {
+  root: string;
+  cfg: Config;
+  servers: Map<string, SlackServer>;
+  fresh: Signal[];
+  afterHours: Priority | undefined;
+  sent: Notified;
+  now: number;
+}): Promise<TriageEvaluation> {
+  const { root, cfg, servers, fresh, afterHours, sent, now } = opts;
+  let result: Triage | undefined;
+  let checked = new Map<string, string[]>();
+  const research: ResearchLog[] = [];
+  const failures: string[] = [];
+  if (fresh.length === 0) return { checked, research, failures };
+  try {
+    result = deterministicTriage(cfg, fresh, afterHours, { now, sent });
+    if (result) {
+      console.log("triage: deterministic (skipped LLM)");
+    } else {
+      // Stale ownership only costs context, so a failed refresh keeps the last one.
+      await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
+        console.warn(`owners: ${message(e)}`),
+      );
+      result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
+      // Filled as research runs finish, so their cost is logged even if the second pass fails.
+      try {
+        ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
+          afterHours,
+          sent,
+          research,
+        }));
+      } catch (e) {
+        failures.push(`context: ${message(e)}`); // the first pass still stands
       }
-    } catch (e) {
-      failures.push(`llm: ${message(e)}`);
     }
+  } catch (e) {
+    failures.push(`llm: ${message(e)}`);
   }
-  if (fresh.length > 0 && !result) {
-    for (const f of failures) console.error(f);
-    console.error("triage failed; signals stay unhandled for the next run");
-    return 1;
-  }
+  return { result, checked, research, failures };
+}
 
+type FollowupsEvaluation = {
+  ledgerFile: string;
+  ledgerBefore: Followups;
+  ledger: Followups;
+  digesting: boolean;
+  lastDigestPath: string;
+  reminders: [string, Loop][];
+  listed: [string, Loop][];
+  still: string[];
+  failures: string[];
+};
+
+/** Phase 3b: gather follow-up evidence (PRs & Slack reactions), update ledger, and recheck due asks. */
+async function evaluateFollowups(opts: {
+  root: string;
+  stateDir: string;
+  cfg: Config;
+  servers: Map<string, SlackServer>;
+  ran: Set<string>;
+  all: Signal[];
+  fresh: Signal[];
+  afterHours: Priority | undefined;
+  now: number;
+}): Promise<FollowupsEvaluation> {
+  const { root, stateDir, cfg, servers, ran, all, fresh, afterHours, now } = opts;
+  const failures: string[] = [];
   // Follow-ups close on what this run collected and the PRs they mention. After hours, held items
   // come back in the work-hours summary, which opens and reminds them.
   const ledgerFile = ledgerPath(root);
@@ -421,53 +471,96 @@ async function run(
     listed.map(([, l]) => l),
     now,
   );
+  return {
+    ledgerFile,
+    ledgerBefore,
+    ledger,
+    digesting,
+    lastDigestPath,
+    reminders,
+    listed,
+    still,
+    failures,
+  };
+}
 
+export type DeliveryDecision = {
+  triaged?: Triaged;
+  items: Item[];
+  news: Item[];
+  priority: Priority;
+  runs: Run[];
+  actionNames: string[];
+  commands: Run[];
+  builtins: Run[];
+  loud: Run[];
+  above: boolean;
+  carrier: boolean;
+  plans: NotificationPlan[];
+  carried: Item[];
+  logItems?: NonNullable<RunLog["items"]>;
+};
+
+/** Phase 4 (pure): apply repeat suppression, select actions, and assemble notification plans. */
+export function decideDelivery(opts: {
+  cfg: Config;
+  result: Triage | undefined;
+  fresh: Signal[];
+  sent: Notified;
+  afterHours: Priority | undefined;
+  minPriority: Priority;
+  now: number;
+  reminders: readonly [string, Loop][];
+  listed: readonly [string, Loop][];
+  still: readonly string[];
+}): DeliveryDecision {
+  const { cfg, result, fresh, sent, afterHours, minPriority, now, reminders, listed, still } = opts;
   const triaged = result ? toItems(result, fresh, Object.keys(cfg.categories)) : undefined;
   const items = triaged?.items ?? [];
   // An item already notified at its priority doesn't notify again; one that escalates does.
   const news = items.filter((i) => !repeat(sent, i));
+  const newsSet = new Set(news);
   const priority = news.reduce<Priority>(
     (p, i) => (rank(i.priority) > rank(p) ? i.priority : p),
     "none",
   );
-  if (triaged) {
-    log.priority = priority;
-    log.items = items.map((i) => ({
-      key: itemKey(i),
-      priority: i.priority,
-      category: i.category,
-      reason: i.reason,
-      signals: i.signals.map((s) => s.key),
-      ...(news.includes(i) ? {} : { repeat: true as const }),
-    }));
-    console.log(`\n[${priority}] ${triaged.title}\n${triaged.summary}\n`);
-    for (const i of items)
-      console.log(`- ${i.priority} ${i.category} (${i.signals.length}): ${i.reason}`);
-  }
-  if (still.length) console.log(`\nstill open:\n${still.map((l) => `- ${l}`).join("\n")}`);
+  const logItems = triaged
+    ? items.map((i) => ({
+        key: itemKey(i),
+        priority: i.priority,
+        category: i.category,
+        reason: i.reason,
+        signals: i.signals.map((s) => s.key),
+        ...(newsSet.has(i) ? {} : { repeat: true as const }),
+      }))
+    : undefined;
 
   // After hours, items below the threshold are held for work hours, so their actions wait too.
   // Repeated items still run idempotent built-in actions, but never re-fire command actions.
-  const newsSet = new Set(news);
   const runs = actionRuns(
     cfg.actions,
     items.filter((i) => !afterHours || rank(i.priority) >= rank(afterHours)),
     now,
     (i) => !newsSet.has(i),
   );
-  const names = (rs: typeof runs) => [...new Set(rs.map((r) => r.name))];
-  log.actions = names(runs);
-
+  const names = (rs: readonly Run[]) => [...new Set(rs.map((r) => r.name))];
+  const actionNames = names(runs);
+  const commands = runs.filter((r) => r.action.run);
+  const builtins = runs.filter((r) => r.action.do);
+  const loud = loudRuns(runs);
+  const above = rank(priority) >= rank(minPriority);
   // Reminders ride along on a notification that goes out anyway; alone they go out quietly
   // unless one was high. A command action notifies unless quiet, so a loud one never runs
   // unannounced; built-in actions never do. Below the threshold, the push covers only the
   // items loud actions apply to, since the LLM's headline may say nothing needs attention.
-  let notified = false;
-  let stillFailed = false;
-  const commands = runs.filter((r) => r.action.run);
-  const loud = loudRuns(runs);
-  const above = rank(priority) >= rank(minPriority);
   const carrier = !!triaged && (above || loud.length > 0);
+  const carried = [
+    ...new Set([
+      ...(above ? items.filter((i) => rank(i.priority) >= rank(minPriority)) : []),
+      ...loud.map((r) => r.item),
+    ]),
+  ];
+  let plans: NotificationPlan[] = [];
   if (carrier || still.length) {
     const announced = [...new Set(loud.map((r) => r.item))].map(itemLine);
     const url = carrier
@@ -476,7 +569,7 @@ async function run(
           (s) => s.url,
         )?.url
       : undefined;
-    const plans = assembleNotifications({
+    plans = assembleNotifications({
       ...(carrier
         ? {
             carrier: {
@@ -495,105 +588,357 @@ async function run(
       })),
       stillPriority: reminders[0]?.[1].priority ?? "low",
     });
-    const remindableIds = new Set(reminders.map(([id]) => id));
-    const deliveredStillIds: string[] = [];
-    for (const plan of plans) {
-      const argv = tellArgv(root, cfg.notify, plan.priority, plan.title, plan.body, plan.url);
-      if (dryRun) {
-        console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
-        continue;
-      }
-      const { delivered, detail } = await notify(argv);
-      console.log(`\ntell: ${detail}`);
-      if (!delivered) {
-        if (!notified) {
-          for (const f of failures) console.error(f);
-          console.error("notification not delivered; signals stay unhandled for the next run");
-          return 1;
-        }
-        failures.push(`notify (still open): ${detail}`);
-        stillFailed = true;
-        continue;
-      }
-      notified = log.notified = true;
-      if (plan.carriesTriage) {
-        const carried = [
-          ...(above ? items.filter((i) => rank(i.priority) >= rank(minPriority)) : []),
-          ...loud.map((r) => r.item),
-        ];
-        writeState(notifiedPath, record(sent, carried, now, notifiedFrom));
-      }
-      deliveredStillIds.push(...plan.includedStillIds);
+  }
+  return {
+    ...(triaged ? { triaged } : {}),
+    items,
+    news,
+    priority,
+    runs,
+    actionNames,
+    commands,
+    builtins,
+    loud,
+    above,
+    carrier,
+    plans,
+    carried,
+    ...(logItems ? { logItems } : {}),
+  };
+}
+
+/** Phase 5: deliver notifications, run built-ins & actions, sync todos, and persist state. */
+async function commitPhase(opts: {
+  root: string;
+  stateDir: string;
+  dryRun: boolean;
+  cfg: Config;
+  plan: RunPlan;
+  collected: CollectResult;
+  checked: Map<string, string[]>;
+  followups: FollowupsEvaluation;
+  decision: DeliveryDecision;
+  sent: Notified;
+  notifiedPath: string;
+  httpCache: HttpCache;
+  httpCachePath: string;
+  httpCacheBefore: string;
+  lastWorkPath: string;
+  servers: Map<string, SlackServer>;
+  failures: string[];
+  log: RunLog;
+}): Promise<number> {
+  const {
+    root,
+    stateDir,
+    dryRun,
+    cfg,
+    plan,
+    collected,
+    checked,
+    followups,
+    decision,
+    sent,
+    notifiedPath,
+    httpCache,
+    httpCachePath,
+    httpCacheBefore,
+    lastWorkPath,
+    servers,
+    failures,
+    log,
+  } = opts;
+  let { ledger } = followups;
+  let notified = false;
+  let stillFailed = false;
+  const remindableIds = new Set(followups.reminders.map(([id]) => id));
+  const deliveredStillIds: string[] = [];
+
+  for (const notif of decision.plans) {
+    const argv = tellArgv(root, cfg.notify, notif.priority, notif.title, notif.body, notif.url);
+    if (dryRun) {
+      console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
+      continue;
     }
-    if (!dryRun && deliveredStillIds.length) {
-      // Only reminders delivered in full advance `reminded`; clipped or failed ones stay due.
-      const shown = deliveredStillIds.filter((id) => remindableIds.has(id));
-      ledger = remind(ledger, shown, now, cfg.work_hours, cfg.followups.again);
+    const { delivered, detail } = await notify(argv);
+    console.log(`\ntell: ${detail}`);
+    if (!delivered) {
+      if (!notified) {
+        for (const f of failures) console.error(f);
+        console.error("notification not delivered; signals stay unhandled for the next run");
+        return 1;
+      }
+      failures.push(`notify (still open): ${detail}`);
+      stillFailed = true;
+      continue;
     }
+    notified = log.notified = true;
+    if (notif.carriesTriage) {
+      writeState(notifiedPath, record(sent, decision.carried, plan.now, plan.notifiedFrom));
+    }
+    deliveredStillIds.push(...notif.includedStillIds);
+  }
+  if (!dryRun && deliveredStillIds.length) {
+    // Only reminders delivered in full advance `reminded`; clipped or failed ones stay due.
+    const shown = deliveredStillIds.filter((id) => remindableIds.has(id));
+    ledger = remind(ledger, shown, plan.now, cfg.work_hours, cfg.followups.again);
   }
 
-  if (triaged) {
-    if (!afterHours)
-      ledger = track(ledger, items, fresh, {
-        notified: carrier,
-        minPriority,
-        now,
+  if (decision.triaged) {
+    if (!plan.afterHours)
+      ledger = track(ledger, decision.items, collected.fresh, {
+        notified: decision.carrier,
+        minPriority: plan.minPriority,
+        now: plan.now,
         work: cfg.work_hours,
         first: cfg.followups.first,
-        signals: all,
+        signals: collected.all,
         checked,
         repos: new Set(
           Object.values(cfg.sources.github).flatMap((g) => g.repos.map((r) => r.toLowerCase())),
         ),
       });
-    const built = await runBuiltins(
-      runs.filter((r) => r.action.do),
-      { stateDir, cfg, all, items, ledger, now, dryRun, servers },
-    );
+    const built = await runBuiltins(decision.builtins, {
+      stateDir,
+      cfg,
+      all: collected.all,
+      items: decision.items,
+      ledger,
+      now: plan.now,
+      dryRun,
+      servers,
+    });
     ledger = built.ledger;
     failures.push(...built.failures);
     // Close Slack sessions before command actions, which may run long-lived agents.
     await closeSlack(servers);
     // Saved before commands run, so their agents can dismiss or snooze the loops just opened.
-    if (!dryRun && commands.length) saveFollowups(ledgerFile, ledger);
-    for (const { name, action, item } of commands) {
+    if (!dryRun && decision.commands.length) saveFollowups(followups.ledgerFile, ledger);
+    for (const { name, action, item } of decision.commands) {
       if (dryRun) console.log(`would run action ${name} for: ${item.reason}`);
       else {
         const err = await runAction(root, name, action, item);
         if (err) failures.push(err);
       }
     }
-    if (!dryRun) writeState(cursorsPath, prune(advance(cursors, fresh), minTs, windows));
+    if (!dryRun)
+      writeState(
+        join(stateDir, plan.cursorsFile),
+        prune(advance(plan.cursors, collected.fresh), plan.minTs, plan.windows),
+      );
   }
   await closeSlack(servers);
-  for (const c of changes(ledgerBefore, ledger)) console.log(`follow-up ${c}`);
+  for (const c of changes(followups.ledgerBefore, ledger)) console.log(`follow-up ${c}`);
   const { todo } = cfg.followups;
   if (todo && dryRun) console.log(`would sync follow-ups with ${todo.join(" ")}`);
-  else if (todo) ledger = await syncTodos(root, { ...cfg.followups, todo }, ledger, now);
-  if (!dryRun) saveFollowups(ledgerFile, ledger);
-  log.followups = changes(ledgerBefore, ledger);
-  if (digesting && dryRun) console.log(`would send the follow-up digest (${listed.length})`);
-  else if (digesting && !stillFailed)
-    writeFileSync(lastDigestPath, new Date(now).toISOString(), { mode: 0o600 });
-  if (!dryRun && (!afterHours || hasScheduled)) {
+  else if (todo) ledger = await syncTodos(root, { ...cfg.followups, todo }, ledger, plan.now);
+  if (!dryRun) saveFollowups(followups.ledgerFile, ledger);
+  log.followups = changes(followups.ledgerBefore, ledger);
+  if (followups.digesting && dryRun)
+    console.log(`would send the follow-up digest (${followups.listed.length})`);
+  else if (followups.digesting && !stillFailed)
+    writeFileSync(followups.lastDigestPath, new Date(plan.now).toISOString(), { mode: 0o600 });
+  if (!dryRun && (!plan.afterHours || plan.hasScheduled)) {
     writeState(
-      collectedPath,
+      join(stateDir, plan.collectedFile),
       nextCollected({
-        sources,
-        previous: ownCollected,
-        ran,
-        afterHours: Boolean(afterHours),
-        now,
-        lastWorkFallback: lastWorkRecorded,
+        sources: plan.sources,
+        previous: plan.ownCollected,
+        ran: collected.ran,
+        afterHours: Boolean(plan.afterHours),
+        now: plan.now,
+        ...(plan.lastWorkRecorded !== undefined ? { lastWorkFallback: plan.lastWorkRecorded } : {}),
       }),
     );
-    if (!afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
+    if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
-  if (!dryRun && !afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
+  if (!dryRun && !plan.afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
     writeState(httpCachePath, httpCache);
 
   for (const f of failures) console.error(f);
-  return failures.length > 0 ? 1 : notified ? 0 : NOOP;
+  return exitCode(failures, notified);
+}
+
+async function main(dryRun: boolean): Promise<number> {
+  const root = resolve(import.meta.dir, "..");
+  const log: RunLog = { at: new Date().toISOString() };
+  const servers = new Map<string, SlackServer>();
+  try {
+    log.exit = await run(root, dryRun, log, servers);
+    return log.exit;
+  } catch (e) {
+    log.exit = 1;
+    log.failures = [...(log.failures ?? []), message(e)];
+    throw e;
+  } finally {
+    await closeSlack(servers);
+    if (!dryRun) {
+      const stateDir = join(root, ".state");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      appendRunLog(join(stateDir, "runs.jsonl"), log);
+    }
+  }
+}
+
+/** Closes the run's Slack sessions; a later call finds none left. */
+async function closeSlack(servers: Map<string, SlackServer>): Promise<void> {
+  const open = [...servers.values()];
+  servers.clear();
+  await Promise.all(open.map((s) => s.close().catch(() => {})));
+}
+
+async function run(
+  root: string,
+  dryRun: boolean,
+  log: RunLog,
+  servers: Map<string, SlackServer>,
+): Promise<number> {
+  const cfg: Config = loadConfig(root);
+  if (sourceIds(cfg).length === 0)
+    throw new Error("no sources configured; add one to triage.local.yaml");
+
+  const stateDir = join(root, ".state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const failures: string[] = [];
+  log.failures = failures;
+
+  // Phase 1: Plan / Window
+  const lastWorkPath = join(stateDir, "last-work-run");
+  const lastWorkRecorded = existsSync(lastWorkPath)
+    ? Date.parse(readFileSync(lastWorkPath, "utf8")) || undefined
+    : undefined;
+  const plan = planRun({
+    cfg,
+    now: Date.now(),
+    handled: readState<Cursors>(join(stateDir, "cursors.json")),
+    held: readState<Cursors>(join(stateDir, "after-hours-cursors.json")),
+    workCollected: readState<Collected>(join(stateDir, "collected.json")),
+    afterHoursCollected: readState<Collected>(join(stateDir, "after-hours-collected.json")),
+    ...(lastWorkRecorded !== undefined ? { lastWorkRecorded } : {}),
+  });
+  log.afterHours = plan.afterHours;
+  if (plan.afterHours) console.log(`after hours: holding anything below ${plan.afterHours}`);
+  if (plan.skipped.size) console.log(`not due: ${[...plan.skipped].join(", ")}`);
+
+  // Phase 2: Collect
+  const httpCachePath = join(stateDir, "http-cache.json");
+  const httpCache = readState<HttpCache>(httpCachePath);
+  const httpCacheBefore = JSON.stringify(httpCache);
+  const ctx: CollectCtx = {
+    stateDir,
+    env: process.env,
+    since: plan.since,
+    vips: new Set(Object.keys(cfg.vips)),
+    httpCache,
+  };
+  const sourceFailuresPath = join(stateDir, "source-failures.json");
+  const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
+  const collected = await collectPhase({
+    cfg,
+    plan,
+    ctx,
+    collectors: buildCollectors(cfg, servers),
+    prevSourceFailures,
+  });
+  failures.push(...collected.hardFailures);
+  if (collected.transientWarnings.length) {
+    log.warnings = collected.transientWarnings;
+    for (const w of collected.transientWarnings) console.warn(w);
+  }
+  if (
+    !dryRun &&
+    JSON.stringify(collected.nextSourceFailures) !== JSON.stringify(prevSourceFailures)
+  )
+    writeState(sourceFailuresPath, collected.nextSourceFailures);
+  console.log(`${collected.all.length} unread, ${collected.totalNew} new`);
+  log.sources = collected.sourceCounts;
+  log.new = collected.totalNew;
+  if (collected.truncated > 0) {
+    console.log(
+      `prompt capped: truncated ${collected.truncated} signals (kept ${collected.fresh.length} of ${collected.totalNew})`,
+    );
+  }
+
+  // Phase 3: Evaluate (triage + verify/research, then follow-up evidence & recheck)
+  const notifiedPath = join(stateDir, "notified.json");
+  const sent = readState<Notified>(notifiedPath);
+  const triaged = await evaluateTriage({
+    root,
+    cfg,
+    servers,
+    fresh: collected.fresh,
+    afterHours: plan.afterHours,
+    sent,
+    now: plan.now,
+  });
+  failures.push(...triaged.failures);
+  if (triaged.research.length) log.research = triaged.research;
+  if (collected.fresh.length > 0 && !triaged.result) {
+    for (const f of failures) console.error(f);
+    console.error("triage failed; signals stay unhandled for the next run");
+    return 1;
+  }
+
+  const followups = await evaluateFollowups({
+    root,
+    stateDir,
+    cfg,
+    servers,
+    ran: collected.ran,
+    all: collected.all,
+    fresh: collected.fresh,
+    afterHours: plan.afterHours,
+    now: plan.now,
+  });
+  failures.push(...followups.failures);
+
+  // Phase 4: Decide Delivery
+  const decision = decideDelivery({
+    cfg,
+    result: triaged.result,
+    fresh: collected.fresh,
+    sent,
+    afterHours: plan.afterHours,
+    minPriority: plan.minPriority,
+    now: plan.now,
+    reminders: followups.reminders,
+    listed: followups.listed,
+    still: followups.still,
+  });
+  if (decision.triaged) {
+    log.priority = decision.priority;
+    log.items = decision.logItems;
+    console.log(
+      `\n[${decision.priority}] ${decision.triaged.title}\n${decision.triaged.summary}\n`,
+    );
+    for (const i of decision.items)
+      console.log(`- ${i.priority} ${i.category} (${i.signals.length}): ${i.reason}`);
+  }
+  if (followups.still.length)
+    console.log(`\nstill open:\n${followups.still.map((l) => `- ${l}`).join("\n")}`);
+  log.actions = decision.actionNames;
+
+  // Phase 5: Commit
+  return commitPhase({
+    root,
+    stateDir,
+    dryRun,
+    cfg,
+    plan,
+    collected,
+    checked: triaged.checked,
+    followups,
+    decision,
+    sent,
+    notifiedPath,
+    httpCache,
+    httpCachePath,
+    httpCacheBefore,
+    lastWorkPath,
+    servers,
+    failures,
+    log,
+  });
 }
 
 if (import.meta.main) {
