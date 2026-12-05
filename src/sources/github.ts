@@ -1,5 +1,6 @@
 import type { GithubSource } from "../config";
 import type { CollectCtx, Signal } from "../signal";
+import type { Resolver } from "../verify";
 
 type Pr = {
   number: number;
@@ -230,6 +231,29 @@ export async function prState(
   const out = await gh(["pr", "view", String(n), "--repo", repo, "--json", fields], env);
   return prStateToSignal(name, repo, JSON.parse(out) as PrState);
 }
+
+/** A PR in a configured repo, asked for as "owner/repo#N". */
+export const resolvePr: Resolver = (want, item, cfg) => {
+  const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(want);
+  if (!m) return [];
+  const scope = Object.entries(cfg.sources.github)
+    .flatMap(([source, s]) =>
+      s.repos
+        .filter((r) => r.toLowerCase() === m[1]!.toLowerCase())
+        .map((repo) => ({ source, repo })),
+    )
+    .at(-1);
+  if (!scope) return [];
+  const n = Number(m[2]);
+  return [
+    {
+      for: item.ids[0]!,
+      label: `${scope.repo}#${n}`,
+      pr: `github:${scope.repo.toLowerCase()}#${n}`,
+      fetch: async ({ env }) => [await prState(scope.source, scope.repo, n, env)],
+    },
+  ];
+};
 
 const FAILED = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR"]);
 

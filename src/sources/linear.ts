@@ -1,5 +1,6 @@
 import { credentials, fetchJson } from "../http";
 import type { CollectCtx, Signal } from "../signal";
+import type { Resolver } from "../verify";
 
 /** Inbox categories that are a direct ask. Status changes, subscriptions, reactions, PR
  * reviews, and the rest are dropped before triage. */
@@ -159,3 +160,13 @@ export async function issueState(
     url: issue.url,
   };
 }
+
+/** An issue asked for as "ABC-123", which names no workspace, so each configured one is tried. */
+export const resolveIssue: Resolver = (want, item, cfg) =>
+  /^[A-Z][A-Z0-9]*-\d+$/.test(want)
+    ? Object.keys(cfg.sources.linear).map((name) => ({
+        for: item.ids[0]!,
+        label: want,
+        fetch: async ({ env }) => [await issueState(name, want, env)],
+      }))
+    : [];

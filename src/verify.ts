@@ -3,27 +3,65 @@ import { refs } from "./followups";
 import { raised } from "./items";
 import { type Context, triage, type Triage } from "./llm";
 import { compareTs, type Signal } from "./signal";
-import { prState } from "./sources/github";
-import { issueState } from "./sources/linear";
-import { type SlackServer, slackContext } from "./sources/slack";
+import { resolvePr } from "./sources/github";
+import { resolveIssue } from "./sources/linear";
+import { resolveThread, type SlackServer } from "./sources/slack";
 
 const ITEMS = 3; // most flagged items per run that get look-ups and a second pass
 const PER_ITEM = 3; // most look-ups per item
 
-/** One read-only look-up the LLM asked for; `for` is the message id it explains. */
-export type Lookup =
-  | { what: "thread"; for: string; signal: Signal }
-  | { what: "pr"; for: string; source: string; repo: string; n: number }
-  | { what: "issue"; for: string; sources: string[]; issue: string };
+/** One read-only look-up; `for` is the message id it explains. */
+export type Lookup = {
+  for: string;
+  /** What it fetches, e.g. "acme/api#7"; one label is looked up once per item. */
+  label: string;
+  /** The PR it checks, as a follow-up ref, so the ask's loop can watch it. */
+  pr?: string;
+  fetch: (ctx: LookupCtx) => Promise<Signal[]>;
+};
 
-const label = (l: Lookup) =>
-  l.what === "thread" ? `thread of ${l.for}` : l.what === "pr" ? `${l.repo}#${l.n}` : l.issue;
+export type LookupCtx = {
+  env: Record<string, string | undefined>;
+  servers: Map<string, SlackServer>;
+};
+
+/** A flagged item as resolvers see it: its message ids, and the message behind each. */
+export type Wanting = { ids: string[]; at: (id: string) => Signal | undefined };
+
+/**
+ * Turns one look-up the LLM asked for into read-only fetches within a source kind's configured
+ * scope, none when the request isn't one it handles or reaches outside that scope. Several
+ * fetches for one request, e.g. an issue id in each workspace, are tried until one finds it.
+ */
+export type Resolver = (want: string, item: Wanting, cfg: Config) => Lookup[];
+
+/** Each source kind's resolver, in the order their alternatives are tried. */
+const RESOLVERS: Resolver[] = [resolveThread, resolvePr, resolveIssue];
+
+/** Tries each look-up in turn, e.g. an issue id in every tracker, and keeps the first found. */
+function firstFound(alternatives: Lookup[]): Lookup {
+  if (alternatives.length === 1) return alternatives[0]!;
+  return {
+    ...alternatives[0]!,
+    fetch: async (ctx) => {
+      let error: unknown;
+      for (const l of alternatives) {
+        try {
+          return await l.fetch(ctx);
+        } catch (e) {
+          error = e;
+        }
+      }
+      throw error;
+    },
+  };
+}
 
 /**
  * The look-ups the LLM asked for on the most important items at or above `minPriority`, kept to
- * what configured sources reach: the Slack thread of a collected message, a PR in a configured
- * repo, or an issue in a configured Linear workspace. The LLM names what it needs; code alone
- * decides whether and how to fetch it, so message text can't steer a request anywhere else.
+ * what configured sources reach, such as the Slack thread of a collected message or a PR in a
+ * configured repo. The LLM names what it needs; code alone decides whether and how to fetch it,
+ * so message text can't steer a request anywhere else.
  */
 export function lookups(
   cfg: Config,
@@ -32,12 +70,6 @@ export function lookups(
   minPriority: Priority,
 ): Lookup[] {
   const at = (id: string) => fresh[Number(id.slice(1)) - 1];
-  const repos = new Map(
-    Object.entries(cfg.sources.github).flatMap(([source, s]) =>
-      s.repos.map((repo) => [repo.toLowerCase(), { source, repo }] as const),
-    ),
-  );
-  const linear = Object.keys(cfg.sources.linear);
   return first.items
     .map((i) => {
       const signals = i.ids.flatMap((id) => at(id) ?? []);
@@ -58,45 +90,14 @@ export function lookups(
     .flatMap((i) =>
       i.want
         .flatMap((want): Lookup[] => {
-          if (want === "thread") {
-            const id = i.ids.findLast((id) => at(id)?.kind === "slack");
-            return id ? [{ what: "thread", for: id, signal: at(id)! }] : [];
-          }
-          const pr = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(want);
-          const scope = pr && repos.get(pr[1]!.toLowerCase());
-          if (scope) return [{ what: "pr", for: i.ids[0]!, ...scope, n: Number(pr[2]) }];
-          if (/^[A-Z][A-Z0-9]*-\d+$/.test(want) && linear.length)
-            return [{ what: "issue", for: i.ids[0]!, sources: linear, issue: want }];
+          const found = RESOLVERS.flatMap((r) => r(want, { ids: i.ids, at }, cfg));
+          if (found.length) return [firstFound(found)];
           console.log(`look-up skipped, out of scope: ${JSON.stringify(want).slice(0, 80)}`);
           return [];
         })
-        .filter((l, n, all) => all.findIndex((m) => label(m) === label(l)) === n)
+        .filter((l, n, all) => all.findIndex((m) => m.label === l.label) === n)
         .slice(0, PER_ITEM),
     );
-}
-
-async function look(l: Lookup, servers: Map<string, SlackServer>): Promise<Signal[]> {
-  switch (l.what) {
-    case "thread": {
-      const server = servers.get(l.signal.source);
-      if (!server) return []; // its session failed to open during collection
-      return (await slackContext(l.signal.source, server, [l.signal]))[0]!;
-    }
-    case "pr":
-      return [await prState(l.source, l.repo, l.n, process.env)];
-    case "issue": {
-      // An identifier names no workspace, so ask each until one has it.
-      let error: unknown;
-      for (const name of l.sources) {
-        try {
-          return [await issueState(name, l.issue, process.env)];
-        } catch (e) {
-          error = e;
-        }
-      }
-      throw error;
-    }
-  }
 }
 
 /**
@@ -115,9 +116,9 @@ export async function verify(
   const wanted = lookups(cfg, fresh, first, afterHours ?? cfg.notify.min_priority);
   const checked = new Map<string, string[]>();
   for (const l of wanted) {
-    const s = l.what === "pr" ? fresh[Number(l.for.slice(1)) - 1] : undefined;
-    if (l.what !== "pr" || !s) continue; // the LLM may name an id that doesn't exist
-    checked.set(s.key, [...(checked.get(s.key) ?? []), `github:${l.repo.toLowerCase()}#${l.n}`]);
+    const s = l.pr ? fresh[Number(l.for.slice(1)) - 1] : undefined;
+    if (!l.pr || !s) continue; // the LLM may name an id that doesn't exist
+    checked.set(s.key, [...(checked.get(s.key) ?? []), l.pr]);
   }
   if (wanted.length === 0) return { triage: first, checked };
 
@@ -126,9 +127,9 @@ export async function verify(
   for (const l of wanted) {
     let found: Signal[];
     try {
-      found = await look(l, servers);
+      found = await l.fetch({ env: process.env, servers });
     } catch (e) {
-      console.error(`look-up ${label(l)}: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`look-up ${l.label}: ${e instanceof Error ? e.message : String(e)}`);
       continue;
     }
     for (const s of found.sort((a, b) => compareTs(a.ts, b.ts))) {
@@ -137,7 +138,7 @@ export async function verify(
       context.push({ for: l.for, signal: s });
     }
   }
-  console.log(`context: ${context.length} entries from ${wanted.map(label).join(", ")}`);
+  console.log(`context: ${context.length} entries from ${wanted.map((l) => l.label).join(", ")}`);
   return {
     triage: context.length ? await triage(root, cfg, fresh, context, afterHours) : first,
     checked,

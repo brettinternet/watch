@@ -5,6 +5,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { SlackSource } from "../config";
 import { parseCsv } from "../csv";
 import type { CollectCtx, Signal } from "../signal";
+import type { Resolver } from "../verify";
 
 const TIMEOUT_MS = 5 * 60_000; // first sync of a large workspace's user/channel cache is slow
 
@@ -317,6 +318,25 @@ async function threadReplies(
   );
   return [...mentioned, ...inMine].map((s) => ({ ...s, stream: THREAD_STREAM }));
 }
+
+/** The thread of the item's last Slack message, asked for as "thread". */
+export const resolveThread: Resolver = (want, item) => {
+  const id =
+    want === "thread" ? item.ids.findLast((id) => item.at(id)?.kind === "slack") : undefined;
+  const signal = id && item.at(id);
+  if (!id || !signal) return [];
+  return [
+    {
+      for: id,
+      label: `thread of ${id}`,
+      fetch: async ({ servers }) => {
+        const server = servers.get(signal.source);
+        if (!server) return []; // its session failed to open during collection
+        return (await slackContext(signal.source, server, [signal]))[0]!;
+      },
+    },
+  ];
+};
 
 /** Each signal's thread plus the channel's recent messages, so triage can understand it. */
 export async function slackContext(

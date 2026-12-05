@@ -52,10 +52,12 @@ test("look-ups stay within configured sources and the items worth a second pass"
     ],
   };
 
-  expect(lookups(cfg, fresh, first, "normal")).toEqual([
-    { what: "thread", for: "m1", signal: fresh[0]! },
-    { what: "pr", for: "m1", source: "work", repo: "Acme/API", n: 7 },
-    { what: "issue", for: "m1", sources: ["acme"], issue: "ENG-4" },
-    { what: "pr", for: "m3", source: "work", repo: "Acme/API", n: 9 },
+  expect(
+    lookups(cfg, fresh, first, "normal").map(({ for: id, label, pr }) => ({ id, label, pr })),
+  ).toEqual([
+    { id: "m1", label: "thread of m1", pr: undefined },
+    { id: "m1", label: "Acme/API#7", pr: "github:acme/api#7" },
+    { id: "m1", label: "ENG-4", pr: undefined },
+    { id: "m3", label: "Acme/API#9", pr: "github:acme/api#9" },
   ]);
 });
