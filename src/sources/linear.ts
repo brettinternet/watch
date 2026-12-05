@@ -125,7 +125,18 @@ export function notificationsToSignals(name: string, nodes: Notification[], now:
   });
 }
 
-type Issue = {
+type IssueComment = {
+  id: string;
+  body: string;
+  createdAt: string;
+  url: string;
+  user: { id: string; name: string } | null;
+  botActor: object | null;
+  externalUser: object | null;
+  syncedWith: object[] | null;
+};
+
+export type Issue = {
   identifier: string;
   title: string;
   url: string;
@@ -134,31 +145,68 @@ type Issue = {
   state: { name: string };
   assignee: { name: string } | null;
   creator: { name: string } | null;
+  comments?: { nodes: IssueComment[] };
 };
 
-/** A Linear issue's current state as one line for triage context, looked up on the LLM's request. */
-export async function issueState(
-  name: string,
-  id: string,
-  env: CollectCtx["env"],
-): Promise<Signal> {
-  const { issue } = await linearQuery<{ issue: Issue }>(
-    linearKey(name, env),
-    `query ($id: String!) { issue(id: $id) { identifier title url updatedAt priorityLabel state { name } assignee { name } creator { name } } }`,
-    { id },
-  );
-  const ms = Date.parse(issue.updatedAt);
-  return {
+const COMMENTS = 3; // latest comments looked up with an issue
+
+const ISSUE_QUERY = `query ($id: String!) {
+  viewer { id }
+  issue(id: $id) {
+    identifier title url updatedAt priorityLabel
+    state { name }
+    assignee { name }
+    creator { name }
+    comments(first: 10, orderBy: createdAt) {
+      nodes { id body createdAt url user { id name } botActor { id } externalUser { id } syncedWith { service } }
+    }
+  }
+}`;
+
+export function issueStateToSignals(name: string, viewerId: string, issue: Issue): Signal[] {
+  const state: Signal = {
     key: `${name}:${issue.identifier}:state`,
     source: name,
     kind: "linear",
     channel: issue.identifier,
-    ts: (ms / 1000).toFixed(3),
+    ts: (Date.parse(issue.updatedAt) / 1000).toFixed(3),
     time: issue.updatedAt,
     author: issue.creator?.name ?? "unknown",
     text: `${issue.identifier} "${issue.title}": ${issue.state.name} · ${issue.assignee ? `assigned to ${issue.assignee.name}` : "unassigned"} · ${issue.priorityLabel} priority — ${issue.url}`,
     url: issue.url,
   };
+  // People's comments only; bots, external users, and synced mirrors add noise, not context.
+  const comments = (issue.comments?.nodes ?? [])
+    .filter((c) => c.user && !c.botActor && !c.externalUser && !c.syncedWith?.length)
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+    .slice(-COMMENTS)
+    .map((c): Signal => ({
+      key: `${name}:${issue.identifier}:c${c.id}`,
+      source: name,
+      kind: "linear",
+      channel: issue.identifier,
+      ts: (Date.parse(c.createdAt) / 1000).toFixed(3),
+      time: c.createdAt,
+      author: c.user!.name,
+      ...(viewerId && c.user!.id === viewerId ? { fromMe: true as const } : {}),
+      text: `comment: ${issue.title} — ${c.body}`,
+      url: c.url,
+    }));
+  return [state, ...comments];
+}
+
+/** A Linear issue's current state and latest comments for triage context, looked up on the LLM's request. */
+export async function issueState(
+  name: string,
+  id: string,
+  env: CollectCtx["env"],
+): Promise<Signal[]> {
+  const { viewer, issue } = await linearQuery<{ viewer: { id: string }; issue: Issue }>(
+    linearKey(name, env),
+    ISSUE_QUERY,
+    { id },
+  );
+  return issueStateToSignals(name, viewer.id, issue);
 }
 
 /** An issue asked for as "ABC-123", which names no workspace, so each configured one is tried. */
@@ -167,6 +215,6 @@ export const resolveIssue: Resolver = (want, item, cfg) =>
     ? Object.keys(cfg.sources.linear).map((name) => ({
         for: item.ids[0]!,
         label: want,
-        fetch: async ({ env }) => [await issueState(name, want, env)],
+        fetch: ({ env }) => issueState(name, want, env),
       }))
     : [];
