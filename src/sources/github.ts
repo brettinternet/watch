@@ -6,8 +6,38 @@ type Pr = {
   number: number;
   title: string;
   url: string;
-  mergedAt: string;
+  mergedAt: string | null;
   author: { login?: string } | null;
+};
+
+type BatchNode<T> = Partial<T> & { repository?: { nameWithOwner?: string } };
+
+type GraphqlReadyPr = {
+  number: number;
+  title: string;
+  url: string;
+  createdAt: string;
+  author: { login?: string } | null;
+  mergeStateStatus: string;
+  latestReviews: { nodes: { state: string; submittedAt: string | null }[] };
+  commits: {
+    nodes: {
+      commit: {
+        statusCheckRollup: {
+          contexts: { nodes: { completedAt?: string | null; startedAt?: string | null }[] };
+        } | null;
+      };
+    }[];
+  };
+};
+
+type CollectResponse = {
+  data: {
+    viewer?: { login: string };
+    merged?: { nodes: BatchNode<Pr>[] };
+    ready?: { nodes: BatchNode<GraphqlReadyPr>[] };
+    review?: { nodes: BatchNode<ReviewPr>[] };
+  };
 };
 
 export type OpenPr = {
@@ -33,75 +63,194 @@ export type ReviewPr = {
   };
 };
 
-const REVIEWS = `query ($q: String!) {
-  viewer { login }
-  search(query: $q, type: ISSUE, first: 50) {
+const MERGED_FIELD = `merged: search(query: $mergedQ, type: ISSUE, first: 100) {
+    nodes {
+      ... on PullRequest {
+        number title url mergedAt
+        author { login }
+        repository { nameWithOwner }
+      }
+    }
+  }`;
+
+const READY_FIELD = `ready: search(query: $readyQ, type: ISSUE, first: 100) {
+    nodes {
+      ... on PullRequest {
+        number title url createdAt mergeStateStatus
+        author { login }
+        repository { nameWithOwner }
+        latestReviews(first: 100) { nodes { state submittedAt } }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                contexts(last: 100) {
+                  nodes {
+                    ... on CheckRun { completedAt startedAt }
+                    ... on StatusContext { startedAt: createdAt }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }`;
+
+const REVIEW_FIELD = `review: search(query: $reviewQ, type: ISSUE, first: 100) {
     nodes {
       ... on PullRequest {
         number title url createdAt isDraft
         author { login }
+        repository { nameWithOwner }
         timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT]) {
           nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } }
         }
       }
     }
+  }`;
+
+/** Splits `repos` into batches whose `repo:` search clause stays within `maxChars`. */
+export function repoBatches(repos: string[], maxChars = 160): string[][] {
+  const batches: string[][] = [];
+  let cur: string[] = [];
+  let len = 0;
+  for (const repo of repos) {
+    const tokenLen = `repo:${repo}`.length;
+    const add = tokenLen + (cur.length ? 1 : 0);
+    if (cur.length && len + add > maxChars) {
+      batches.push(cur);
+      cur = [repo];
+      len = tokenLen;
+    } else {
+      cur.push(repo);
+      len += add;
+    }
   }
-}`;
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+const toOpenPr = (p: GraphqlReadyPr): OpenPr => ({
+  number: p.number,
+  title: p.title,
+  url: p.url,
+  createdAt: p.createdAt,
+  author: p.author,
+  mergeStateStatus: p.mergeStateStatus,
+  latestReviews: p.latestReviews.nodes.map((r) => ({
+    state: r.state,
+    submittedAt: r.submittedAt ?? "",
+  })),
+  statusCheckRollup: (p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(
+    (c) => ({
+      ...(c.completedAt ? { completedAt: c.completedAt } : {}),
+      ...(c.startedAt ? { startedAt: c.startedAt } : {}),
+    }),
+  ),
+});
 
 /**
  * Merged and/or ready-to-merge PRs matching `author`, and open PRs requesting my review, across
- * the configured repos, via `gh`.
+ * the configured repos, via batched aliased GraphQL queries.
  */
 export async function collectGithub(
   name: string,
   source: GithubSource,
   ctx: CollectCtx,
+  run: typeof gh = gh,
 ): Promise<Signal[]> {
+  const hasMerged = source.events.includes("merged");
+  const hasReady = source.events.includes("ready");
+  const hasReview = source.events.includes("review");
+  if (!source.repos.length || (!hasMerged && !hasReady && !hasReview)) return [];
+
   const since = ctx.since.slice(0, 10); // gh search takes a date: merged:>=YYYY-MM-DD
-  const signals: Signal[] = [];
-  for (const repo of source.repos) {
-    if (source.events.includes("merged")) {
-      const search = `author:${source.author} merged:>=${since}`;
-      const out = await gh(
-        ["pr", "list", "--repo", repo, "--state", "merged", "--search", search, "--limit", "50", "--json", "number,title,url,mergedAt,author"],
-        ctx.env,
-      ); // prettier-ignore
-      signals.push(...prsToSignals(name, repo, JSON.parse(out) as Pr[]));
-    }
-    if (source.events.includes("ready")) {
-      const out = await gh(
-        ["pr", "list", "--repo", repo, "--state", "open", "--author", source.author, "--limit", "50", "--json", "number,title,url,createdAt,author,mergeStateStatus,latestReviews,statusCheckRollup"],
-        ctx.env,
-      ); // prettier-ignore
-      signals.push(...readyPrsToSignals(name, repo, JSON.parse(out) as OpenPr[]));
-    }
-    if (source.events.includes("review")) {
-      const q = `repo:${repo} is:pr is:open user-review-requested:@me`;
-      const out = await gh(["api", "graphql", "-f", `query=${REVIEWS}`, "-f", `q=${q}`], ctx.env);
-      const { viewer, search } = (
-        JSON.parse(out) as { data: { viewer: { login: string }; search: { nodes: ReviewPr[] } } }
-      ).data;
-      signals.push(...reviewPrsToSignals(name, repo, viewer.login, search.nodes));
-    }
-  }
-  return signals;
+  const suffixes = [
+    ...(hasMerged ? [` is:pr is:merged author:${source.author} merged:>=${since}`] : []),
+    ...(hasReady ? [` is:pr is:open author:${source.author}`] : []),
+    ...(hasReview ? [" is:pr is:open user-review-requested:@me"] : []),
+  ];
+  const maxClause = Math.max(40, 240 - Math.max(...suffixes.map((s) => s.length)));
+  const vars = [
+    ...(hasMerged ? ["$mergedQ: String!"] : []),
+    ...(hasReady ? ["$readyQ: String!"] : []),
+    ...(hasReview ? ["$reviewQ: String!"] : []),
+  ];
+  const query = `query (${vars.join(", ")}) {\n${[
+    ...(hasReview ? ["  viewer { login }"] : []),
+    ...(hasMerged ? [`  ${MERGED_FIELD}`] : []),
+    ...(hasReady ? [`  ${READY_FIELD}`] : []),
+    ...(hasReview ? [`  ${REVIEW_FIELD}`] : []),
+  ].join("\n")}\n}`;
+
+  const canonicalRepo = new Map(source.repos.map((r) => [r.toLowerCase(), r]));
+  const repoOf = (p: { repository?: { nameWithOwner?: string } }) => {
+    const n = p.repository?.nameWithOwner;
+    return n ? (canonicalRepo.get(n.toLowerCase()) ?? n) : undefined;
+  };
+
+  const perBatch = await Promise.all(
+    repoBatches(source.repos, maxClause).map(async (batch) => {
+      const clause = batch.map((r) => `repo:${r}`).join(" ");
+      const args = [
+        "api",
+        "graphql",
+        "-f",
+        `query=${query}`,
+        ...(hasMerged
+          ? ["-f", `mergedQ=${clause} is:pr is:merged author:${source.author} merged:>=${since}`]
+          : []),
+        ...(hasReady ? ["-f", `readyQ=${clause} is:pr is:open author:${source.author}`] : []),
+        ...(hasReview ? ["-f", `reviewQ=${clause} is:pr is:open user-review-requested:@me`] : []),
+      ];
+      const { data } = JSON.parse(await run(args, ctx.env)) as CollectResponse;
+      const signals: Signal[] = [];
+      for (const p of data.merged?.nodes ?? []) {
+        const repo = repoOf(p);
+        if (p.number && repo) signals.push(...prsToSignals(name, repo, [p as Pr]));
+      }
+      for (const p of data.ready?.nodes ?? []) {
+        const repo = repoOf(p);
+        if (p.number && repo)
+          signals.push(...readyPrsToSignals(name, repo, [toOpenPr(p as GraphqlReadyPr)]));
+      }
+      if (hasReview && data.viewer?.login) {
+        for (const p of data.review?.nodes ?? []) {
+          const repo = repoOf(p);
+          if (p.number && repo)
+            signals.push(...reviewPrsToSignals(name, repo, data.viewer.login, [p as ReviewPr]));
+        }
+      }
+      return signals;
+    }),
+  );
+  return perBatch.flat();
 }
 
 /** Runs `gh` and returns its stdout; a nonzero exit throws with the end of stderr. */
-export async function gh(args: string[], env: CollectCtx["env"]): Promise<string> {
+export async function gh(
+  args: string[],
+  env: CollectCtx["env"],
+  opts?: { allowPartial?: boolean },
+): Promise<string> {
   const proc = Bun.spawn(["gh", ...args], { env, stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  if (code !== 0) throw new Error(`gh ${args.slice(0, 2).join(" ")}: ${err.trim().slice(-300)}`);
+  if (code !== 0) {
+    if (opts?.allowPartial && out.trim().startsWith("{")) return out;
+    throw new Error(`gh ${args.slice(0, 2).join(" ")}: ${err.trim().slice(-300)}`);
+  }
   return out;
 }
 
 export function prsToSignals(name: string, repo: string, prs: Pr[]): Signal[] {
   return prs
-    .filter((p) => p.mergedAt)
+    .filter((p): p is Pr & { mergedAt: string } => Boolean(p.mergedAt))
     .map((p) => ({
       key: `${name}:${repo}:#${p.number}`,
       source: name,

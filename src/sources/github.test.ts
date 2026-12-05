@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import {
+  collectGithub,
   type OpenPr,
   prStateToSignals,
   prsToSignals,
   readyPrsToSignals,
+  repoBatches,
   type ReviewPr,
   reviewPrsToSignals,
 } from "./github";
@@ -148,5 +150,107 @@ test("a looked-up PR names failing checks and marks my latest discussion", () =>
     ["pat", "comment on PR #7: old", undefined],
     ["sam", "review (changes requested) on PR #7: needs a test", undefined],
     ["me", "comment on PR #7: fixed in abc", true],
+  ]);
+});
+
+test("collectGithub batches repos and events into one GraphQL call and chunks long repo lists", async () => {
+  expect(repoBatches(["acme/a", "acme/b", "acme/c"], 25)).toEqual([
+    ["acme/a", "acme/b"],
+    ["acme/c"],
+  ]);
+
+  const calls: string[][] = [];
+  const run = async (args: string[]) => {
+    calls.push(args);
+    return JSON.stringify({
+      data: {
+        viewer: { login: "me" },
+        merged: {
+          nodes: [
+            {
+              number: 10,
+              title: "Ship fix",
+              url: "https://github.com/acme/api/pull/10",
+              mergedAt: "2026-11-19T12:00:00Z",
+              author: { login: "me" },
+              repository: { nameWithOwner: "acme/api" },
+            },
+          ],
+        },
+        ready: {
+          nodes: [
+            {
+              number: 11,
+              title: "Ready PR",
+              url: "https://github.com/acme/web/pull/11",
+              createdAt: "2026-11-18T09:00:00Z",
+              author: { login: "me" },
+              mergeStateStatus: "CLEAN",
+              repository: { nameWithOwner: "acme/web" },
+              latestReviews: {
+                nodes: [{ state: "APPROVED", submittedAt: "2026-11-19T10:00:00Z" }],
+              },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          nodes: [
+                            { completedAt: "2026-11-19T11:00:00Z" },
+                            { startedAt: "2026-11-19T11:30:00Z" },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        review: {
+          nodes: [
+            {
+              number: 12,
+              title: "Please review",
+              url: "https://github.com/acme/api/pull/12",
+              createdAt: "2026-11-10T09:00:00Z",
+              isDraft: false,
+              author: { login: "pat" },
+              repository: { nameWithOwner: "acme/api" },
+              timelineItems: {
+                nodes: [{ createdAt: "2026-11-19T14:00:00Z", requestedReviewer: { login: "me" } }],
+              },
+            },
+          ],
+        },
+      },
+    });
+  };
+
+  const signals = await collectGithub(
+    "work",
+    {
+      repos: ["Acme/Api", "acme/web"],
+      author: "@me",
+      events: ["merged", "ready", "review"],
+    },
+    { since: "2026-11-18T00:00:00Z", env: {}, stateDir: "/tmp", vips: new Set() },
+    run,
+  );
+
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain(
+    "mergedQ=repo:Acme/Api repo:acme/web is:pr is:merged author:@me merged:>=2026-11-18",
+  );
+  expect(calls[0]).toContain("readyQ=repo:Acme/Api repo:acme/web is:pr is:open author:@me");
+  expect(calls[0]).toContain(
+    "reviewQ=repo:Acme/Api repo:acme/web is:pr is:open user-review-requested:@me",
+  );
+  expect(signals.map((s) => [s.channel, s.key, s.time])).toEqual([
+    ["Acme/Api", "work:Acme/Api:#10", "2026-11-19T12:00:00Z"],
+    ["acme/web", "work:acme/web:#11:ready:1795087800000", "2026-11-19T11:30:00.000Z"],
+    ["Acme/Api", "work:Acme/Api:#12:review:1795096800000", "2026-11-19T14:00:00.000Z"],
   ]);
 });

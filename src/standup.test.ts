@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import type { Config } from "./config";
-import { consolidate, type Line, prLines, type StandupPr, standupWindow } from "./standup";
+import {
+  consolidate,
+  githubPrs,
+  type Line,
+  prLines,
+  type StandupPr,
+  standupWindow,
+} from "./standup";
 
 test("standupWindow reaches back past weekends and days off to the previous work day", () => {
   const work: NonNullable<Config["work_hours"]> = {
@@ -100,4 +107,55 @@ test("standup lists my PRs and reviews once and folds each ticket into the PR na
       "PLT-8 Eight (In Progress)",
     ],
   });
+});
+
+test("githubPrs batches repos and searches into one aliased GraphQL call and deduplicates by URL", async () => {
+  const calls: string[][] = [];
+  const pr = (n: number, repo: string): StandupPr => ({
+    number: n,
+    title: `PR ${n}`,
+    url: `https://github.com/acme/${repo}/pull/${n}`,
+    headRefName: `branch-${n}`,
+    createdAt: "2026-11-30T10:00:00Z",
+    updatedAt: "2026-11-30T12:00:00Z",
+    mergedAt: null,
+    state: "OPEN",
+    isDraft: false,
+    reviewDecision: "REVIEW_REQUIRED",
+    mergeStateStatus: "BLOCKED",
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+    repository: { name: repo },
+    author: { login: "me" },
+    reviews: { nodes: [] },
+  });
+  const shared = pr(1, "api");
+  const reviewed = pr(2, "web");
+  const run = async (args: string[]) => {
+    calls.push(args);
+    return JSON.stringify({
+      data: {
+        viewer: { login: "me" },
+        authored: { nodes: [shared] },
+        reviewed: { nodes: [reviewed] },
+        open: { nodes: [shared] },
+      },
+    });
+  };
+  const result = await githubPrs(
+    ["acme/api", "acme/web"],
+    new Date("2026-11-30T07:00:00Z"),
+    ["opened", "merged", "reviewed", "open"],
+    {},
+    run,
+  );
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain(
+    "authored=repo:acme/api repo:acme/web is:pr author:@me updated:>=2026-11-30T07:00:00+00:00",
+  );
+  expect(calls[0]).toContain(
+    "reviewed=repo:acme/api repo:acme/web is:pr reviewed-by:@me updated:>=2026-11-30T07:00:00+00:00",
+  );
+  expect(calls[0]).toContain("open=repo:acme/api repo:acme/web is:pr author:@me is:open");
+  expect(result.me).toBe("me");
+  expect(result.prs.map((p) => p.url)).toEqual([shared.url, reviewed.url]);
 });

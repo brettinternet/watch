@@ -19,7 +19,14 @@ type Owners = {
 
 const TTL_MS = 864e5;
 const PATTERNS = 15; // most patterns listed per repo
+const REPO_BATCH = 20;
 const CODEOWNERS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]; // GitHub's lookup order
+
+type RepoFiles = Record<string, { text?: string } | null> | null;
+type OwnersGraphql = {
+  data?: ({ viewer?: { login?: string } } & Record<string, unknown>) | null;
+  errors?: { message?: string }[];
+};
 
 const ownersPath = (root: string) => join(root, ".state", "owners.json");
 
@@ -31,12 +38,57 @@ export function ownedPatterns(codeowners: string, mine: Set<string>): string[] {
   });
 }
 
+async function fetchCodeownersBatch(
+  repos: string[],
+  env: Record<string, string | undefined>,
+  run: typeof gh,
+): Promise<{ login: string; files: Map<string, string> }> {
+  const parsed = repos.flatMap((repo) => {
+    const [owner, name] = repo.split("/");
+    return owner && name ? [{ repo, owner, name }] : [];
+  });
+  const vars = parsed.flatMap((_, i) => [`$o${i}: String!`, `$n${i}: String!`]);
+  const fileFields = CODEOWNERS.map(
+    (file, j) => `    f${j}: object(expression: "HEAD:${file}") { ... on Blob { text } }`,
+  ).join("\n");
+  const repoFields = parsed
+    .map((_, i) => `  r${i}: repository(owner: $o${i}, name: $n${i}) {\n${fileFields}\n  }`)
+    .join("\n");
+  const header = vars.length ? `query (${vars.join(", ")})` : "query";
+  const query = `${header} {\n  viewer { login }\n${repoFields}\n}`;
+  const args = [
+    "api",
+    "graphql",
+    "-f",
+    `query=${query}`,
+    ...parsed.flatMap(({ owner, name }, i) => ["-f", `o${i}=${owner}`, "-f", `n${i}=${name}`]),
+  ];
+  const res = JSON.parse(await run(args, env, { allowPartial: true })) as OwnersGraphql;
+  const login = res.data?.viewer?.login;
+  if (!login)
+    throw new Error(`gh api graphql: ${res.errors?.[0]?.message ?? "missing viewer login"}`);
+  const files = new Map<string, string>();
+  parsed.forEach(({ repo }, i) => {
+    const node = res.data?.[`r${i}`] as RepoFiles | undefined;
+    if (!node) return;
+    for (let j = 0; j < CODEOWNERS.length; j++) {
+      const text = node[`f${j}`]?.text;
+      if (typeof text === "string") {
+        files.set(repo, text);
+        break;
+      }
+    }
+  });
+  return { login, files };
+}
+
 /** Refreshes the cache when it is a day old or the watched repos changed. */
 export async function refreshOwners(
   root: string,
   cfg: Config,
   env: Record<string, string | undefined>,
   now: number,
+  run: typeof gh = gh,
 ): Promise<void> {
   const repos = [...new Set(Object.values(cfg.sources.github).flatMap((s) => s.repos))].sort();
   const path = ownersPath(root);
@@ -44,27 +96,26 @@ export async function refreshOwners(
   if (!repos.length) return;
   if (cached.at && now - Date.parse(cached.at) < TTL_MS && cached.repos?.join() === repos.join())
     return;
-  const login = (await gh(["api", "user", "--jq", ".login"], env)).trim();
+  const chunks: string[][] = [];
+  for (let i = 0; i < repos.length; i += REPO_BATCH) chunks.push(repos.slice(i, i + REPO_BATCH));
   // Listing teams needs the read:org scope; without it, only my own login matches.
-  const teams = await gh(
-    ["api", "user/teams", "--paginate", "--jq", '.[] | "@\\(.organization.login)/\\(.slug)"'],
-    env,
-  ).then(
-    (out) => out.split("\n").filter(Boolean),
-    () => [],
-  );
+  const [batches, teams] = await Promise.all([
+    Promise.all(chunks.map((chunk) => fetchCodeownersBatch(chunk, env, run))),
+    run(
+      ["api", "user/teams", "--paginate", "--jq", '.[] | "@\\(.organization.login)/\\(.slug)"'],
+      env,
+    ).then(
+      (out) => out.split("\n").filter(Boolean),
+      () => [],
+    ),
+  ]);
+  const login = batches[0]!.login;
   const mine = new Set([`@${login}`, ...teams].map((o) => o.toLowerCase()));
   const owned: Record<string, string[]> = {};
-  for (const repo of repos) {
-    for (const file of CODEOWNERS) {
-      const text = await gh(
-        ["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${file}`],
-        env,
-      ).catch(() => undefined); // missing, or no access
-      if (text === undefined) continue;
+  for (const { files } of batches) {
+    for (const [repo, text] of files) {
       const patterns = ownedPatterns(text, mine);
       if (patterns.length) owned[repo] = patterns;
-      break;
     }
   }
   writeState(path, { at: new Date(now).toISOString(), repos, login, teams, owned });

@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { type Config, loadConfig, STANDUP_KINDS, workDay } from "./config";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
-import { gh } from "./sources/github";
+import { gh, repoBatches } from "./sources/github";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
 
@@ -92,43 +92,73 @@ export type StandupPr = {
   };
 };
 
-const PRS = `query ($q: String!) {
-  viewer { login }
-  search(query: $q, type: ISSUE, first: 100) {
-    nodes {
-      ... on PullRequest {
-        number title url headRefName createdAt updatedAt mergedAt state isDraft reviewDecision
-        mergeStateStatus
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-        repository { name }
-        author { login }
-        reviews(last: 50) { nodes { author { login } state submittedAt } }
-      }
-    }
-  }
+const STANDUP_PR_FRAGMENT = `fragment StandupPrFields on PullRequest {
+  number title url headRefName createdAt updatedAt mergedAt state isDraft reviewDecision
+  mergeStateStatus
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  repository { name }
+  author { login }
+  reviews(last: 50) { nodes { author { login } state submittedAt } }
 }`;
 
 /** PRs in `repos` that `include` needs: mine and those I reviewed updated since `from`, and my
- * open ones. */
-async function githubPrs(repos: string[], from: Date, include: Activity[], env: Env) {
+ * open ones, fetched via batched aliased GraphQL queries. */
+export async function githubPrs(
+  repos: string[],
+  from: Date,
+  include: Activity[],
+  env: Env,
+  run: typeof gh = gh,
+) {
   const since = `updated:>=${from.toISOString().slice(0, 19)}+00:00`;
-  const searches = [
-    ...(include.includes("opened") || include.includes("merged") ? [`author:@me ${since}`] : []),
-    ...(include.includes("reviewed") ? [`reviewed-by:@me ${since}`] : []),
-    ...(include.includes("open") || include.includes("opened") ? ["author:@me is:open"] : []),
+  const searches: [string, string][] = [
+    ...(include.includes("opened") || include.includes("merged")
+      ? ([["authored", `author:@me ${since}`]] as [string, string][])
+      : []),
+    ...(include.includes("reviewed")
+      ? ([["reviewed", `reviewed-by:@me ${since}`]] as [string, string][])
+      : []),
+    ...(include.includes("open") || include.includes("opened")
+      ? ([["open", "author:@me is:open"]] as [string, string][])
+      : []),
   ];
+  if (!repos.length || !searches.length) return { me: "", prs: [] };
+
+  const maxSuffix = Math.max(...searches.map(([, s]) => ` is:pr ${s}`.length));
+  const maxClause = Math.max(40, 240 - maxSuffix);
+  const vars = searches.map(([k]) => `$${k}: String!`).join(", ");
+  const fields = searches
+    .map(
+      ([k]) =>
+        `  ${k}: search(query: $${k}, type: ISSUE, first: 100) { nodes { ...StandupPrFields } }`,
+    )
+    .join("\n");
+  const query = `query (${vars}) {\n  viewer { login }\n${fields}\n}\n${STANDUP_PR_FRAGMENT}`;
+
+  const batches = await Promise.all(
+    repoBatches(repos, maxClause).map(async (batch) => {
+      const clause = batch.map((r) => `repo:${r}`).join(" ");
+      const args = [
+        "api",
+        "graphql",
+        "-f",
+        `query=${query}`,
+        ...searches.flatMap(([k, s]) => ["-f", `${k}=${clause} is:pr ${s}`]),
+      ];
+      return JSON.parse(await run(args, env)) as {
+        data: { viewer: { login: string } } & Record<string, { nodes: StandupPr[] }>;
+      };
+    }),
+  );
+
   const prs = new Map<string, StandupPr>();
   let me = "";
-  for (const repo of repos)
-    for (const search of searches) {
-      const q = `repo:${repo} is:pr ${search}`;
-      const out = await gh(["api", "graphql", "-f", `query=${PRS}`, "-f", `q=${q}`], env);
-      const { data } = JSON.parse(out) as {
-        data: { viewer: { login: string }; search: { nodes: StandupPr[] } };
-      };
-      me = data.viewer.login;
-      for (const pr of data.search.nodes) if (pr.url) prs.set(pr.url, pr);
+  for (const { data } of batches) {
+    me = data.viewer.login;
+    for (const [k] of searches) {
+      for (const pr of data[k]?.nodes ?? []) if (pr.url) prs.set(pr.url, pr);
     }
+  }
   return { me, prs: [...prs.values()] };
 }
 
