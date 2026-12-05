@@ -35,8 +35,8 @@ import {
   watchedSlackReactions,
 } from "./followups";
 import { floorOf, itemLine, type Notified, record, repeat, retentionFrom, toItems } from "./items";
-import { clip, joinSummary, triage, type Triage } from "./llm";
-import { notify, tellArgv } from "./notify";
+import { joinSummary, triage, type Triage } from "./llm";
+import { assembleNotifications, notify, tellArgv } from "./notify";
 import { recheck } from "./recheck";
 import {
   advance,
@@ -451,68 +451,72 @@ async function run(
   // unannounced; built-in actions never do. Below the threshold, the push covers only the
   // items loud actions apply to, since the LLM's headline may say nothing needs attention.
   let notified = false;
+  let stillFailed = false;
   const commands = runs.filter((r) => r.action.run);
   const loud = loudRuns(runs);
   const above = rank(priority) >= rank(minPriority);
   const carrier = !!triaged && (above || loud.length > 0);
   if (carrier || still.length) {
-    const block = `Still open:\n${still.map((l) => `• ${l}`).join("\n")}`;
-    const top = reminders[0]?.[1].priority ?? "low";
     const announced = [...new Set(loud.map((r) => r.item))].map(itemLine);
-    const actioned = names(commands);
-    const [p, title, body, url] = carrier
-      ? [
-          above ? priority : loudPriority(loud),
-          above ? triaged.title : clip(announced[0]!, 100),
-          clip(
-            [
-              above ? triaged.summary : joinSummary(announced),
-              actioned.length && `Actions: ${actioned.join(", ")}`,
-              still.length && block,
-            ]
-              .filter(Boolean)
-              .join("\n"),
-            1024,
-          ),
-          // Link the newest linkable message of the headline's item.
-          (above ? news.find((i) => i.priority === priority) : loud[0]!.item)?.signals.findLast(
-            (s) => s.url,
-          )?.url,
-        ]
-      : [
-          rank(top) >= rank("high") ? ("high" as const) : ("low" as const),
-          clip(`Still open: ${still.length > 1 ? `${still.length} follow-ups` : still[0]}`, 100),
-          joinSummary(still),
-          listed.find(([, l]) => l.url)?.[1].url,
-        ];
-    const argv = tellArgv(root, cfg.notify, p, title, body, url);
-    if (dryRun) console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
-    else {
+    const url = carrier
+      ? // Link the newest linkable message of the headline's item.
+        (above ? news.find((i) => i.priority === priority) : loud[0]!.item)?.signals.findLast(
+          (s) => s.url,
+        )?.url
+      : undefined;
+    const plans = assembleNotifications({
+      ...(carrier
+        ? {
+            carrier: {
+              priority: above ? priority : loudPriority(loud),
+              title: above ? triaged.title : announced[0]!,
+              summary: above ? triaged.summary : joinSummary(announced),
+              ...(url ? { url } : {}),
+            },
+          }
+        : {}),
+      actions: names(commands),
+      still: listed.map(([id, l], i) => ({
+        id,
+        line: still[i]!,
+        ...(l.url ? { url: l.url } : {}),
+      })),
+      stillPriority: reminders[0]?.[1].priority ?? "low",
+    });
+    const remindableIds = new Set(reminders.map(([id]) => id));
+    const deliveredStillIds: string[] = [];
+    for (const plan of plans) {
+      const argv = tellArgv(root, cfg.notify, plan.priority, plan.title, plan.body, plan.url);
+      if (dryRun) {
+        console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
+        continue;
+      }
       const { delivered, detail } = await notify(argv);
       console.log(`\ntell: ${detail}`);
       if (!delivered) {
-        for (const f of failures) console.error(f);
-        console.error("notification not delivered; signals stay unhandled for the next run");
-        return 1;
+        if (!notified) {
+          for (const f of failures) console.error(f);
+          console.error("notification not delivered; signals stay unhandled for the next run");
+          return 1;
+        }
+        failures.push(`notify (still open): ${detail}`);
+        stillFailed = true;
+        continue;
       }
       notified = log.notified = true;
-      if (carrier) {
+      if (plan.carriesTriage) {
         const carried = [
           ...(above ? items.filter((i) => rank(i.priority) >= rank(minPriority)) : []),
           ...loud.map((r) => r.item),
         ];
         writeState(notifiedPath, record(sent, carried, now, notifiedFrom));
       }
-      // A reminder clipped out of the message wasn't delivered, so it stays due.
-      const remindable = new Set(reminders.map(([id]) => id));
-      const shown = listed.filter(([id], i) => remindable.has(id) && body.includes(still[i]!));
-      ledger = remind(
-        ledger,
-        shown.map(([id]) => id),
-        now,
-        cfg.work_hours,
-        cfg.followups.again,
-      );
+      deliveredStillIds.push(...plan.includedStillIds);
+    }
+    if (!dryRun && deliveredStillIds.length) {
+      // Only reminders delivered in full advance `reminded`; clipped or failed ones stay due.
+      const shown = deliveredStillIds.filter((id) => remindableIds.has(id));
+      ledger = remind(ledger, shown, now, cfg.work_hours, cfg.followups.again);
     }
   }
 
@@ -557,7 +561,8 @@ async function run(
   if (!dryRun) saveFollowups(ledgerFile, ledger);
   log.followups = changes(ledgerBefore, ledger);
   if (digesting && dryRun) console.log(`would send the follow-up digest (${listed.length})`);
-  else if (digesting) writeFileSync(lastDigestPath, new Date(now).toISOString(), { mode: 0o600 });
+  else if (digesting && !stillFailed)
+    writeFileSync(lastDigestPath, new Date(now).toISOString(), { mode: 0o600 });
   if (!dryRun && (!afterHours || hasScheduled)) {
     writeState(
       collectedPath,
