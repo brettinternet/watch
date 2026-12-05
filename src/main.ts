@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { actionRuns, itemKey, loudRuns, runAction } from "./actions";
+import { actionRuns, itemKey, loudPriority, loudRuns, runAction } from "./actions";
 import { runBuiltins } from "./builtins";
 import {
   type Config,
@@ -412,7 +412,7 @@ async function run(
     now,
   );
 
-  const triaged = result ? toItems(result, fresh) : undefined;
+  const triaged = result ? toItems(result, fresh, Object.keys(cfg.categories)) : undefined;
   const items = triaged?.items ?? [];
   // An item already notified at its priority doesn't notify again; one that escalates does.
   const notifiedPath = join(stateDir, "notified.json");
@@ -439,10 +439,13 @@ async function run(
   if (still.length) console.log(`\nstill open:\n${still.map((l) => `- ${l}`).join("\n")}`);
 
   // After hours, items below the threshold are held for work hours, so their actions wait too.
+  // Repeated items still run idempotent built-in actions, but never re-fire command actions.
+  const newsSet = new Set(news);
   const runs = actionRuns(
     cfg.actions,
     items.filter((i) => !afterHours || rank(i.priority) >= rank(afterHours)),
     now,
+    (i) => !newsSet.has(i),
   );
   const names = (rs: typeof runs) => [...new Set(rs.map((r) => r.name))];
   log.actions = names(runs);
@@ -463,7 +466,7 @@ async function run(
     const actioned = names(commands);
     const [p, title, body, url] = carrier
       ? [
-          priority,
+          above ? priority : loudPriority(loud),
           above ? triaged.title : clip(announced[0]!, 100),
           clip(
             [
@@ -497,8 +500,11 @@ async function run(
         return 1;
       }
       notified = log.notified = true;
-      if (above) {
-        const carried = items.filter((i) => rank(i.priority) >= rank(minPriority));
+      if (carrier) {
+        const carried = [
+          ...(above ? items.filter((i) => rank(i.priority) >= rank(minPriority)) : []),
+          ...loud.map((r) => r.item),
+        ];
         writeState(notifiedPath, record(sent, carried, now, notifiedFrom));
       }
       // A reminder clipped out of the message wasn't delivered, so it stays due.

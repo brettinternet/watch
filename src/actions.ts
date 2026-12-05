@@ -24,17 +24,30 @@ export function whenMatches(when: When, item: Item, now: number): boolean {
 
 export type Run = { name: string; action: Action; item: Item };
 
-/** Every action that applies to each item. */
-export function actionRuns(actions: Record<string, Action>, items: Item[], now: number): Run[] {
-  return items.flatMap((item) =>
-    Object.entries(actions)
-      .filter(([, action]) => whenMatches(action.when, item, now))
-      .map(([name, action]) => ({ name, action, item })),
-  );
+/**
+ * Every action that applies to each item. Command actions (`run`) skip repeated items so an
+ * already-notified item never re-fires side effects; idempotent built-in actions (`do`) still run.
+ */
+export function actionRuns(
+  actions: Record<string, Action>,
+  items: Item[],
+  now: number,
+  isRepeat?: (item: Item) => boolean,
+): Run[] {
+  return items.flatMap((item) => {
+    const repeated = isRepeat?.(item) ?? false;
+    return Object.entries(actions)
+      .filter(([, action]) => !(action.run && repeated) && whenMatches(action.when, item, now))
+      .map(([name, action]) => ({ name, action, item }));
+  });
 }
 
 /** Command runs that force a notification, so a loud action never runs unannounced. */
 export const loudRuns = (runs: Run[]) => runs.filter((r) => r.action.run && !r.action.quiet);
+
+/** Notification priority for loud command runs below `min_priority`: at least `low`, never `none`. */
+export const loudPriority = (runs: Run[]): Priority =>
+  runs.reduce<Priority>((p, r) => (rank(r.item.priority) > rank(p) ? r.item.priority : p), "low");
 
 function signalMatches(when: When, s: Signal): boolean {
   const { sources, channels, to, bot, text } = when;

@@ -71,13 +71,23 @@ export type Triaged = { title: string; summary: string; items: Item[] };
 export const itemLine = (i: Item) =>
   `${i.signals.at(-1)!.author} · ${i.signals[0]!.channel}: ${i.reason}`;
 
+const DIRECT_TO = new Set(["dm", "me", "my_thread", "after_me"]);
+
+/** Category for a floored signal the LLM skipped: `request` when addressed to me, else `fyi`. */
+function fallbackCategory(group: Signal[], categories?: readonly string[]): string {
+  const direct = group.some((s) => s.to !== undefined && DIRECT_TO.has(s.to));
+  const preferred = direct ? ["request", "fyi"] : ["fyi", "request"];
+  if (!categories?.length) return preferred[0]!;
+  return preferred.find((c) => categories.includes(c)) ?? categories[0]!;
+}
+
 /**
  * Items from the LLM's triage with priorities raised to their signals' floors. Floored signals
  * the LLM skipped become items, and those and raised items the summary leaves out by its rules
  * (none, or low beside normal and up) get a summary line, so a VIP or priority channel always
  * shows up.
  */
-export function toItems(t: Triage, signals: Signal[]): Triaged {
+export function toItems(t: Triage, signals: Signal[], categories?: readonly string[]): Triaged {
   const claimed = new Set<Signal>();
   const llm = t.items.flatMap((i) => {
     const matched = i.ids.flatMap((id) => signals[Number(id.slice(1)) - 1] ?? []);
@@ -105,7 +115,7 @@ export function toItems(t: Triage, signals: Signal[]): Triaged {
     const last = group.at(-1)!;
     const item = {
       priority: raised("none", group),
-      category: "",
+      category: fallbackCategory(group, categories),
       reason: clip(last.text.replace(/\s+/g, " "), 120),
       signals: group,
     };
@@ -118,13 +128,12 @@ export function toItems(t: Triage, signals: Signal[]): Triaged {
   const lines = forced.map(itemLine);
   const rest = items.filter((i) => !forced.includes(i));
   const restTop = rest.reduce<Priority>((p, i) => higher(p, i.priority), "none");
+  const llmLines =
+    restTop === "none" ? [] : t.summary.split("\n").flatMap((l) => l.replace(/^• /, "") || []);
   return {
     // A forced item that outranks everything the LLM summarized takes over the headline.
     title: rank(forced[0]!.priority) > rank(restTop) ? clip(lines[0]!, 100) : t.title,
-    summary: joinSummary([
-      ...lines,
-      ...t.summary.split("\n").flatMap((l) => l.replace(/^• /, "") || []),
-    ]),
+    summary: joinSummary([...lines, ...llmLines]),
     items,
   };
 }

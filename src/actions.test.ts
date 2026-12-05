@@ -6,12 +6,15 @@ import {
   actionRuns,
   type Item,
   itemKey,
+  loudPriority,
   loudRuns,
   type Replies,
   recordReplies,
   replyTarget,
 } from "./actions";
 import { Config } from "./config";
+import { record, repeat } from "./items";
+import { tellArgv } from "./notify";
 import { readState, type Signal } from "./signal";
 
 const sig = (kind: string, channel: string, ts: string, thread?: string): Signal => ({
@@ -94,4 +97,67 @@ test("a command action forces a notification only for items its signal filter ma
   expect(loud(low({ channel: "#general", to: "others", text: "invite?" }))).toBe(false);
   expect(loud(low({ to: "me", text: "please verify" }))).toBe(false); // not a bot
   expect(loud(low({ to: "me", bot: true, text: "deploy failed" }))).toBe(false);
+});
+
+test("repeated items skip command actions while built-in actions still run", () => {
+  const { actions } = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { incident: "x", fyi: "x" },
+    notify: {},
+    actions: {
+      investigate: { when: { min_priority: "high" }, run: "true" },
+      clear: { when: { min_priority: "none" }, do: ["mark_read"] },
+    },
+  });
+  const now = Date.UTC(2026, 0, 2, 8, 0);
+  const repeated: Item = {
+    priority: "high",
+    category: "incident",
+    reason: "Outage",
+    signals: [sig("slack", "#ops", "1")],
+  };
+  const fresh: Item = {
+    priority: "high",
+    category: "incident",
+    reason: "New outage",
+    signals: [sig("slack", "#ops", "2")],
+  };
+  const sent = record({}, [repeated], now - 3600_000, 0);
+  const runs = actionRuns(actions, [repeated, fresh], now, (i) => repeat(sent, i));
+
+  expect(runs.map((r) => [r.name, r.item.reason])).toEqual([
+    ["clear", "Outage"],
+    ["investigate", "New outage"],
+    ["clear", "New outage"],
+  ]);
+  expect(loudRuns(runs).map((r) => r.item.reason)).toEqual(["New outage"]);
+});
+
+test("loud command actions below min_priority never pass none to tellArgv", () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {
+      min_priority: "normal",
+      args: { low: ["--pushover-priority", "low"], normal: ["--pushover-priority", "normal"] },
+    },
+    actions: {
+      ping: { when: { min_priority: "none" }, run: "true" },
+    },
+  });
+  const item = (priority: Item["priority"]): Item => ({
+    priority,
+    category: "fyi",
+    reason: "Heads up",
+    signals: [sig("slack", "#ops", priority)],
+  });
+  const noneRuns = loudRuns(actionRuns(cfg.actions, [item("none")], Date.now()));
+  const pNone = loudPriority(noneRuns);
+  expect(pNone).toBe("low");
+  expect(tellArgv("/tmp", cfg.notify, pNone, "t", "b")).toContain("--pushover-priority");
+
+  const mixedRuns = loudRuns(actionRuns(cfg.actions, [item("none"), item("normal")], Date.now()));
+  expect(loudPriority(mixedRuns)).toBe("normal");
 });

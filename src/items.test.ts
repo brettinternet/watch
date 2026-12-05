@@ -92,6 +92,39 @@ test("floored items the LLM already summarized keep its title and summary", () =
   });
 });
 
+test("floored signals skipped by the LLM get a valid category and replace placeholder summaries", () => {
+  const categories = ["incident", "request", "fyi"];
+  const signals = [
+    { ...sig("#dev", "Sam", "can you approve?", "sam@acme.com"), to: "me", floor: "high" as const },
+    { ...sig("#ops", "Ana", "deploy started"), floor: "low" as const },
+  ];
+  const skippedAll: Triage = {
+    title: "All clear",
+    summary: "Nothing needs attention.",
+    items: [],
+  };
+  const out = toItems(skippedAll, signals, categories);
+  expect(out.items.map((i) => [i.priority, i.category])).toEqual([
+    ["high", "request"],
+    ["low", "fyi"],
+  ]);
+  expect(out.title).toBe("Sam · #dev: can you approve?");
+  expect(out.summary).toBe("• Sam · #dev: can you approve?\n• Ana · #ops: deploy started");
+
+  // Also replaces the placeholder when the LLM only returned priority=none items.
+  const allNone: Triage = {
+    title: "All clear",
+    summary: "Nothing needs attention.",
+    items: [{ ids: ["m2"], priority: "none", category: "fyi", reason: "Deploy chatter" }],
+  };
+  const outNone = toItems(allNone, signals, categories);
+  expect(outNone.summary).toBe("• Sam · #dev: can you approve?\n• Ana · #ops: Deploy chatter");
+
+  // Falls back to the first configured category when neither request nor fyi exists.
+  const custom = toItems(skippedAll, [signals[0]!], ["alert"]);
+  expect(custom.items[0]!.category).toBe("alert");
+});
+
 test("a status update re-notifies only when its priority rises", () => {
   const s = { ...sig("GitHub Status", "GitHub", "Incident with Actions"), kind: "feed" };
   const at = (priority: "low" | "normal" | "high") => ({
