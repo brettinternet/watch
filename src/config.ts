@@ -206,41 +206,45 @@ export const STANDUP_ACTIVITY = [
 /** What watch itself can do with an item; see `runBuiltins`. */
 export const BUILTINS = ["mark_read", "dismiss", "snooze"] as const;
 
-const Action = z
+/** Which triaged items an action or research profile applies to; see `whenMatches`. */
+const When = z
   .object({
-    when: z
-      .object({
-        categories: z.array(Name).min(1).optional(),
-        sources: z.array(z.string()).min(1).optional(), // kind/name, e.g. slack/acme
-        min_priority: Priority.default("high"),
-        max_priority: Priority.optional(),
-        after: z.number().int().min(0).max(23).optional(), // local hour
-        // Signal filters: one of the item's signals must pass all set filters, and `sources`.
-        channels: z
-          .array(
-            z
-              .string()
-              .min(1)
-              .transform((c) => c.replace(/^#/, "")),
-          )
-          .min(1)
-          .optional(),
-        to: z.array(z.string().min(1)).min(1).optional(), // e.g. dm, me, my_thread, others
-        bot: z.boolean().optional(),
-        text: z // case-insensitive regex
+    categories: z.array(Name).min(1).optional(),
+    sources: z.array(z.string()).min(1).optional(), // kind/name, e.g. slack/acme
+    min_priority: Priority.default("high"),
+    max_priority: Priority.optional(),
+    after: z.number().int().min(0).max(23).optional(), // local hour
+    // Signal filters: one of the item's signals must pass all set filters, and `sources`.
+    channels: z
+      .array(
+        z
           .string()
           .min(1)
-          .transform((s, ctx) => {
-            try {
-              return new RegExp(s, "i");
-            } catch (e) {
-              ctx.addIssue({ code: "custom", message: (e as Error).message });
-              return z.NEVER;
-            }
-          })
-          .optional(),
+          .transform((c) => c.replace(/^#/, "")),
+      )
+      .min(1)
+      .optional(),
+    to: z.array(z.string().min(1)).min(1).optional(), // e.g. dm, me, my_thread, others
+    bot: z.boolean().optional(),
+    text: z // case-insensitive regex
+      .string()
+      .min(1)
+      .transform((s, ctx) => {
+        try {
+          return new RegExp(s, "i");
+        } catch (e) {
+          ctx.addIssue({ code: "custom", message: (e as Error).message });
+          return z.NEVER;
+        }
       })
-      .strict(),
+      .optional(),
+  })
+  .strict();
+export type When = z.infer<typeof When>;
+
+const Action = z
+  .object({
+    when: When,
     // Either a command, which gets the item on stdin, or built-ins, which never notify.
     run: z.union([z.string().min(1), Argv]).optional(),
     do: z.array(z.enum(BUILTINS)).min(1).optional(),
@@ -251,6 +255,71 @@ const Action = z
   .strict()
   .refine((a) => !a.run !== !a.do, { message: "set exactly one of run or do" });
 export type Action = z.infer<typeof Action>;
+
+// Words in a tool name that mark it as writing, running code, or driving a browser, e.g.
+// add_comment, evaluate_script, or navigate_page. Message text steers the research agent, so it
+// gets none of these. A guardrail on names, not a guarantee: read what each tool does, and never
+// allow one that fetches a URL anywhere on the web.
+const UNSAFE_WORDS = new Set(
+  (
+    "add append approve archive assign browse cancel click close crawl create delete deploy " +
+    "disable dismiss drag edit enable eval evaluate exec execute fill insert invoke mark merge " +
+    "move navigate patch post publish push put reject remove rename resolve run save schedule " +
+    "scrape send set share snooze start stop submit toggle transition trigger update upload " +
+    "upsert write"
+  ).split(" "),
+);
+
+/** The words of a tool name in snake, kebab, or camel case, lowercased. */
+const words = (name: string) =>
+  name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+
+/** Why an allow-listed research tool is refused, or undefined when it's acceptable. */
+export function unsafeTool(tool: string, servers: string[]): string | undefined {
+  const m = /^mcp__(.+?)__(.+)$/.exec(tool);
+  if (!m) return "name one MCP tool as mcp__<server>__<tool>";
+  if (!servers.includes(m[1]!)) return `server ${m[1]} is not in research.servers`;
+  if (m[2]!.includes("*")) return "name each tool; wildcards are not allowed";
+  const bad = words(m[2]!).find((w) => UNSAFE_WORDS.has(w));
+  return bad
+    ? `"${bad}" marks a tool that writes or reaches out; research tools must only read`
+    : undefined;
+}
+
+/**
+ * Agentic look-ups for the items worth it, with read-only tools from this host's Claude MCP
+ * servers and local checkouts. Each research run's brief joins the second triage pass as context.
+ */
+const Research = z
+  .object({
+    // Extra claude arguments, e.g. [--model, sonnet]
+    args: z.array(z.string()).default([]),
+    // Server names from this host's user-scope Claude config (~/.claude.json mcpServers)
+    servers: z.array(z.string().min(1)).default([]),
+    // The only tools the agent may call: mcp__<server>__<tool>, read-only
+    tools: z.array(z.string()).default([]),
+    // Local checkouts the agent may Read, Grep, and Glob; nothing else on disk
+    repos: z.array(z.string().min(1)).default([]),
+    // Most items researched per run, highest priority first
+    items: z.number().int().min(1).max(5).default(2),
+    // Most each research run may spend
+    usd: z.number().positive().default(0.5),
+    timeout: Duration.prefault("3m"),
+    // What to research for matching items; the first matching profile applies
+    profiles: z.record(Name, z.object({ when: When, ask: z.string().min(1) }).strict()).default({}),
+  })
+  .strict()
+  .superRefine((r, ctx) => {
+    r.tools.forEach((tool, i) => {
+      const why = unsafeTool(tool, r.servers);
+      if (why) ctx.addIssue({ code: "custom", path: ["tools", i], message: `${tool}: ${why}` });
+    });
+  });
+export type Research = z.infer<typeof Research>;
 
 export const Config = z
   .object({
@@ -316,6 +385,7 @@ export const Config = z
       .transform((r) =>
         Object.fromEntries(Object.entries(r).filter((e): e is [string, Action] => e[1] !== null)),
       ),
+    research: Research.optional(),
     followups: z
       .object({
         // Mirrors loud follow-ups to a todo app; see scripts/reminders for the protocol
@@ -436,13 +506,19 @@ export function loadConfig(root: string): Config {
     );
     throw new Error(`invalid config (${CONFIG_FILES.join(" + ")}):\n${issues.join("\n")}`);
   }
-  for (const [name, action] of Object.entries(parsed.data.actions)) {
-    for (const c of action.when.categories ?? []) {
-      if (!(c in parsed.data.categories)) throw new Error(`actions.${name}: unknown category ${c}`);
+  const filters = [
+    ...Object.entries(parsed.data.actions).map(([n, a]) => [`actions.${n}`, a.when] as const),
+    ...Object.entries(parsed.data.research?.profiles ?? {}).map(
+      ([n, p]) => [`research.profiles.${n}`, p.when] as const,
+    ),
+  ];
+  for (const [at, when] of filters) {
+    for (const c of when.categories ?? []) {
+      if (!(c in parsed.data.categories)) throw new Error(`${at}: unknown category ${c}`);
     }
-    for (const s of action.when.sources ?? []) {
+    for (const s of when.sources ?? []) {
       if (!sourceIds(parsed.data).includes(s))
-        throw new Error(`actions.${name}: unknown source ${s}; use kind/name, e.g. slack/acme`);
+        throw new Error(`${at}: unknown source ${s}; use kind/name, e.g. slack/acme`);
     }
   }
   for (const s of parsed.data.standup.sources ?? []) {

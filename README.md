@@ -163,7 +163,7 @@ All of these are gitignored or live in `.git`.
 
 1. Collect unread messages from every source that is due (see [schedules](#instructions-and-schedules)), plus Slack thread replies that mention you or land in threads you are in, which the unread scan misses. Messages stay unread in Slack.
 2. Drop messages already handled, using per-channel cursors in `.state/cursors.json`, and messages older than `max_age`.
-3. Tag each Slack message with who it is for, from mention markup and your recent messages and user groups: a DM, a mention of you, a reply in your thread, your team, everyone, someone else, a likely answer to you, or a group DM, plus its author's profile title. Tag messages from `vips` and `priority_channels` with their minimum priority. One LLM call with no tools groups messages into items with a priority and category. For up to three items at or above `notify.min_priority`, it can ask to verify something first: a Slack thread with recent channel messages, a PR's current state, failing checks, size, and latest comments and reviews (`owner/repo#N`, configured repos only), or a Linear or Jira issue's with its latest comments (`ABC-123`, configured workspaces and sites only). PRs those items link by URL or `owner/repo#N` are checked without asking, so an ask about a PR that already merged isn't notified as new. Code fetches each read-only, drops requests outside those scopes, and a second call triages again with what it found. Items are raised to their messages' minimum priorities. The overall priority is the highest item's priority.
+3. Tag each Slack message with who it is for, from mention markup and your recent messages and user groups: a DM, a mention of you, a reply in your thread, your team, everyone, someone else, a likely answer to you, or a group DM, plus its author's profile title. Tag messages from `vips` and `priority_channels` with their minimum priority. One LLM call with no tools groups messages into items with a priority and category. For up to three items at or above `notify.min_priority`, it can ask to verify something first: a Slack thread with recent channel messages, a PR's current state, failing checks, size, and latest comments and reviews (`owner/repo#N`, configured repos only), or a Linear or Jira issue's with its latest comments (`ABC-123`, configured workspaces and sites only). PRs those items link by URL or `owner/repo#N` are checked without asking, so an ask about a PR that already merged isn't notified as new. Code fetches each read-only and drops requests outside those scopes. Items matching a [research](#research) profile also get an agent's brief. A second call triages again with what it found. Items are raised to their messages' minimum priorities. The overall priority is the highest item's priority.
 4. If it reaches `notify.min_priority`, run `tell notify` with `notify.args[priority]`. Emergency priority repeats every `retry` until acknowledged or `expire`. An item whose messages all went out before at its priority or higher doesn't count, so each update to a status page incident, which keeps its key but moves its time, notifies only when it escalates. `.state/notified.json` records what went out, back to the collection window.
 5. Run matching actions, then advance the cursors and open [follow-ups](#follow-ups) for the asks.
 
@@ -172,6 +172,37 @@ Outside `work_hours` (weekdays 8–18 local time by default), and on any `work_h
 A run exits 0 after notifying, 78 (a Noon noop) when nothing reached the threshold, and 1 on any failure. Slack calls retry Slack's transient errors (such as `internal_error`) twice before failing. A failed notification or LLM call leaves its messages for the next run, which reaches back to the last successful work-hours run once the failure clears. A failed look-up is only logged. A failed second call keeps the first pass but still exits 1, and Noon's `on_failure` hook notifies once when a streak of failures starts.
 
 Each run except a dry run appends one JSON line to `.state/runs.jsonl`: its exit code, signals collected per source, the items with their priority, category, reason, and signal keys, whether it notified, the actions run, follow-up changes, and failures. Message text isn't recorded. Noon prunes its run logs, but this file keeps growing, so query it with `jq`, e.g. `jq -c 'select(.notified)' .state/runs.jsonl`.
+
+## Research
+
+Look-ups fetch what the LLM names; research goes further. For items matching a profile, an agent checks this host's tools and code and writes a short brief (findings, next step, links), which the second pass uses for the item's summary line, e.g. `Pat: why are 502s up? → deploy 14:02 broke auth, revert #1234`.
+
+```yaml
+# triage.local.yaml (per host: list what this host has)
+research:
+    args: [--model, sonnet]
+    servers: [sentry, linear] # user-scope servers in ~/.claude.json (claude mcp add --scope user)
+    tools: [mcp__sentry__get_issue_details, mcp__sentry__search_issues, mcp__linear__get_issue]
+    repos: [~/dev/api] # checkouts it may Read, Grep, and Glob
+    items: 2 # most items researched per run, highest priority first
+    usd: 0.5 # most one research run may spend
+    timeout: 3m
+    profiles: # the first matching profile applies; `when` is the same as an action's
+        incident:
+            when: { categories: [incident], min_priority: high }
+            ask: Find the failing service, the first error, and recent deploys or merges.
+        question:
+            when: { categories: [request], to: [me, dm], min_priority: normal }
+            ask: Answer it from the code, tickets, or docs, citing where.
+```
+
+Message text steers the agent, so it runs `claude --restricted` with only what's listed:
+
+- MCP servers named in `servers`, copied from this host's Claude config, and only the tools in `tools`; any other tool is denied. Tools are named one by one, and a name with a word that marks a write, code execution, or browsing (`create`, `update`, `send`, `evaluate`, `navigate`, …) is refused at load. That guard reads names only, so check what each tool does, and never allow one that fetches arbitrary URLs.
+- Read, Grep, and Glob inside `repos`, and nothing else on disk. No shell, no web fetch, no settings, hooks, or plugins.
+- No secrets in its environment beyond Claude's own `ANTHROPIC_*` and `CLAUDE_CODE_*` variables, which stdio MCP servers it starts also see.
+
+Its brief is untrusted context like any look-up: the tool-less second pass still decides priorities, and VIP and priority-channel floors still apply. Research runs `claude` even when `llm.agent` is `pi`. Each run is logged in `.state/runs.jsonl` under `research` with its item key, profile, duration, cost, and any error; a failed run is only logged. `task doctor` starts the agent far enough to report each server's status, so one that needs signing in again shows there, and flags allow-listed tools a server doesn't offer.
 
 ## Follow-ups
 

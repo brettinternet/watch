@@ -1,23 +1,24 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { type Action, type Priority, rank } from "./config";
+import { type Action, type Priority, rank, type When } from "./config";
 import { compareTs, readState, type Signal, sourceId, writeState } from "./signal";
 import { readChannels } from "./sources/slack";
 
 export type Item = { priority: Priority; category: string; reason: string; signals: Signal[] };
 
 /**
- * Whether an action applies to an item. Matching runs in code before the notify decision, so
- * a command action that forces a notification applies to the item, not just its priority.
+ * Whether an action or research profile applies to an item. Matching runs in code before the
+ * notify decision, so a command action that forces a notification applies to the item, not just
+ * its priority.
  */
-function matches(action: Action, item: Item, now: number): boolean {
-  const { categories, min_priority, max_priority, after } = action.when;
+export function whenMatches(when: When, item: Item, now: number): boolean {
+  const { categories, min_priority, max_priority, after } = when;
   return (
     rank(item.priority) >= rank(min_priority) &&
     (!max_priority || rank(item.priority) <= rank(max_priority)) &&
     (after === undefined || new Date(now).getHours() >= after) &&
     (!categories || categories.includes(item.category)) &&
-    item.signals.some((s) => signalMatches(action.when, s))
+    item.signals.some((s) => signalMatches(when, s))
   );
 }
 
@@ -27,7 +28,7 @@ export type Run = { name: string; action: Action; item: Item };
 export function actionRuns(actions: Record<string, Action>, items: Item[], now: number): Run[] {
   return items.flatMap((item) =>
     Object.entries(actions)
-      .filter(([, action]) => matches(action, item, now))
+      .filter(([, action]) => whenMatches(action.when, item, now))
       .map(([name, action]) => ({ name, action, item })),
   );
 }
@@ -35,7 +36,7 @@ export function actionRuns(actions: Record<string, Action>, items: Item[], now: 
 /** Command runs that force a notification, so a loud action never runs unannounced. */
 export const loudRuns = (runs: Run[]) => runs.filter((r) => r.action.run && !r.action.quiet);
 
-function signalMatches(when: Action["when"], s: Signal): boolean {
+function signalMatches(when: When, s: Signal): boolean {
   const { sources, channels, to, bot, text } = when;
   return (
     (!sources || sources.includes(sourceId(s))) &&

@@ -1,7 +1,9 @@
+import type { Item } from "./actions";
 import { type Config, type Priority, rank } from "./config";
 import { refs } from "./followups";
 import { raised } from "./items";
 import { type Context, triage, type Triage } from "./llm";
+import { picks, research, type ResearchLog } from "./research";
 import { compareTs, type Signal } from "./signal";
 import { resolvePr } from "./sources/github";
 import { resolveJiraIssue } from "./sources/jira";
@@ -58,6 +60,22 @@ function firstFound(alternatives: Lookup[]): Lookup {
   };
 }
 
+/** The first pass's items with their messages, raised to their minimum priorities. */
+function flagged(fresh: Signal[], first: Triage) {
+  const at = (id: string) => fresh[Number(id.slice(1)) - 1];
+  return first.items.map((i) => {
+    const ids = i.ids.filter((id) => at(id)); // the LLM may name an id that doesn't exist
+    const signals = ids.map((id) => at(id)!);
+    const item: Item = {
+      priority: raised(i.priority, signals),
+      category: i.category,
+      reason: i.reason,
+      signals,
+    };
+    return { ids, verify: i.verify ?? [], item };
+  });
+}
+
 /**
  * The look-ups the LLM asked for on the most important items at or above `minPriority`, kept to
  * what configured sources reach, such as the Slack thread of a collected message or a PR in a
@@ -71,19 +89,14 @@ export function lookups(
   minPriority: Priority,
 ): Lookup[] {
   const at = (id: string) => fresh[Number(id.slice(1)) - 1];
-  return first.items
-    .map((i) => {
-      const signals = i.ids.flatMap((id) => at(id) ?? []);
+  return flagged(fresh, first)
+    .map(({ ids, verify, item }) => {
       // PRs the messages link are always checked, so a merged one never depends on the LLM asking.
-      const linked = signals
+      const linked = item.signals
         .filter((s) => s.kind !== "github")
         .flatMap((s) => refs(s.text).filter((r) => r.startsWith("github:")))
         .map((r) => r.slice("github:".length));
-      return {
-        ...i,
-        priority: raised(i.priority, signals),
-        want: [...new Set([...(i.verify ?? []), ...linked])],
-      };
+      return { ids, priority: item.priority, want: [...new Set([...verify, ...linked])] };
     })
     .filter((i) => i.want.length && rank(i.priority) >= rank(minPriority))
     .sort((a, b) => rank(b.priority) - rank(a.priority))
@@ -102,9 +115,10 @@ export function lookups(
 }
 
 /**
- * Runs the look-ups the LLM asked for and triages once more with what they found; otherwise,
- * or when nothing was found, keeps `first`. A failed look-up is logged and skipped. `checked`
- * maps each signal key to the PRs looked up for it, so its follow-up can watch them.
+ * Runs the look-ups the LLM asked for, then research for items matching a research profile, and
+ * triages once more with what they found; otherwise, or when nothing was found, keeps `first`. A
+ * failed look-up or research run is logged and skipped. `checked` maps each signal key to the PRs
+ * looked up for it, so its follow-up can watch them.
  */
 export async function verify(
   root: string,
@@ -113,15 +127,20 @@ export async function verify(
   fresh: Signal[],
   first: Triage,
   afterHours?: Priority,
-): Promise<{ triage: Triage; checked: Map<string, string[]> }> {
-  const wanted = lookups(cfg, fresh, first, afterHours ?? cfg.notify.min_priority);
+): Promise<{ triage: Triage; checked: Map<string, string[]>; research: ResearchLog[] }> {
+  const minPriority = afterHours ?? cfg.notify.min_priority;
+  const wanted = lookups(cfg, fresh, first, minPriority);
+  const researched = cfg.research
+    ? picks(cfg.research, flagged(fresh, first), minPriority, Date.now())
+    : [];
   const checked = new Map<string, string[]>();
   for (const l of wanted) {
     const s = l.pr ? fresh[Number(l.for.slice(1)) - 1] : undefined;
     if (!l.pr || !s) continue; // the LLM may name an id that doesn't exist
     checked.set(s.key, [...(checked.get(s.key) ?? []), l.pr]);
   }
-  if (wanted.length === 0) return { triage: first, checked };
+  if (wanted.length === 0 && researched.length === 0)
+    return { triage: first, checked, research: [] };
 
   const seen = new Set(fresh.map((s) => s.key));
   const context: Context = [];
@@ -139,9 +158,26 @@ export async function verify(
       context.push({ for: l.for, signal: s });
     }
   }
-  console.log(`context: ${context.length} entries from ${wanted.map((l) => l.label).join(", ")}`);
+  // Each item's research sees what was looked up for it, and runs alongside the others.
+  const runs = await Promise.all(
+    researched.map((p) =>
+      research(
+        root,
+        cfg,
+        p,
+        context.filter((c) => p.ids.includes(c.for)),
+      ),
+    ),
+  );
+  runs.forEach(({ signal, log }, n) => {
+    if (log.error) console.error(`research ${log.profile}: ${log.error}`);
+    if (signal) context.push({ for: researched[n]!.ids[0]!, signal });
+  });
+  const labels = [...wanted.map((l) => l.label), ...researched.map((p) => `research ${p.profile}`)];
+  console.log(`context: ${context.length} entries from ${labels.join(", ")}`);
   return {
     triage: context.length ? await triage(root, cfg, fresh, context, afterHours) : first,
     checked,
+    research: runs.map((r) => r.log),
   };
 }

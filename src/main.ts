@@ -57,6 +57,7 @@ import { collectSlack, myReactions, openServer, type SlackServer } from "./sourc
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
 import { syncTodos } from "./todo";
+import type { ResearchLog } from "./research";
 import { verify } from "./verify";
 
 const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
@@ -92,6 +93,8 @@ type RunLog = {
   notified?: boolean;
   actions?: string[];
   followups?: string[];
+  /** Research runs: the item, profile, duration, cost, and any error. */
+  research?: ResearchLog[];
   failures?: string[];
 };
 
@@ -297,7 +300,13 @@ async function run(
     try {
       result = await triage(root, cfg, fresh, [], afterHours);
       try {
-        ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, afterHours));
+        let research: ResearchLog[];
+        ({
+          triage: result,
+          checked,
+          research,
+        } = await verify(root, cfg, servers, fresh, result, afterHours));
+        if (research.length) log.research = research;
       } catch (e) {
         failures.push(`context: ${message(e)}`); // the first pass still stands
       }

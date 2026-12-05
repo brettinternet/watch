@@ -7,6 +7,7 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type Config, loadConfig, sourceIds } from "./config";
+import { expand, probe } from "./research";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
 import { readChannels, readUsers, serverEnv } from "./sources/slack";
@@ -121,6 +122,7 @@ try {
 const sources = cfg?.sources;
 const tools = ["tell", "noon"];
 if (cfg) tools.push(cfg.llm.agent === "command" ? cfg.llm.command![0]! : cfg.llm.agent);
+if (cfg?.research && !tools.includes("claude")) tools.push("claude");
 if (Object.keys(sources?.slack ?? {}).length) tools.push("slack-mcp-server");
 const usesGh = Object.keys({ ...sources?.github, ...sources?.dependabot }).length > 0;
 if (usesGh) tools.push("gh");
@@ -157,6 +159,31 @@ if (usesGh) {
   const gh = run(["gh", "auth", "status"]);
   if (gh.code === 0) report("ok", "gh", "authenticated");
   else report("fail", "gh", gh.out.split("\n")[0] ?? `exit ${gh.code}`);
+}
+
+// Research: what its restricted agent gets on this host, so a server that needs signing in again
+// shows here rather than as briefs quietly missing.
+const research = cfg?.research;
+if (research) {
+  if (!Object.keys(research.profiles).length)
+    report("warn", "research", "no profiles, so nothing is researched");
+  const gone = research.repos.filter((p) => !existsSync(expand(p)));
+  if (gone.length) report("fail", "research repos", `missing: ${gone.join(", ")}`);
+  else if (research.repos.length) report("ok", "research repos", research.repos.join(", "));
+  try {
+    const { servers, tools: offered } = await probe(research);
+    for (const s of servers) {
+      const label = `research ${s.name}`;
+      const count = offered.filter((t) => t.startsWith(`mcp__${s.name}__`)).length;
+      if (s.status === "connected") report("ok", label, `connected, ${count} tools`);
+      else report("fail", label, `${s.status}; check it with claude mcp list`);
+    }
+    const absent = research.tools.filter((t) => !offered.includes(t));
+    if (absent.length) report("fail", "research tools", `not offered: ${absent.join(", ")}`);
+    else report("ok", "research tools", `${research.tools.length} allowed`);
+  } catch (e) {
+    report("fail", "research", (e as Error).message);
+  }
 }
 
 // Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.

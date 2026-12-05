@@ -54,6 +54,15 @@ sources:
 #     when: { sources: [slack/acme], min_priority: low, channels: ["#deploys"], bot: true, text: now on staging }
 #     run: scripts/verify-staging
 #   clear: null # drop a shared built-in action from triage.yaml
+# Research: an agent checks this host's read-only MCP tools and checkouts for matching items. See README.
+# research:
+#   servers: [sentry] # user-scope servers in ~/.claude.json
+#   tools: [mcp__sentry__get_issue_details, mcp__sentry__search_issues]
+#   repos: [~/dev/api]
+#   profiles:
+#     incident:
+#       when: { categories: [incident], min_priority: high }
+#       ask: Find the failing service, the first error, and recent deploys or merges.
 # Follow-ups: mirror loud ones to Apple Reminders, which then does the reminding, and tune
 # reminders; reminders: 0 leaves only the weekday-morning digest.
 # followups:
