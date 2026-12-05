@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type Issue, issuesToSignals } from "./jira";
+import { type Issue, issueStateToSignals, issuesToSignals } from "./jira";
 
 const ME = "me-1";
 const person = (accountId: string) => ({
@@ -63,4 +63,43 @@ test("keeps people's comments on my issues or mentioning me, and assignments to 
     author: "Sam Lee",
     url: "https://acme.atlassian.net/browse/OPS-1?focusedCommentId=11",
   });
+});
+
+test("a looked-up issue marks my comments and keeps only people's latest", () => {
+  const comment = (id: string, author: typeof bot, body: string) => ({
+    id,
+    author,
+    body,
+    created: at,
+  });
+  const [state, ...comments] = issueStateToSignals("acme", "https://acme.atlassian.net/", ME, {
+    key: "OPS-7",
+    fields: {
+      summary: "Rotate keys",
+      updated: at,
+      status: { name: "In Progress" },
+      priority: { name: "High" },
+      assignee: person(ME),
+      reporter: person("sam"),
+      comment: {
+        comments: [
+          comment("1", person("sam"), "first"),
+          comment("2", person("sam"), "can [~accountid:me-1] take this?"),
+          comment("3", person(ME), "on it"),
+          comment("4", bot, "transitioned"),
+          comment("5", person("pat"), "thanks [~accountid:sam]"),
+        ],
+      },
+    },
+  });
+  expect(state!.text).toBe(
+    'OPS-7 "Rotate keys": In Progress · assigned to me · High priority — https://acme.atlassian.net/browse/OPS-7',
+  );
+  expect(comments.map((c) => [c.text, c.fromMe])).toEqual([
+    ["comment: Rotate keys — can @me take this?", undefined],
+    ["comment: Rotate keys — on it", true],
+    ["comment: Rotate keys — thanks @someone", undefined],
+  ]);
+  // Same keys as collected comments, so one already in the run isn't repeated as context.
+  expect(comments[0]!.key).toBe("acme:OPS-7:c2");
 });

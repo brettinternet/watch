@@ -1,6 +1,7 @@
 import type { JiraSource } from "../config";
 import { credentials, fetchJson } from "../http";
 import type { CollectCtx, Signal } from "../signal";
+import type { Resolver } from "../verify";
 
 /** emailAddress is present only when the user's profile visibility allows it. */
 type User = { accountId: string; displayName: string; accountType: string; emailAddress?: string };
@@ -79,6 +80,10 @@ export async function collectJira(
   return issuesToSignals(name, source.url, me.accountId, issues, ctx.since);
 }
 
+/** Comment markup with mentions of me as @me and anyone else as @someone. */
+const mentions = (body: string, me: string) =>
+  body.replaceAll(`[~accountid:${me}]`, "@me").replace(/\[~accountid:[^\]]+\]/g, "@someone");
+
 /**
  * Keeps comments that mention me or land on my issues, and assignments to me, made by people
  * since `since`. App users (Automation, GitHub for Jira) and my own activity are dropped.
@@ -120,19 +125,16 @@ export function issuesToSignals(
     const comments = (issue.fields.comment?.comments ?? [])
       .filter((c) => byPerson(c.author, c.created))
       .filter((c) => mine || c.body.includes(`[~accountid:${me}]`))
-      .map((c) => {
-        const body = c.body
-          .replaceAll(`[~accountid:${me}]`, "@me")
-          .replace(/\[~accountid:[^\]]+\]/g, "@someone");
-        return signal(
+      .map((c) =>
+        signal(
           issue,
           `c${c.id}`,
           c.author,
           c.created,
-          `comment: ${summary} — ${body}`,
+          `comment: ${summary} — ${mentions(c.body, me)}`,
           `${browse}?focusedCommentId=${c.id}`,
-        );
-      });
+        ),
+      );
     const assigned = (issue.changelog?.histories ?? [])
       .filter(
         (h) =>
@@ -144,4 +146,80 @@ export function issuesToSignals(
       );
     return [...comments, ...assigned];
   });
+}
+
+type IssueState = {
+  key: string;
+  fields: {
+    summary: string;
+    updated: string;
+    status: { name: string };
+    priority: { name: string } | null;
+    assignee: User | null;
+    reporter: User | null;
+    comment: { comments: { id: string; author: User; body: string; created: string }[] };
+  };
+};
+
+const COMMENTS = 3; // latest comments looked up with an issue
+
+/** An issue asked for as "ABC-123", tried on each configured Jira site: its state and latest comments. */
+export const resolveJiraIssue: Resolver = (want, item, cfg) =>
+  /^[A-Z][A-Z0-9]*-\d+$/.test(want)
+    ? Object.entries(cfg.sources.jira).map(([name, source]) => ({
+        for: item.ids[0]!,
+        label: want,
+        fetch: async ({ env }) => {
+          const auth = jiraAuth(name, env);
+          const [me, issue] = await Promise.all([
+            jiraGet<User>(source, auth, "/rest/api/2/myself"),
+            jiraGet<IssueState>(
+              source,
+              auth,
+              `/rest/api/2/issue/${want}?fields=summary,updated,status,priority,assignee,reporter,comment`,
+            ),
+          ]);
+          return issueStateToSignals(name, source.url, me.accountId, issue);
+        },
+      }))
+    : [];
+
+export function issueStateToSignals(
+  name: string,
+  url: string,
+  me: string,
+  issue: IssueState,
+): Signal[] {
+  const { summary, updated, status, priority, assignee, reporter, comment } = issue.fields;
+  const browse = `${url.replace(/\/$/, "")}/browse/${issue.key}`;
+  const at = (iso: string) => ({
+    ts: (Date.parse(iso) / 1000).toFixed(3),
+    time: new Date(Date.parse(iso)).toISOString(),
+  });
+  const state: Signal = {
+    key: `${name}:${issue.key}:state`,
+    source: name,
+    kind: "jira",
+    channel: issue.key,
+    ...at(updated),
+    author: reporter?.displayName ?? "unknown",
+    text: `${issue.key} "${summary}": ${status.name} · ${assignee ? `assigned to ${assignee.accountId === me ? "me" : assignee.displayName}` : "unassigned"}${priority ? ` · ${priority.name} priority` : ""} — ${browse}`,
+    url: browse,
+  };
+  // People's comments only; automation and app users add noise, not context.
+  const comments = comment.comments
+    .filter((c) => c.author.accountType === "atlassian")
+    .slice(-COMMENTS)
+    .map((c): Signal => ({
+      key: `${name}:${issue.key}:c${c.id}`,
+      source: name,
+      kind: "jira",
+      channel: issue.key,
+      ...at(c.created),
+      author: c.author.displayName,
+      ...(c.author.accountId === me ? { fromMe: true as const } : {}),
+      text: `comment: ${summary} — ${mentions(c.body, me)}`,
+      url: `${browse}?focusedCommentId=${c.id}`,
+    }));
+  return [state, ...comments];
 }

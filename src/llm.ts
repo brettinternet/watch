@@ -26,7 +26,7 @@ export function triageSchema(categories: string[]) {
           .array(z.string())
           .optional()
           .describe(
-            'Look-ups needed to judge it: "thread" for its Slack thread and recent channel messages, "owner/repo#N" for a PR\'s current state, or "ABC-123" for a Linear issue\'s',
+            'Look-ups needed to judge it: "thread" for its Slack thread and recent channel messages, "owner/repo#N" for a PR\'s current state, or "ABC-123" for a Linear or Jira issue\'s',
           ),
       }),
     ),
