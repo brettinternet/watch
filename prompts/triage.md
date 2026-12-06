@@ -16,6 +16,10 @@ A github "Ready to merge:" item is my PR with every required check and review pa
 
 A github "Review requested:" item asks me directly to review a teammate's PR: normal review. Its summary line is "Name · owner/repo#N: short title → review".
 
+A github "CI failed:" item is my PR with failing checks on its latest commit: normal. Its summary line is "owner/repo#N: short title — failing checks → fix CI", without my name.
+
+A github review or comment on my PR ("Changes requested on PR #N", "Review comment on PR #N", or "Comment on PR #N") is teammate feedback on my open PR: normal review (or high if blocking), or none/low for bot noise. Start its summary line with the reviewer and PR, e.g. "Name · owner/repo#N: short summary → next step".
+
 A `mail` item is an email in my inbox. Rate it by whether the sender needs something from me: newsletters, receipts, notifications, marketing, and automated or bulk mail are none or low; a personal message or one naming something I own that wants a reply is normal; an explicitly urgent or blocking message is high. Start its summary line with the sender, e.g. "Jane Doe: short reason".
 
 ## Who it's for

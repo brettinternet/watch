@@ -122,3 +122,38 @@ test("slow-moving sources default to non-15m schedules and allow cron or false o
   expect(overridden.sources.dependabot.mine?.schedule).toBeUndefined();
   expect(overridden.sources.airquality.home?.schedule).toBeUndefined();
 });
+
+test("github source defaults to [merged] and accepts ci_failed and feedback events", () => {
+  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
+  const defaults = Config.parse({
+    ...base,
+    sources: { github: { work: { repos: ["acme/api"] } } },
+  });
+  expect(defaults.sources.github.work?.events).toEqual(["merged"]);
+
+  const all = Config.parse({
+    ...base,
+    sources: {
+      github: {
+        work: {
+          repos: ["acme/api"],
+          events: ["merged", "ready", "review", "ci_failed", "feedback"],
+        },
+      },
+    },
+  });
+  expect(all.sources.github.work?.events).toEqual([
+    "merged",
+    "ready",
+    "review",
+    "ci_failed",
+    "feedback",
+  ]);
+
+  expect(() =>
+    Config.parse({
+      ...base,
+      sources: { github: { work: { repos: ["acme/api"], events: ["unknown"] } } },
+    }),
+  ).toThrow();
+});

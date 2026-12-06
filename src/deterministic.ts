@@ -19,10 +19,23 @@ const EMERGENCY_WEATHER =
 
 function prNumber(s: Signal): string | undefined {
   return (
-    /#(\d+):(ready|review)$/.exec(s.stream ?? "")?.[1] ??
-    /#(\d+):(ready|review):/.exec(s.key)?.[1] ??
+    /#(\d+):(ready|review|ci_failed)$/.exec(s.stream ?? "")?.[1] ??
+    /#(\d+):(ready|review|ci_failed):/.exec(s.key)?.[1] ??
     /\/pull\/(\d+)(?:$|[/?#])/.exec(s.url ?? "")?.[1]
   );
+}
+
+function splitTrailingParens(s: string): [string, string] | undefined {
+  if (!s.endsWith(")")) return undefined;
+  let depth = 0;
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (s[i] === ")") depth++;
+    else if (s[i] === "(") {
+      depth--;
+      if (depth === 0) return [s.slice(0, i).trim(), s.slice(i + 1, -1).trim()];
+    }
+  }
+  return undefined;
 }
 
 function stripPrUrl(text: string, url?: string): string {
@@ -61,6 +74,25 @@ function synthesizeSignal(s: Signal, id: string): Entry | undefined {
           category: "review",
           reason: `${s.author} requested review on ${s.channel}#${num}: ${title}`,
           line: `${s.author} · ${s.channel}#${num}: ${title} → review`,
+          signal: s,
+        };
+      }
+      if (s.text.startsWith("CI failed: ")) {
+        const num = prNumber(s);
+        if (!num) return undefined;
+        const body = stripPrUrl(s.text.slice("CI failed: ".length), s.url);
+        const split = splitTrailingParens(body);
+        const title = clip(split?.[0] || body, 50);
+        const checks = split?.[1] ? clip(split[1], 40) : undefined;
+        const detail = checks ? `${title} — ${checks}` : title;
+        return {
+          id,
+          priority: raise("normal"),
+          category: "review",
+          reason: checks
+            ? `CI failed on ${s.channel}#${num} (${checks}): ${title}`
+            : `CI failed on ${s.channel}#${num}: ${title}`,
+          line: `${s.channel}#${num}: ${detail} → fix CI`,
           signal: s,
         };
       }

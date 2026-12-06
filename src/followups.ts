@@ -74,6 +74,8 @@ const firstDelay = (p: Priority, silent: boolean, first: number) =>
   !silent && rank(p) >= rank("high") ? Math.min(HOUR, first) : first;
 
 const isReview = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":review");
+const isCiFailed = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":ci_failed");
+const isFeedback = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":feedback");
 /** Kinds with a way to see an ask handled. */
 const trackable = (s: Anchor) =>
   s.kind === "slack" || s.kind === "linear" || (s.kind === "github" && !!s.stream);
@@ -102,7 +104,7 @@ const ISSUE = /^[A-Z][A-Z0-9]*-\d+$/;
  */
 export const entity = (a: Anchor): string | undefined =>
   a.kind === "github" && a.stream
-    ? `github:${a.stream.replace(/:[a-z]+$/, "").toLowerCase()}`
+    ? `github:${a.stream.replace(/:[a-z_]+$/, "").toLowerCase()}`
     : a.kind === "linear" && ISSUE.test(a.channel)
       ? `linear:${a.channel}`
       : undefined;
@@ -166,7 +168,9 @@ const line = (signals: Signal[], reason: string) => {
   const prs = [
     ...new Set(signals.flatMap((s) => (s.kind === "github" && s.stream ? [prRef(s.stream)] : []))),
   ];
-  const who = signals.some((s) => !(s.kind === "github" && s.stream) || isReview(s))
+  const who = signals.some(
+    (s) => !(s.kind === "github" && s.stream) || isReview(s) || isFeedback(s),
+  )
     ? `${last.author} · `
     : "";
   if (prs.length === 1 && signals.every((s) => s.stream === last.stream)) {
@@ -176,7 +180,7 @@ const line = (signals: Signal[], reason: string) => {
   return `${who}${prs.length ? prs.join(", ") : signals[0]!.channel}: ${reason}`;
 };
 
-const prRef = (stream: string) => stream.replace(/:[a-z]+$/, "");
+const prRef = (stream: string) => stream.replace(/:[a-z_]+$/, "");
 
 type State = "resolved" | "pending" | "open" | "unsure" | "unknown";
 
@@ -196,6 +200,17 @@ export function status(a: Anchor, ev: Evidence): { state: State; reason?: string
       // A push or failing check also unreadies a PR; it notifies again once ready.
       const pr = ev.prs.get(entity(a)!);
       if (!pr) return { state: "unknown" };
+      if (isFeedback(a)) {
+        return pr.state === "OPEN"
+          ? { state: "unknown" }
+          : { state: "resolved", reason: pr.state.toLowerCase() };
+      }
+      if (isCiFailed(a)) {
+        return {
+          state: "resolved",
+          reason: pr.state === "OPEN" ? "checks passing" : pr.state.toLowerCase(),
+        };
+      }
       return {
         state: "resolved",
         reason: pr.state === "OPEN" ? "no longer ready" : pr.state.toLowerCase(),

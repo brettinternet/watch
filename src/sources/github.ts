@@ -12,30 +12,63 @@ type Pr = {
 
 type BatchNode<T> = Partial<T> & { repository?: { nameWithOwner?: string } };
 
-type GraphqlReadyPr = {
+type StatusCheckContext = {
+  name?: string | null;
+  context?: string | null;
+  conclusion?: string | null;
+  state?: string | null;
+  completedAt?: string | null;
+  startedAt?: string | null;
+  detailsUrl?: string | null;
+  targetUrl?: string | null;
+};
+
+export type PrReview = {
+  id?: string;
+  author: { __typename?: string; login?: string } | null;
+  state: string;
+  body: string;
+  submittedAt: string | null;
+  url?: string;
+  comments?: { totalCount?: number; nodes?: { body: string; url?: string }[] };
+};
+
+export type PrComment = {
+  id?: string;
+  author: { __typename?: string; login?: string } | null;
+  body: string;
+  createdAt: string;
+  url?: string;
+  isMinimized?: boolean;
+};
+
+type GraphqlMinePr = {
   number: number;
   title: string;
   url: string;
   createdAt: string;
+  isDraft?: boolean;
   author: { login?: string } | null;
-  mergeStateStatus: string;
-  latestReviews: { nodes: { state: string; submittedAt: string | null }[] };
-  commits: {
+  mergeStateStatus?: string;
+  latestReviews?: { nodes: { state: string; submittedAt: string | null }[] };
+  commits?: {
     nodes: {
       commit: {
         statusCheckRollup: {
-          contexts: { nodes: { completedAt?: string | null; startedAt?: string | null }[] };
+          contexts: { nodes: StatusCheckContext[] };
         } | null;
       };
     }[];
   };
+  reviews?: { nodes: PrReview[] };
+  comments?: { nodes: PrComment[] };
 };
 
 type CollectResponse = {
   data: {
     viewer?: { login: string };
     merged?: { nodes: BatchNode<Pr>[] };
-    ready?: { nodes: BatchNode<GraphqlReadyPr>[] };
+    mine?: { nodes: BatchNode<GraphqlMinePr>[] };
     review?: { nodes: BatchNode<ReviewPr>[] };
   };
 };
@@ -45,10 +78,22 @@ export type OpenPr = {
   title: string;
   url: string;
   createdAt: string;
+  isDraft?: boolean;
   author: { login?: string } | null;
   mergeStateStatus: string;
   latestReviews: { state: string; submittedAt: string }[];
-  statusCheckRollup: { completedAt?: string; startedAt?: string }[];
+  statusCheckRollup: {
+    name?: string;
+    context?: string;
+    conclusion?: string;
+    state?: string;
+    completedAt?: string;
+    startedAt?: string;
+    detailsUrl?: string;
+    targetUrl?: string;
+  }[];
+  reviews?: PrReview[];
+  comments?: PrComment[];
 };
 
 export type ReviewPr = {
@@ -73,30 +118,58 @@ const MERGED_FIELD = `merged: search(query: $mergedQ, type: ISSUE, first: 100) {
     }
   }`;
 
-const READY_FIELD = `ready: search(query: $readyQ, type: ISSUE, first: 100) {
-    nodes {
-      ... on PullRequest {
-        number title url createdAt mergeStateStatus
-        author { login }
-        repository { nameWithOwner }
-        latestReviews(first: 100) { nodes { state submittedAt } }
-        commits(last: 1) {
+function mineField(opts: { ready: boolean; ciFailed: boolean; feedback: boolean }): string {
+  const parts = [
+    "number title url createdAt isDraft",
+    "author { login }",
+    "repository { nameWithOwner }",
+    ...(opts.ready
+      ? ["mergeStateStatus", "latestReviews(first: 100) { nodes { state submittedAt } }"]
+      : []),
+    ...(opts.ready || opts.ciFailed
+      ? [
+          `commits(last: 1) {
           nodes {
             commit {
               statusCheckRollup {
                 contexts(last: 100) {
                   nodes {
-                    ... on CheckRun { completedAt startedAt }
-                    ... on StatusContext { startedAt: createdAt }
+                    ... on CheckRun { name conclusion completedAt startedAt detailsUrl }
+                    ... on StatusContext { context state startedAt: createdAt targetUrl }
                   }
                 }
               }
             }
           }
-        }
+        }`,
+        ]
+      : []),
+    ...(opts.feedback
+      ? [
+          `reviews(last: 20) {
+          nodes {
+            id state body submittedAt url
+            author { __typename login }
+            comments(first: 5) { totalCount nodes { body url } }
+          }
+        }`,
+          `comments(last: 20) {
+          nodes {
+            id body createdAt url isMinimized
+            author { __typename login }
+          }
+        }`,
+        ]
+      : []),
+  ];
+  return `mine: search(query: $mineQ, type: ISSUE, first: 100) {
+    nodes {
+      ... on PullRequest {
+        ${parts.join("\n        ")}
       }
     }
   }`;
+}
 
 const REVIEW_FIELD = `review: search(query: $reviewQ, type: ISSUE, first: 100) {
     nodes {
@@ -132,28 +205,37 @@ export function repoBatches(repos: string[], maxChars = 160): string[][] {
   return batches;
 }
 
-const toOpenPr = (p: GraphqlReadyPr): OpenPr => ({
+const toOpenPr = (p: GraphqlMinePr): OpenPr => ({
   number: p.number,
   title: p.title,
   url: p.url,
   createdAt: p.createdAt,
+  ...(p.isDraft !== undefined ? { isDraft: p.isDraft } : {}),
   author: p.author,
-  mergeStateStatus: p.mergeStateStatus,
-  latestReviews: p.latestReviews.nodes.map((r) => ({
+  mergeStateStatus: p.mergeStateStatus ?? "",
+  latestReviews: (p.latestReviews?.nodes ?? []).map((r) => ({
     state: r.state,
     submittedAt: r.submittedAt ?? "",
   })),
-  statusCheckRollup: (p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(
+  statusCheckRollup: (p.commits?.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(
     (c) => ({
+      ...(c.name ? { name: c.name } : {}),
+      ...(c.context ? { context: c.context } : {}),
+      ...(c.conclusion ? { conclusion: c.conclusion } : {}),
+      ...(c.state ? { state: c.state } : {}),
       ...(c.completedAt ? { completedAt: c.completedAt } : {}),
       ...(c.startedAt ? { startedAt: c.startedAt } : {}),
+      ...(c.detailsUrl ? { detailsUrl: c.detailsUrl } : {}),
+      ...(c.targetUrl ? { targetUrl: c.targetUrl } : {}),
     }),
   ),
+  ...(p.reviews ? { reviews: p.reviews.nodes } : {}),
+  ...(p.comments ? { comments: p.comments.nodes } : {}),
 });
 
 /**
- * Merged and/or ready-to-merge PRs matching `author`, and open PRs requesting my review, across
- * the configured repos, via batched aliased GraphQL queries.
+ * Merged, ready-to-merge, CI-failing, and feedback-bearing PRs matching `author`, plus open PRs
+ * requesting my review, across the configured repos, via batched aliased GraphQL queries.
  */
 export async function collectGithub(
   name: string,
@@ -163,25 +245,31 @@ export async function collectGithub(
 ): Promise<Signal[]> {
   const hasMerged = source.events.includes("merged");
   const hasReady = source.events.includes("ready");
+  const hasCiFailed = source.events.includes("ci_failed");
+  const hasFeedback = source.events.includes("feedback");
   const hasReview = source.events.includes("review");
-  if (!source.repos.length || (!hasMerged && !hasReady && !hasReview)) return [];
+  const hasMine = hasReady || hasCiFailed || hasFeedback;
+  const needsViewer = hasReview || hasFeedback;
+  if (!source.repos.length || (!hasMerged && !hasMine && !hasReview)) return [];
 
   const since = ctx.since.slice(0, 10); // gh search takes a date: merged:>=YYYY-MM-DD
   const suffixes = [
     ...(hasMerged ? [` is:pr is:merged author:${source.author} merged:>=${since}`] : []),
-    ...(hasReady ? [` is:pr is:open author:${source.author}`] : []),
+    ...(hasMine ? [` is:pr is:open author:${source.author}`] : []),
     ...(hasReview ? [" is:pr is:open user-review-requested:@me"] : []),
   ];
   const maxClause = Math.max(40, 240 - Math.max(...suffixes.map((s) => s.length)));
   const vars = [
     ...(hasMerged ? ["$mergedQ: String!"] : []),
-    ...(hasReady ? ["$readyQ: String!"] : []),
+    ...(hasMine ? ["$mineQ: String!"] : []),
     ...(hasReview ? ["$reviewQ: String!"] : []),
   ];
   const query = `query (${vars.join(", ")}) {\n${[
-    ...(hasReview ? ["  viewer { login }"] : []),
+    ...(needsViewer ? ["  viewer { login }"] : []),
     ...(hasMerged ? [`  ${MERGED_FIELD}`] : []),
-    ...(hasReady ? [`  ${READY_FIELD}`] : []),
+    ...(hasMine
+      ? [`  ${mineField({ ready: hasReady, ciFailed: hasCiFailed, feedback: hasFeedback })}`]
+      : []),
     ...(hasReview ? [`  ${REVIEW_FIELD}`] : []),
   ].join("\n")}\n}`;
 
@@ -202,7 +290,7 @@ export async function collectGithub(
         ...(hasMerged
           ? ["-f", `mergedQ=${clause} is:pr is:merged author:${source.author} merged:>=${since}`]
           : []),
-        ...(hasReady ? ["-f", `readyQ=${clause} is:pr is:open author:${source.author}`] : []),
+        ...(hasMine ? ["-f", `mineQ=${clause} is:pr is:open author:${source.author}`] : []),
         ...(hasReview ? ["-f", `reviewQ=${clause} is:pr is:open user-review-requested:@me`] : []),
       ];
       const { data } = JSON.parse(await run(args, ctx.env)) as CollectResponse;
@@ -211,10 +299,16 @@ export async function collectGithub(
         const repo = repoOf(p);
         if (p.number && repo) signals.push(...prsToSignals(name, repo, [p as Pr]));
       }
-      for (const p of data.ready?.nodes ?? []) {
+      for (const p of data.mine?.nodes ?? []) {
         const repo = repoOf(p);
-        if (p.number && repo)
-          signals.push(...readyPrsToSignals(name, repo, [toOpenPr(p as GraphqlReadyPr)]));
+        if (!p.number || !repo) continue;
+        const open = toOpenPr(p as GraphqlMinePr);
+        if (hasReady) signals.push(...readyPrsToSignals(name, repo, [open]));
+        if (hasCiFailed) signals.push(...ciFailedPrsToSignals(name, repo, [open]));
+        if (hasFeedback)
+          signals.push(
+            ...feedbackPrsToSignals(name, repo, data.viewer?.login ?? "", ctx.since, [open]),
+          );
       }
       if (hasReview && data.viewer?.login) {
         for (const p of data.review?.nodes ?? []) {
@@ -298,6 +392,139 @@ export function readyPrsToSignals(name: string, repo: string, prs: OpenPr[]): Si
         url: p.url,
       };
     });
+}
+
+const CI_FAILED = new Set(["FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE", "ACTION_REQUIRED"]);
+
+const FEEDBACK_EXCERPT = 240;
+
+const excerpt = (body: string, max = FEEDBACK_EXCERPT) => {
+  const text = plain(body);
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+};
+
+/**
+ * Non-draft open PRs whose latest commit has failing checks. Keyed by the latest failing check's
+ * timestamp so an unchanged red PR does not repeat while a later failing push notifies again.
+ */
+export function ciFailedPrsToSignals(name: string, repo: string, prs: OpenPr[]): Signal[] {
+  const out: Signal[] = [];
+  for (const p of prs) {
+    if (p.isDraft) continue;
+    const failing = p.statusCheckRollup.filter((c) => CI_FAILED.has(c.conclusion ?? c.state ?? ""));
+    if (!failing.length) continue;
+    const times = failing
+      .map((c) => c.completedAt || c.startedAt || "")
+      .map(Date.parse)
+      .filter((t) => !Number.isNaN(t));
+    const ms = times.length ? Math.max(...times) : Date.parse(p.createdAt);
+    if (Number.isNaN(ms)) continue;
+    const names = [...new Set(failing.map((c) => c.name ?? c.context ?? "check"))];
+    const listed =
+      names.length > FAILED_NAMES
+        ? `${names.slice(0, FAILED_NAMES).join(", ")} +${names.length - FAILED_NAMES} more`
+        : names.join(", ");
+    out.push({
+      key: `${name}:${repo}:#${p.number}:ci_failed:${ms}`,
+      source: name,
+      kind: "github",
+      channel: repo,
+      stream: `${repo}#${p.number}:ci_failed`,
+      ts: (ms / 1000).toFixed(3),
+      time: new Date(ms).toISOString(),
+      author: p.author?.login ?? "unknown",
+      text: `CI failed: ${p.title} (${listed}) — ${p.url}`,
+      url: p.url,
+    });
+  }
+  return out;
+}
+
+/**
+ * Non-self reviews (CHANGES_REQUESTED or COMMENTED with body/inline comments) and issue comments
+ * on open PRs newer than `since`. Preserves `bot: true` when the author is a GitHub Bot.
+ */
+export function feedbackPrsToSignals(
+  name: string,
+  repo: string,
+  me: string,
+  since: string,
+  prs: OpenPr[],
+): Signal[] {
+  const sinceMs = Date.parse(since);
+  const isMe = (login?: string) => Boolean(me && login && login.toLowerCase() === me.toLowerCase());
+  const out: Signal[] = [];
+
+  for (const p of prs) {
+    const items: Signal[] = [];
+    for (const r of p.reviews ?? []) {
+      if (!r.submittedAt || isMe(r.author?.login)) continue;
+      if (r.state !== "CHANGES_REQUESTED" && r.state !== "COMMENTED") continue;
+      const ms = Date.parse(r.submittedAt);
+      if (Number.isNaN(ms) || (!Number.isNaN(sinceMs) && ms < sinceMs)) continue;
+
+      const body = excerpt(r.body);
+      const inlineNode = r.comments?.nodes?.find((c) => plain(c.body));
+      const inline = inlineNode ? excerpt(inlineNode.body) : "";
+      const inlineCount = r.comments?.totalCount ?? r.comments?.nodes?.length ?? 0;
+      if (r.state === "COMMENTED" && !body && !inline && inlineCount === 0) continue;
+
+      const summary =
+        body ||
+        inline ||
+        (inlineCount > 0
+          ? `${inlineCount} inline ${inlineCount === 1 ? "comment" : "comments"}`
+          : "");
+      const url = r.url || inlineNode?.url || p.url;
+      const text =
+        r.state === "CHANGES_REQUESTED"
+          ? summary
+            ? `Changes requested on PR #${p.number} "${p.title}": ${summary} — ${url}`
+            : `Changes requested on PR #${p.number} "${p.title}" — ${url}`
+          : `Review comment on PR #${p.number} "${p.title}": ${summary} — ${url}`;
+      items.push({
+        key: `${name}:${repo}:#${p.number}:feedback:${r.id ?? `review:${ms}`}`,
+        source: name,
+        kind: "github",
+        channel: repo,
+        stream: `${repo}#${p.number}:feedback`,
+        ts: (ms / 1000).toFixed(3),
+        time: new Date(ms).toISOString(),
+        author: r.author?.login ?? "unknown",
+        to: "me",
+        text,
+        url,
+        ...(r.author?.__typename === "Bot" ? { bot: true as const } : {}),
+      });
+    }
+
+    for (const c of p.comments ?? []) {
+      if (c.isMinimized || isMe(c.author?.login)) continue;
+      const ms = Date.parse(c.createdAt);
+      if (Number.isNaN(ms) || (!Number.isNaN(sinceMs) && ms < sinceMs)) continue;
+      const summary = excerpt(c.body);
+      if (!summary) continue;
+      const url = c.url || p.url;
+      items.push({
+        key: `${name}:${repo}:#${p.number}:feedback:${c.id ?? `comment:${ms}`}`,
+        source: name,
+        kind: "github",
+        channel: repo,
+        stream: `${repo}#${p.number}:feedback`,
+        ts: (ms / 1000).toFixed(3),
+        time: new Date(ms).toISOString(),
+        author: c.author?.login ?? "unknown",
+        to: "me",
+        text: `Comment on PR #${p.number} "${p.title}": ${summary} — ${url}`,
+        url,
+        ...(c.author?.__typename === "Bot" ? { bot: true as const } : {}),
+      });
+    }
+
+    items.sort((a, b) => a.time.localeCompare(b.time));
+    out.push(...items);
+  }
+  return out;
 }
 
 /**

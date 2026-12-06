@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { advance, unseen } from "../signal";
 import {
+  ciFailedPrsToSignals,
   collectGithub,
+  feedbackPrsToSignals,
   type OpenPr,
   prStateToSignals,
   prsToSignals,
@@ -177,13 +180,14 @@ test("collectGithub batches repos and events into one GraphQL call and chunks lo
             },
           ],
         },
-        ready: {
+        mine: {
           nodes: [
             {
               number: 11,
               title: "Ready PR",
               url: "https://github.com/acme/web/pull/11",
               createdAt: "2026-11-18T09:00:00Z",
+              isDraft: false,
               author: { login: "me" },
               mergeStateStatus: "CLEAN",
               repository: { nameWithOwner: "acme/web" },
@@ -197,8 +201,16 @@ test("collectGithub batches repos and events into one GraphQL call and chunks lo
                       statusCheckRollup: {
                         contexts: {
                           nodes: [
-                            { completedAt: "2026-11-19T11:00:00Z" },
-                            { startedAt: "2026-11-19T11:30:00Z" },
+                            {
+                              name: "test",
+                              conclusion: "SUCCESS",
+                              completedAt: "2026-11-19T11:00:00Z",
+                            },
+                            {
+                              context: "ci/build",
+                              state: "SUCCESS",
+                              startedAt: "2026-11-19T11:30:00Z",
+                            },
                           ],
                         },
                       },
@@ -206,6 +218,51 @@ test("collectGithub batches repos and events into one GraphQL call and chunks lo
                   },
                 ],
               },
+              reviews: { nodes: [] },
+              comments: { nodes: [] },
+            },
+            {
+              number: 13,
+              title: "Broken build",
+              url: "https://github.com/acme/api/pull/13",
+              createdAt: "2026-11-18T09:00:00Z",
+              isDraft: false,
+              author: { login: "me" },
+              mergeStateStatus: "UNSTABLE",
+              repository: { nameWithOwner: "acme/api" },
+              latestReviews: { nodes: [] },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          nodes: [
+                            {
+                              name: "unit",
+                              conclusion: "FAILURE",
+                              completedAt: "2026-11-19T13:00:00Z",
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+              reviews: {
+                nodes: [
+                  {
+                    id: "rev-1",
+                    author: { __typename: "User", login: "sam" },
+                    state: "CHANGES_REQUESTED",
+                    body: "Please handle timeouts",
+                    submittedAt: "2026-11-19T13:30:00Z",
+                    url: "https://github.com/acme/api/pull/13#pullrequestreview-1",
+                  },
+                ],
+              },
+              comments: { nodes: [] },
             },
           ],
         },
@@ -234,7 +291,7 @@ test("collectGithub batches repos and events into one GraphQL call and chunks lo
     {
       repos: ["Acme/Api", "acme/web"],
       author: "@me",
-      events: ["merged", "ready", "review"],
+      events: ["merged", "ready", "review", "ci_failed", "feedback"],
     },
     { since: "2026-11-18T00:00:00Z", env: {}, stateDir: "/tmp", vips: new Set() },
     run,
@@ -244,13 +301,214 @@ test("collectGithub batches repos and events into one GraphQL call and chunks lo
   expect(calls[0]).toContain(
     "mergedQ=repo:Acme/Api repo:acme/web is:pr is:merged author:@me merged:>=2026-11-18",
   );
-  expect(calls[0]).toContain("readyQ=repo:Acme/Api repo:acme/web is:pr is:open author:@me");
+  expect(calls[0]).toContain("mineQ=repo:Acme/Api repo:acme/web is:pr is:open author:@me");
   expect(calls[0]).toContain(
     "reviewQ=repo:Acme/Api repo:acme/web is:pr is:open user-review-requested:@me",
   );
+  // Single batched open-PR search query (`mine`) reused for ready, ci_failed, and feedback.
+  const queryArg = calls[0]!.find((a) => a.startsWith("query="))!;
+  expect(queryArg.match(/mine: search\(/g)).toHaveLength(1);
+  expect(queryArg).not.toContain("ready: search(");
+
   expect(signals.map((s) => [s.channel, s.key, s.time])).toEqual([
     ["Acme/Api", "work:Acme/Api:#10", "2026-11-19T12:00:00Z"],
     ["acme/web", "work:acme/web:#11:ready:1795087800000", "2026-11-19T11:30:00.000Z"],
+    ["Acme/Api", "work:Acme/Api:#13:ci_failed:1795093200000", "2026-11-19T13:00:00.000Z"],
+    ["Acme/Api", "work:Acme/Api:#13:feedback:rev-1", "2026-11-19T13:30:00.000Z"],
     ["Acme/Api", "work:Acme/Api:#12:review:1795096800000", "2026-11-19T14:00:00.000Z"],
+  ]);
+});
+
+test("ci_failed skips drafts, deduplicates unchanged failures, and re-emits on a later failing push", () => {
+  const makePr = (overrides: Partial<OpenPr>): OpenPr => ({
+    number: 21,
+    title: "Migrate queue",
+    url: "https://github.com/acme/api/pull/21",
+    createdAt: "2026-11-18T09:00:00Z",
+    isDraft: false,
+    author: { login: "me" },
+    mergeStateStatus: "UNSTABLE",
+    latestReviews: [],
+    statusCheckRollup: [],
+    ...overrides,
+  });
+
+  const firstRun = ciFailedPrsToSignals("work", "acme/api", [
+    makePr({
+      number: 20,
+      isDraft: true,
+      statusCheckRollup: [
+        { name: "test", conclusion: "FAILURE", completedAt: "2026-11-19T10:00:00Z" },
+      ],
+    }),
+    makePr({
+      number: 21,
+      statusCheckRollup: [
+        { name: "lint", conclusion: "SUCCESS", completedAt: "2026-11-19T10:05:00Z" },
+        { name: "cancel", conclusion: "CANCELLED", completedAt: "2026-11-19T10:06:00Z" },
+        { name: "test", conclusion: "FAILURE", completedAt: "2026-11-19T10:01:00Z" },
+        { context: "ci/deploy", state: "ERROR", startedAt: "2026-11-19T10:02:00Z" },
+      ],
+    }),
+  ]);
+
+  expect(firstRun).toHaveLength(1);
+  expect(firstRun[0]).toMatchObject({
+    stream: "acme/api#21:ci_failed",
+    time: "2026-11-19T10:02:00.000Z",
+    text: "CI failed: Migrate queue (test, ci/deploy) — https://github.com/acme/api/pull/21",
+  });
+
+  // Same commit still failing does not re-emit past the stream cursor.
+  const cursors = advance({}, firstRun);
+  const minTs = String(Date.parse("2026-11-18T00:00:00Z") / 1000);
+  expect(unseen(firstRun, cursors, minTs)).toEqual([]);
+
+  // A later push whose check fails advances the timestamp and re-emits.
+  const laterPush = ciFailedPrsToSignals("work", "acme/api", [
+    makePr({
+      number: 21,
+      statusCheckRollup: [
+        { name: "test", conclusion: "TIMED_OUT", completedAt: "2026-11-19T12:00:00Z" },
+      ],
+    }),
+  ]);
+  expect(unseen(laterPush, cursors, minTs)).toHaveLength(1);
+  expect(laterPush[0]!.text).toBe(
+    "CI failed: Migrate queue (test) — https://github.com/acme/api/pull/21",
+  );
+});
+
+test("feedback emits non-self reviews and comments newer than since and preserves bot flag", () => {
+  const pr: OpenPr = {
+    number: 30,
+    title: "Add caching",
+    url: "https://github.com/acme/api/pull/30",
+    createdAt: "2026-11-18T09:00:00Z",
+    isDraft: false,
+    author: { login: "me" },
+    mergeStateStatus: "BLOCKED",
+    latestReviews: [],
+    statusCheckRollup: [],
+    reviews: [
+      {
+        id: "r-self",
+        author: { __typename: "User", login: "Me" },
+        state: "COMMENTED",
+        body: "my own reply",
+        submittedAt: "2026-11-19T11:00:00Z",
+      },
+      {
+        id: "r-old",
+        author: { __typename: "User", login: "sam" },
+        state: "CHANGES_REQUESTED",
+        body: "stale",
+        submittedAt: "2026-11-18T23:59:00Z",
+      },
+      {
+        id: "r-approved",
+        author: { __typename: "User", login: "pat" },
+        state: "APPROVED",
+        body: "lgtm",
+        submittedAt: "2026-11-19T10:30:00Z",
+      },
+      {
+        id: "r-empty",
+        author: { __typename: "User", login: "pat" },
+        state: "COMMENTED",
+        body: "   ",
+        submittedAt: "2026-11-19T10:35:00Z",
+      },
+      {
+        id: "r-changes",
+        author: { __typename: "User", login: "sam" },
+        state: "CHANGES_REQUESTED",
+        body: "<!-- tag -->Please add a regression test",
+        submittedAt: "2026-11-19T10:00:00Z",
+        url: "https://github.com/acme/api/pull/30#pullrequestreview-10",
+      },
+      {
+        id: "r-inline",
+        author: { __typename: "User", login: "pat" },
+        state: "COMMENTED",
+        body: "",
+        submittedAt: "2026-11-19T10:15:00Z",
+        comments: {
+          totalCount: 1,
+          nodes: [
+            {
+              body: "Should this TTL be configurable?",
+              url: "https://github.com/acme/api/pull/30#discussion_r1",
+            },
+          ],
+        },
+      },
+    ],
+    comments: [
+      {
+        id: "c-self",
+        author: { __typename: "User", login: "me" },
+        body: "addressed",
+        createdAt: "2026-11-19T10:20:00Z",
+      },
+      {
+        id: "c-min",
+        author: { __typename: "User", login: "sam" },
+        body: "hidden",
+        createdAt: "2026-11-19T10:22:00Z",
+        isMinimized: true,
+      },
+      {
+        id: "c-bot",
+        author: { __typename: "Bot", login: "vercel" },
+        body: "Preview deployed",
+        createdAt: "2026-11-19T10:25:00Z",
+        url: "https://github.com/acme/api/pull/30#issuecomment-5",
+      },
+    ],
+  };
+
+  const signals = feedbackPrsToSignals("work", "acme/api", "me", "2026-11-19T00:00:00Z", [pr]);
+  expect(signals).toEqual([
+    {
+      key: "work:acme/api:#30:feedback:r-changes",
+      source: "work",
+      kind: "github",
+      channel: "acme/api",
+      stream: "acme/api#30:feedback",
+      ts: "1795082400.000",
+      time: "2026-11-19T10:00:00.000Z",
+      author: "sam",
+      to: "me",
+      text: 'Changes requested on PR #30 "Add caching": Please add a regression test — https://github.com/acme/api/pull/30#pullrequestreview-10',
+      url: "https://github.com/acme/api/pull/30#pullrequestreview-10",
+    },
+    {
+      key: "work:acme/api:#30:feedback:r-inline",
+      source: "work",
+      kind: "github",
+      channel: "acme/api",
+      stream: "acme/api#30:feedback",
+      ts: "1795083300.000",
+      time: "2026-11-19T10:15:00.000Z",
+      author: "pat",
+      to: "me",
+      text: 'Review comment on PR #30 "Add caching": Should this TTL be configurable? — https://github.com/acme/api/pull/30#discussion_r1',
+      url: "https://github.com/acme/api/pull/30#discussion_r1",
+    },
+    {
+      key: "work:acme/api:#30:feedback:c-bot",
+      source: "work",
+      kind: "github",
+      channel: "acme/api",
+      stream: "acme/api#30:feedback",
+      ts: "1795083900.000",
+      time: "2026-11-19T10:25:00.000Z",
+      author: "vercel",
+      to: "me",
+      text: 'Comment on PR #30 "Add caching": Preview deployed — https://github.com/acme/api/pull/30#issuecomment-5',
+      url: "https://github.com/acme/api/pull/30#issuecomment-5",
+      bot: true,
+    },
   ]);
 });

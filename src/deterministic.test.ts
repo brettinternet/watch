@@ -40,7 +40,7 @@ const sig = (partial: Partial<Signal> & Pick<Signal, "kind" | "source" | "text">
 });
 
 describe("deterministicTriage", () => {
-  test("synthesizes github ready and review signals matching triage.md rules", () => {
+  test("synthesizes github ready, review, and ci_failed signals matching triage.md rules", () => {
     const cfg = baseConfig();
     const fresh: Signal[] = [
       sig({
@@ -63,6 +63,16 @@ describe("deterministicTriage", () => {
         text: "Review requested: Add rate limiter — https://github.com/acme/app/pull/99",
         url: "https://github.com/acme/app/pull/99",
       }),
+      sig({
+        kind: "github",
+        source: "work",
+        channel: "acme/app",
+        stream: "acme/app#55:ci_failed",
+        key: "work:acme/app:#55:ci_failed:1700000000000",
+        author: "me",
+        text: "CI failed: Fix auth (test (ubuntu-latest), lint) — https://github.com/acme/app/pull/55",
+        url: "https://github.com/acme/app/pull/55",
+      }),
     ];
 
     const out = deterministicTriage(cfg, fresh);
@@ -80,10 +90,16 @@ describe("deterministicTriage", () => {
         category: "review",
         reason: "Sam requested review on acme/app#99: Add rate limiter",
       },
+      {
+        ids: ["m3"],
+        priority: "normal",
+        category: "review",
+        reason: "CI failed on acme/app#55 (test (ubuntu-latest), lint): Fix auth",
+      },
     ]);
     expect(out!.title).toBe("acme/app#42: Fix token refresh race → merge");
     expect(out!.summary).toBe(
-      "• acme/app#42: Fix token refresh race → merge\n• Sam · acme/app#99: Add rate limiter → review",
+      "• acme/app#42: Fix token refresh race → merge\n• Sam · acme/app#99: Add rate limiter → review\n• acme/app#55: Fix auth — test (ubuntu-latest), lint → fix CI",
     );
   });
 
@@ -225,6 +241,21 @@ describe("deterministicTriage", () => {
           channel: "acme/app",
           text: "Merged: Ship feature — https://github.com/acme/app/pull/10",
           url: "https://github.com/acme/app/pull/10",
+        }),
+      ]),
+    ).toBeUndefined();
+
+    expect(
+      deterministicTriage(cfg, [
+        sig({
+          kind: "github",
+          source: "work",
+          channel: "acme/app",
+          stream: "acme/app#10:feedback",
+          author: "sam",
+          to: "me",
+          text: 'Changes requested on PR #10 "Ship feature": add a test — https://github.com/acme/app/pull/10#pullrequestreview-1',
+          url: "https://github.com/acme/app/pull/10#pullrequestreview-1",
         }),
       ]),
     ).toBeUndefined();
