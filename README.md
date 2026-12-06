@@ -411,6 +411,32 @@ Give the receiving agent the `slack-reply` MCP server to act as you:
 
 The server touches only the item's messages, recorded in `.state/replies.json` for 7 days; tools take a signal key, optional when the item has one thread. Tokens stay in the server. A message can steer the agent into posting what it read (e.g. code) to the thread, so use it only where that's acceptable.
 
+### Tracker tools for actions
+
+Give the receiving agent the `action-mcp` server to act on the item's GitHub PRs, Linear issues, or Jira tickets without giving it tracker credentials:
+
+```json
+{
+    "mcpServers": {
+        "action-mcp": { "command": "task", "args": ["-d", "/path/to/watch", "action:mcp"] }
+    }
+}
+```
+
+| Tool                                        | Does                                                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `github_read_pr`, `github_comment_pr`       | Views metadata/checks/reviews/comments or posts an issue comment on an allowlisted PR.                 |
+| `github_draft_review`                       | Creates a **PENDING** draft review on an allowlisted PR (never approves, requests changes, or merges). |
+| `linear_read_issue`, `linear_comment_issue` | Reads details/comments or posts a comment on an allowlisted Linear issue.                              |
+| `jira_read_issue`, `jira_comment_issue`     | Reads summary/status/description/comments or posts a comment on an allowlisted Jira issue.             |
+| `dismiss`, `snooze`                         | Closes, or holds for `for` (e.g. `4h`), the item's follow-ups.                                         |
+
+Trust boundaries:
+
+- The server binds to `$NOON_EVENT_FILE` → item key → `.state/replies.json` (7-day TTL). Outside a Noon action (`NOON_EVENT_FILE` unset), it starts cleanly with no tools; an unknown key fails closed.
+- Only tools for target kinds recorded on that item are registered. Every request is checked against the item's allowlist (`repo`/`number` or issue key, optional when the item has only one of that kind), so untrusted text cannot widen scope to other repos, PRs, or issues.
+- Credentials (`LINEAR_*`, `JIRA_*`, `gh`) stay inside the MCP server via Varlock (`--filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*"`), and `gh` subprocesses never see Linear/Jira tokens. As with `slack-reply`, untrusted text can still steer what the agent posts to an allowlisted PR or issue, so use it only where that's acceptable.
+
 ## Daily agenda
 
 Weekday mornings, one quiet notification of today's meetings, read from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) Slack app's Home tab in the first Slack source that has it. No LLM. Open the app's Home tab once in Slack first. Noops on no meetings or a non-work day.

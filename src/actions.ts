@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { type Action, type Priority, rank, type When } from "./config";
+import { type Action, type Config, type Priority, rank, type When } from "./config";
+import { refs } from "./followups";
 import { compareTs, readState, type Signal, sourceId, writeState } from "./signal";
 import { readChannels } from "./sources/slack";
 
@@ -108,13 +109,46 @@ export type ReplyTarget = {
   ts: string;
   thread: string;
 };
+/** A GitHub PR allowlisted for an action's agent. */
+export type GithubTarget = { repo: string; number: number; source: string };
+/** A Linear issue allowlisted for an action's agent. */
+export type LinearTarget = { id: string; source: string };
+/** A Jira issue allowlisted for an action's agent. */
+export type JiraTarget = { key: string; source: string };
+
+export type ReplyRecord = {
+  at: number;
+  targets: ReplyTarget[];
+  keys: string[];
+  github?: GithubTarget[];
+  linear?: LinearTarget[];
+  jira?: JiraTarget[];
+};
+
 /**
- * Item key → when its action ran, where its agent may write in Slack, and its signals' keys,
- * whose follow-ups it may dismiss or snooze.
+ * Item key → when its action ran, where its agent may write in Slack/GitHub/Linear/Jira, and
+ * its signals' keys, whose follow-ups it may dismiss or snooze.
  */
-export type Replies = Record<string, { at: number; targets: ReplyTarget[]; keys: string[] }>;
+export type Replies = Record<string, ReplyRecord>;
+
+export type RecordRepliesOpts = {
+  cfg?: Config;
+  checked?: Map<string, string[]>;
+};
 
 const REPLIES_TTL_MS = 7 * 864e5;
+const ISSUE_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
+
+function githubPrNumber(s: Signal): number | undefined {
+  const raw =
+    (s.stream ? /#(\d+)(?::|$)/.exec(s.stream)?.[1] : undefined) ??
+    /:#(\d+)(?::|$)/.exec(s.key)?.[1] ??
+    (s.url ? /\/pull\/(\d+)\b/.exec(s.url)?.[1] : undefined);
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 
 /**
  * Channel name → id from a workspace's triage cache; slack-mcp-server reports an uncached
@@ -126,26 +160,119 @@ export function channelIds(stateDir: string, source: string): (name: string) => 
 }
 
 /**
- * Records what `task slack:reply` lets the item's agent touch: its Slack messages, leaving out
- * one whose channel id isn't in the triage cache, and its signals' follow-ups.
+ * Records what `task slack:reply` and `task action:mcp` let the item's agent touch: its Slack
+ * messages (leaving out any whose channel id isn't in the triage cache), its allowlisted GitHub
+ * PRs, Linear issues, and Jira issues, and its signals' follow-ups.
  */
-export function recordReplies(stateDir: string, item: Item, now: number): void {
+export function recordReplies(
+  stateDir: string,
+  item: Item,
+  now: number,
+  opts?: RecordRepliesOpts,
+): void {
+  const cfg = opts?.cfg;
+  const checked = opts?.checked;
   const lookups = new Map<string, (name: string) => string | undefined>();
   const targets: ReplyTarget[] = [];
-  for (const s of item.signals) {
-    if (s.kind !== "slack") continue;
-    let id = lookups.get(s.source);
-    if (!id) lookups.set(s.source, (id = channelIds(stateDir, s.source)));
-    const channel = id(s.channel);
-    if (channel)
-      targets.push({
-        message: s.key,
-        source: s.source,
-        channel,
-        ts: s.ts,
-        thread: s.thread ?? s.ts,
-      });
+  const githubMap = new Map<string, GithubTarget>();
+  const linearMap = new Map<string, LinearTarget>();
+  const jiraMap = new Map<string, JiraTarget>();
+
+  const repoMap = new Map<string, { repo: string; source: string }>();
+  if (cfg) {
+    for (const [source, s] of Object.entries(cfg.sources.github)) {
+      for (const repo of s.repos) repoMap.set(repo.toLowerCase(), { repo, source });
+    }
   }
+  const addGithub = (t: GithubTarget) => {
+    const k = `${t.repo.toLowerCase()}#${t.number}`;
+    if (!githubMap.has(k)) githubMap.set(k, t);
+  };
+  const addLinear = (t: LinearTarget) => {
+    const k = `${t.source}:${t.id}`;
+    if (!linearMap.has(k)) linearMap.set(k, t);
+  };
+  const addJira = (t: JiraTarget) => {
+    const k = `${t.source}:${t.key}`;
+    if (!jiraMap.has(k)) jiraMap.set(k, t);
+  };
+
+  for (const s of item.signals) {
+    if (s.kind === "slack") {
+      let id = lookups.get(s.source);
+      if (!id) lookups.set(s.source, (id = channelIds(stateDir, s.source)));
+      const channel = id(s.channel);
+      if (channel)
+        targets.push({
+          message: s.key,
+          source: s.source,
+          channel,
+          ts: s.ts,
+          thread: s.thread ?? s.ts,
+        });
+    } else if (s.kind === "github" && REPO_NAME.test(s.channel)) {
+      const n = githubPrNumber(s);
+      if (n !== undefined) {
+        if (cfg) {
+          const found = repoMap.get(s.channel.toLowerCase());
+          if (found)
+            addGithub({
+              repo: found.repo,
+              number: n,
+              source: cfg.sources.github[s.source] ? s.source : found.source,
+            });
+        } else {
+          addGithub({ repo: s.channel, number: n, source: s.source });
+        }
+      }
+    } else if (s.kind === "linear" && ISSUE_KEY.test(s.channel)) {
+      if (!cfg || cfg.sources.linear[s.source]) addLinear({ id: s.channel, source: s.source });
+    } else if (s.kind === "jira" && ISSUE_KEY.test(s.channel)) {
+      if (!cfg || cfg.sources.jira[s.source]) addJira({ key: s.channel, source: s.source });
+    }
+  }
+
+  for (const s of item.signals) {
+    const prRefs = [...refs(s.text), ...(s.url ? refs(s.url) : []), ...(checked?.get(s.key) ?? [])];
+    for (const r of prRefs) {
+      const gh = /^github:([\w.-]+\/[\w.-]+)#(\d+)$/.exec(r);
+      if (gh && cfg) {
+        const found = repoMap.get(gh[1]!.toLowerCase());
+        if (found) addGithub({ repo: found.repo, number: Number(gh[2]), source: found.source });
+      }
+    }
+
+    for (const r of checked?.get(s.key) ?? []) {
+      const linWithSource = /^linear:([^:]+):([A-Z][A-Z0-9]*-\d+)$/.exec(r);
+      if (linWithSource) {
+        const [, source, id] = linWithSource;
+        if (!cfg || cfg.sources.linear[source!]) addLinear({ id: id!, source: source! });
+        continue;
+      }
+      const linBare = /^linear:([A-Z][A-Z0-9]*-\d+)$/.exec(r);
+      if (linBare && cfg) {
+        const sources = Object.keys(cfg.sources.linear);
+        if (sources.length === 1) addLinear({ id: linBare[1]!, source: sources[0]! });
+        continue;
+      }
+      const jiraWithSource = /^jira:([^:]+):([A-Z][A-Z0-9]*-\d+)$/.exec(r);
+      if (jiraWithSource) {
+        const [, source, key] = jiraWithSource;
+        if (!cfg || cfg.sources.jira[source!]) addJira({ key: key!, source: source! });
+        continue;
+      }
+      const jiraBare = /^jira:([A-Z][A-Z0-9]*-\d+)$/.exec(r);
+      if (jiraBare && cfg) {
+        const sources = Object.keys(cfg.sources.jira);
+        if (sources.length === 1) addJira({ key: jiraBare[1]!, source: sources[0]! });
+      }
+    }
+  }
+
+  const github = [...githubMap.values()];
+  const linear = [...linearMap.values()];
+  const jira = [...jiraMap.values()];
+
   const path = join(stateDir, "replies.json");
   const replies = Object.fromEntries(
     Object.entries(readState<Replies>(path)).filter(([, r]) => now - r.at < REPLIES_TTL_MS),
@@ -154,6 +281,9 @@ export function recordReplies(stateDir: string, item: Item, now: number): void {
     at: now,
     targets: targets.sort((a, b) => compareTs(a.ts, b.ts)),
     keys: item.signals.map((s) => s.key),
+    ...(github.length ? { github } : {}),
+    ...(linear.length ? { linear } : {}),
+    ...(jira.length ? { jira } : {}),
   };
   writeState(path, replies);
 }
@@ -173,14 +303,75 @@ export function replyTarget(targets: ReplyTarget[], message?: string): ReplyTarg
   return targets.at(-1)!;
 }
 
+/** The GitHub PR named by `ref`, or the item's only allowlisted PR when omitted. */
+export function githubTarget(
+  targets: GithubTarget[],
+  ref?: { repo?: string; number?: number },
+): GithubTarget {
+  if (!targets.length) throw new Error("the item has no GitHub PRs");
+  const list = targets.map((t) => `${t.repo}#${t.number}`).join(", ");
+  const { repo, number } = ref ?? {};
+  if (repo === undefined && number === undefined) {
+    if (targets.length !== 1)
+      throw new Error(`the item spans several GitHub PRs; pass repo and number, one of: ${list}`);
+    return targets[0]!;
+  }
+  const matches = targets.filter(
+    (t) =>
+      (repo === undefined || t.repo.toLowerCase() === repo.toLowerCase()) &&
+      (number === undefined || t.number === number),
+  );
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1)
+    throw new Error(`ambiguous GitHub PR; pass both repo and number, one of: ${list}`);
+  throw new Error(`PR must be one of: ${list}`);
+}
+
+/** The Linear issue named by `id`, or the item's only allowlisted issue when omitted. */
+export function linearTarget(targets: LinearTarget[], id?: string): LinearTarget {
+  if (!targets.length) throw new Error("the item has no Linear issues");
+  const list = targets.map((t) => t.id).join(", ");
+  if (id === undefined) {
+    if (targets.length !== 1)
+      throw new Error(`the item spans several Linear issues; pass id, one of: ${list}`);
+    return targets[0]!;
+  }
+  const matches = targets.filter((t) => t.id.toUpperCase() === id.toUpperCase());
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1)
+    throw new Error(
+      `ambiguous Linear issue ${id} across sources: ${matches.map((t) => t.source).join(", ")}`,
+    );
+  throw new Error(`Linear issue must be one of: ${list}`);
+}
+
+/** The Jira issue named by `key`, or the item's only allowlisted issue when omitted. */
+export function jiraTarget(targets: JiraTarget[], key?: string): JiraTarget {
+  if (!targets.length) throw new Error("the item has no Jira issues");
+  const list = targets.map((t) => t.key).join(", ");
+  if (key === undefined) {
+    if (targets.length !== 1)
+      throw new Error(`the item spans several Jira issues; pass key, one of: ${list}`);
+    return targets[0]!;
+  }
+  const matches = targets.filter((t) => t.key.toUpperCase() === key.toUpperCase());
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1)
+    throw new Error(
+      `ambiguous Jira issue ${key} across sources: ${matches.map((t) => t.source).join(", ")}`,
+    );
+  throw new Error(`Jira issue must be one of: ${list}`);
+}
+
 /** Runs one action with the item as JSON on stdin. Returns an error message, or undefined on success. */
 export async function runAction(
   root: string,
   name: string,
   action: Action,
   item: Item,
+  opts?: RecordRepliesOpts,
 ): Promise<string | undefined> {
-  recordReplies(join(root, ".state"), item, Date.now());
+  recordReplies(join(root, ".state"), item, Date.now(), opts);
   const argv = typeof action.run === "string" ? ["/bin/sh", "-c", action.run] : action.run!;
   const proc = Bun.spawn(argv, {
     cwd: root,

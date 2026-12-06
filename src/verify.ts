@@ -191,7 +191,17 @@ export async function verify(
       console.error(`look-up ${l.label}: ${e instanceof Error ? e.message : String(e)}`);
       continue;
     }
+    const origin = fresh[Number(l.for.slice(1)) - 1];
     for (const s of [...res.value].sort((a, b) => compareTs(a.ts, b.ts))) {
+      if (
+        origin &&
+        (s.kind === "linear" || s.kind === "jira") &&
+        /^[A-Z][A-Z0-9]*-\d+$/.test(s.channel)
+      ) {
+        const ref = `${s.kind}:${s.source}:${s.channel}`;
+        const cur = checked.get(origin.key) ?? [];
+        if (!cur.includes(ref)) checked.set(origin.key, [...cur, ref]);
+      }
       if (seen.has(s.key)) continue;
       seen.add(s.key);
       context.push({ for: l.for, signal: s });

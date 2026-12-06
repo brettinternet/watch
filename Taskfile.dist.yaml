@@ -77,6 +77,21 @@ tasks:
       -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local"
       -- bun src/slack-reply.ts "{{.PRIMARY}}"
 
+  action:mcp:
+    desc: Serve item-scoped GitHub, Linear, Jira, and follow-up tools for an action's agent ($NOON_EVENT_FILE)
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        mise exec -- varlock run --no-redact-stdout --filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*" \
+          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+          -- bun src/action-mcp.ts "{{.PRIMARY}}"
+      else
+        mise exec -- bun src/action-mcp.ts "{{.PRIMARY}}"
+      fi
+
   test:
     desc: Run unit tests
     cmd: mise exec bun -- bun test

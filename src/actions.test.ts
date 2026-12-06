@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   actionRuns,
+  githubTarget,
   type Item,
   itemKey,
+  jiraTarget,
+  linearTarget,
   loudPriority,
   loudRuns,
   type Replies,
@@ -160,4 +163,129 @@ test("loud command actions below min_priority never pass none to tellArgv", () =
 
   const mixedRuns = loudRuns(actionRuns(cfg.actions, [item("none"), item("normal")], Date.now()));
   expect(loudPriority(mixedRuns)).toBe("normal");
+});
+
+test("recordReplies extracts allowlisted GitHub, Linear, and Jira targets and rejects out-of-scope refs", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "watch-actions-trackers-"));
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { review: "x" },
+    notify: {},
+    sources: {
+      github: { work: { repos: ["Acme/API", "Acme/Web"] } },
+      linear: { eng: {} },
+      jira: { corp: { url: "https://corp.atlassian.net" } },
+    },
+  });
+  const now = Date.UTC(2026, 5, 1, 12, 0);
+  // Seed an expired entry to verify 7-day TTL pruning still runs.
+  const staleItem: Item = {
+    priority: "low",
+    category: "review",
+    reason: "old",
+    signals: [sig("github", "Acme/API", "1")],
+  };
+  recordReplies(stateDir, staleItem, now - 8 * 864e5, { cfg });
+
+  const ghSig: Signal = {
+    key: "work:Acme/API:#42:review:100",
+    source: "work",
+    kind: "github",
+    channel: "Acme/API",
+    stream: "Acme/API#42:review",
+    ts: "100.000",
+    time: "",
+    author: "Sam",
+    text: "Review requested",
+    url: "https://github.com/Acme/API/pull/42",
+  };
+  const slackSig: Signal = {
+    key: "acme:#ops:200",
+    source: "acme",
+    kind: "slack",
+    channel: "#ops",
+    ts: "200.000",
+    time: "",
+    author: "Pat",
+    // Mentions configured repo (different case), unconfigured repo, and unverified issue key.
+    text: "See acme/web#7, evil/repo#99, and UNVERIFIED-55",
+  };
+  const linSig: Signal = {
+    key: "eng:n1",
+    source: "eng",
+    kind: "linear",
+    channel: "ENG-12",
+    ts: "300.000",
+    time: "",
+    author: "Lee",
+    text: "comment",
+  };
+  const jiraSig: Signal = {
+    key: "corp:OPS-7:c1",
+    source: "corp",
+    kind: "jira",
+    channel: "OPS-7",
+    ts: "400.000",
+    time: "",
+    author: "Kim",
+    text: "comment",
+  };
+  const item: Item = {
+    priority: "high",
+    category: "review",
+    reason: "Needs review",
+    signals: [ghSig, slackSig, linSig, jiraSig],
+  };
+  const checked = new Map<string, string[]>([
+    [
+      slackSig.key,
+      [
+        "github:acme/api#42", // duplicate of ghSig
+        "github:evil/other#1", // unconfigured repo
+        "linear:eng:ENG-34", // looked-up Linear issue in configured source
+        "linear:unknown:ENG-99", // unconfigured Linear source
+        "jira:corp:OPS-8", // looked-up Jira issue in configured source
+        "jira:unknown:OPS-99", // unconfigured Jira source
+      ],
+    ],
+  ]);
+
+  recordReplies(stateDir, item, now, { cfg, checked });
+  const all = readState<Replies>(join(stateDir, "replies.json"));
+  expect(all[itemKey(staleItem)]).toBeUndefined();
+
+  const rec = all[itemKey(item)]!;
+  expect(rec.github).toEqual([
+    { repo: "Acme/API", number: 42, source: "work" },
+    { repo: "Acme/Web", number: 7, source: "work" },
+  ]);
+  expect(rec.linear).toEqual([
+    { id: "ENG-12", source: "eng" },
+    { id: "ENG-34", source: "eng" },
+  ]);
+  expect(rec.jira).toEqual([
+    { key: "OPS-7", source: "corp" },
+    { key: "OPS-8", source: "corp" },
+  ]);
+
+  // Target resolvers: strict allowlist enforcement and single-target default resolution.
+  expect(() => githubTarget(rec.github!)).toThrow("several GitHub PRs");
+  expect(githubTarget(rec.github!, { repo: "acme/web", number: 7 })).toEqual({
+    repo: "Acme/Web",
+    number: 7,
+    source: "work",
+  });
+  expect(githubTarget([rec.github![0]!])).toEqual({ repo: "Acme/API", number: 42, source: "work" });
+  expect(() => githubTarget(rec.github!, { repo: "evil/repo", number: 99 })).toThrow("PR must be");
+
+  expect(() => linearTarget(rec.linear!)).toThrow("several Linear issues");
+  expect(linearTarget(rec.linear!, "eng-12")).toEqual({ id: "ENG-12", source: "eng" });
+  expect(linearTarget([rec.linear![0]!])).toEqual({ id: "ENG-12", source: "eng" });
+  expect(() => linearTarget(rec.linear!, "ENG-999")).toThrow("Linear issue must be");
+
+  expect(() => jiraTarget(rec.jira!)).toThrow("several Jira issues");
+  expect(jiraTarget(rec.jira!, "ops-8")).toEqual({ key: "OPS-8", source: "corp" });
+  expect(jiraTarget([rec.jira![0]!])).toEqual({ key: "OPS-7", source: "corp" });
+  expect(() => jiraTarget(rec.jira!, "OPS-999")).toThrow("Jira issue must be");
 });

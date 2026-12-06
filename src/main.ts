@@ -730,7 +730,7 @@ async function commitPhase(opts: {
     for (const { name, action, item } of decision.commands) {
       if (dryRun) console.log(`would run action ${name} for: ${item.reason}`);
       else {
-        const err = await runAction(root, name, action, item);
+        const err = await runAction(root, name, action, item, { cfg, checked });
         if (err) failures.push(err);
       }
     }

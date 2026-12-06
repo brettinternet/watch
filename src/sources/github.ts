@@ -233,9 +233,14 @@ export async function collectGithub(
 export async function gh(
   args: string[],
   env: CollectCtx["env"],
-  opts?: { allowPartial?: boolean },
+  opts?: { allowPartial?: boolean; stdin?: string },
 ): Promise<string> {
-  const proc = Bun.spawn(["gh", ...args], { env, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["gh", ...args], {
+    env,
+    ...(opts?.stdin !== undefined ? { stdin: new Blob([opts.stdin]) } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
