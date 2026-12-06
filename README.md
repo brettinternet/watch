@@ -588,12 +588,14 @@ task standup -- --dry-run         # add --json for structured sections on stdout
 
 ## Agent sessions
 
-`.mcp.json` (and `.pi/mcp.json`) configures two local stdio MCP servers that resolve the primary checkout's `.state/` and config so git worktrees work too:
+`.mcp.json` (and `.pi/mcp.json`) configures the unified `watch` stdio MCP server (`task mcp`), resolving the primary checkout's `.state/` and config so git worktrees work too:
 
-- `watch` (`task mcp`): reads local state without requiring Varlock secrets, exposing `inbox_recent`, `inbox_get`, `followups_list`, `followups_dismiss`, `followups_snooze`, `stats_summary`, `owners_info` (source IDs, repos, and GitHub ownership without raw coordinates or secrets), and `status`. Pass `-- --read-only` to omit `followups_dismiss` and `followups_snooze`.
-- `slack-local` (`task slack:mcp`): read-only Slack MCP using the first configured Slack source's tokens (serving no tools when Slack isn't configured on this host). Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
+- Local state tools are always available without requiring secrets: `inbox_recent`, `inbox_get`, `followups_list`, `followups_dismiss`, `followups_snooze`, `stats_summary`, `owners_info` (source IDs, repos, and GitHub ownership without raw coordinates or secrets), and `status`.
+- When `.env.local` exists (and `--no-slack` is not passed), `task mcp` loads only `SLACK_*` via Varlock and exposes read-only multi-workspace Slack tools (`slack_thread`, `slack_history`, `slack_search`, `slack_unreads`, `slack_channels`, `slack_users`). Per-workspace `slack-mcp-server` processes start lazily on the first Slack tool call, `source` defaults to the first configured workspace with tokens, and `slack_thread` accepts either an inbox `item_key`/`signal_key` or explicit `channel_id` + `thread_ts`.
+- Flags: `-- --read-only` omits `followups_dismiss` and `followups_snooze`; `-- --no-slack` (or `WATCH_MCP_SLACK=false`) disables Slack tools and skips Varlock.
+- Zero-secret mode: `task mcp:readonly` runs `--read-only --no-slack` without Varlock for untrusted repos that only need local `.state/` access.
 
-To expose `watch` in other repositories or user-scope agent configs:
+To expose `watch` in other repositories or user-scope agent configs (use `"mcp:readonly"` for zero-secret read-only access):
 
 ```json
 {
@@ -603,7 +605,7 @@ To expose `watch` in other repositories or user-scope agent configs:
 }
 ```
 
-Add `"--", "--read-only"` to `args` for strictly read-only callers.
+Pass `"--", "--read-only"` and/or `"--no-slack"` to `mcp` to restrict mutations or Slack access.
 
 ## Development
 

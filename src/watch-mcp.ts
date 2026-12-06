@@ -1,13 +1,17 @@
 /**
- * Core `watch` stdio MCP server for interactive and cross-repo agent sessions. Reads curated
+ * Unified `watch` stdio MCP server for interactive and cross-repo agent sessions. Reads curated
  * local state from the primary checkout's `.state/` directory and config without requiring
- * Varlock secrets. Pass `--read-only` to omit state-mutating follow-up tools.
+ * Varlock secrets, and lazily connects read-only per-workspace `slack-mcp-server` instances when
+ * Slack tokens are present and `--no-slack` is not set. Pass `--read-only` to omit
+ * state-mutating follow-up tools.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { channelIds } from "./actions";
 import { loadConfig, Priority, sourceIds } from "./config";
 import {
   dismissFollowup,
@@ -20,13 +24,29 @@ import { DEFAULT_INBOX_DAYS, inboxPath, queryInbox, readInbox } from "./inbox";
 import type { Owners } from "./owners";
 import { readPause } from "./pause";
 import { type Collected, readState, type SourceFailures } from "./signal";
+import { agentCacheDir, callText, connectServer, hasSlackTokens, serverEnv } from "./sources/slack";
 import { DEFAULT_STATS_DAYS, parseRunLogs, type RunLog, summarizeRuns } from "./stats";
+
+export type SlackConnector = (source: string, env: Record<string, string>) => Promise<Client>;
+
+export const WATCH_SLACK_READ_ONLY_TOOLS =
+  "channels_list,conversations_history,conversations_replies,conversations_search_messages,conversations_unreads,users_search";
+
+const WRITE_TOOL_GATES = [
+  "SLACK_MCP_ADD_MESSAGE_TOOL",
+  "SLACK_MCP_REACTION_TOOL",
+  "SLACK_MCP_MARK_TOOL",
+  "SLACK_MCP_ATTACHMENT_TOOL",
+] as const;
 
 export type WatchMcpContext = {
   primary: string;
   stateDir: string;
   readOnly: boolean;
+  noSlack: boolean;
+  env: Record<string, string | undefined>;
   now: () => number;
+  connectSlack: SlackConnector;
 };
 
 type ToolResult = {
@@ -40,6 +60,10 @@ function ok(data: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
+function textResult(text: string): ToolResult {
+  return { content: [{ type: "text", text }] };
+}
+
 function fail(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
@@ -50,6 +74,26 @@ function run(fn: () => ToolResult): ToolResult {
   } catch (e) {
     return fail(message(e));
   }
+}
+
+async function runAsync(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+  try {
+    return await fn();
+  } catch (e) {
+    return fail(message(e));
+  }
+}
+
+/** Builds a strictly read-only `slack-mcp-server` environment for one workspace. */
+export function slackReadOnlyEnv(
+  source: string,
+  env: Record<string, string | undefined>,
+  stateDir: string,
+): Record<string, string> {
+  const out = serverEnv(source, env, agentCacheDir(stateDir, source));
+  for (const gate of WRITE_TOOL_GATES) delete out[gate];
+  out.SLACK_MCP_ENABLED_TOOLS = WATCH_SLACK_READ_ONLY_TOOLS;
+  return out;
 }
 
 function sourceMatches(anchor: { kind: string; source: string }, filter: string): boolean {
@@ -296,41 +340,381 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
   );
 }
 
+type SlackRef = {
+  key: string;
+  source: string;
+  channel: string;
+  threadTs: string;
+};
+
+function resolveChannelId(stateDir: string, source: string, channel: string): string | undefined {
+  const lookup = channelIds(stateDir, source);
+  const direct = lookup(channel);
+  if (direct) return direct;
+  const alt = channel.startsWith("#") ? channel.slice(1) : `#${channel}`;
+  return lookup(alt);
+}
+
+function findSlackSignalRef(primary: string, signalKey: string): SlackRef | undefined {
+  const inbox = readInbox(inboxPath(primary));
+  for (const item of inbox.items) {
+    const s = item.signals.find((sig) => sig.kind === "slack" && sig.key === signalKey);
+    if (s) return { key: s.key, source: s.source, channel: s.channel, threadTs: s.thread ?? s.ts };
+  }
+  const skipped = inbox.skipped.find((sig) => sig.kind === "slack" && sig.key === signalKey);
+  if (skipped) {
+    return {
+      key: skipped.key,
+      source: skipped.source,
+      channel: skipped.channel,
+      threadTs: skipped.thread ?? skipped.ts,
+    };
+  }
+  const followups = readState<Followups>(ledgerPath(primary));
+  for (const loop of Object.values(followups)) {
+    const anchor = loop.anchors.find((a) => a.kind === "slack" && a.key === signalKey);
+    if (anchor) {
+      return {
+        key: anchor.key,
+        source: anchor.source,
+        channel: anchor.channel,
+        threadTs: anchor.thread ?? anchor.ts,
+      };
+    }
+  }
+  return undefined;
+}
+
+function findItemSlackRef(primary: string, itemKey: string, signalKey?: string): SlackRef {
+  const inbox = readInbox(inboxPath(primary));
+  const item = inbox.items.find((i) => i.key === itemKey);
+  if (!item) throw new Error(`no inbox item found for item_key: ${itemKey}`);
+  const slackSignals = item.signals.filter((s) => s.kind === "slack");
+  if (!slackSignals.length) throw new Error(`inbox item "${itemKey}" has no Slack signals`);
+  if (signalKey !== undefined) {
+    const match = slackSignals.find((s) => s.key === signalKey);
+    if (!match) {
+      throw new Error(
+        `no Slack signal "${signalKey}" in item "${itemKey}" (have: ${slackSignals.map((s) => s.key).join(", ")})`,
+      );
+    }
+    return {
+      key: match.key,
+      source: match.source,
+      channel: match.channel,
+      threadTs: match.thread ?? match.ts,
+    };
+  }
+  const refs = slackSignals.map((s) => ({
+    key: s.key,
+    source: s.source,
+    channel: s.channel,
+    threadTs: s.thread ?? s.ts,
+  }));
+  const distinct = new Set(refs.map((r) => `${r.source}:${r.channel}:${r.threadTs}`));
+  if (distinct.size > 1) {
+    throw new Error(
+      `inbox item "${itemKey}" spans multiple Slack threads; pass signal_key, one of: ${refs.map((r) => r.key).join(", ")}`,
+    );
+  }
+  return refs[0]!;
+}
+
+/**
+ * Registers read-only multi-workspace Slack tools on `server` when Slack is enabled and at least
+ * one configured Slack workspace has tokens. Per-workspace `slack-mcp-server` processes are
+ * started lazily on the first tool call and evicted on startup failure so transient errors retry.
+ */
+export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): void {
+  if (ctx.noSlack || ctx.env.WATCH_MCP_SLACK?.toLowerCase() === "false") return;
+  const cfg = loadConfig(ctx.primary);
+  const configured = Object.keys(cfg.sources.slack);
+  const active = configured.filter((name) => hasSlackTokens(name, ctx.env));
+  if (!active.length) return;
+
+  const defaultSource = active[0]!;
+  const sourceDesc = `Slack workspace name (default: ${defaultSource}; available: ${active.join(", ")})`;
+
+  const resolveSource = (source?: string): string => {
+    if (!source) return defaultSource;
+    if (!configured.includes(source)) {
+      throw new Error(`unknown Slack source "${source}" (configured: ${configured.join(", ")})`);
+    }
+    if (!active.includes(source)) {
+      throw new Error(
+        `Slack source "${source}" has no tokens configured (available: ${active.join(", ")})`,
+      );
+    }
+    return source;
+  };
+
+  const clients = new Map<string, Promise<Client>>();
+  const getClient = (source: string): Promise<Client> => {
+    let c = clients.get(source);
+    if (!c) {
+      const next = ctx.connectSlack(source, slackReadOnlyEnv(source, ctx.env, ctx.stateDir));
+      clients.set(source, next);
+      next.catch(() => {
+        if (clients.get(source) === next) clients.delete(source);
+      });
+      c = next;
+    }
+    return c;
+  };
+
+  const prevOnClose = server.server.onclose;
+  server.server.onclose = () => {
+    prevOnClose?.();
+    for (const c of clients.values()) c.then((x) => x.close()).catch(() => {});
+    clients.clear();
+  };
+
+  const callSlack = async (source: string, tool: string, args: Record<string, unknown>) =>
+    textResult(await callText(await getClient(source), tool, args));
+
+  server.registerTool(
+    "slack_thread",
+    {
+      description:
+        "Read a Slack thread (conversations_replies, default limit 100). Pass either item_key/signal_key (resolved from .state/inbox.json and .state/followups.json) or explicit channel_id and thread_ts.",
+      inputSchema: {
+        item_key: z.string().min(1).optional().describe("Inbox item key from .state/inbox.json"),
+        signal_key: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Slack signal key from .state/inbox.json or .state/followups.json"),
+        source: z.string().min(1).optional().describe(sourceDesc),
+        channel_id: z.string().min(1).optional().describe("Slack channel ID or channel name"),
+        thread_ts: z.string().min(1).optional().describe("Thread root timestamp"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Maximum messages to return (default: 100)"),
+        cursor: z.string().min(1).optional().describe("Pagination cursor"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const hasLookup = args.item_key !== undefined || args.signal_key !== undefined;
+        const hasExplicit = args.channel_id !== undefined || args.thread_ts !== undefined;
+        if (hasLookup && hasExplicit) {
+          throw new Error("pass either item_key/signal_key or channel_id + thread_ts, not both");
+        }
+        let source: string;
+        let channelId: string;
+        let threadTs: string;
+        if (hasLookup) {
+          const ref =
+            args.item_key !== undefined
+              ? findItemSlackRef(ctx.primary, args.item_key, args.signal_key)
+              : findSlackSignalRef(ctx.primary, args.signal_key!);
+          if (!ref) {
+            throw new Error(`no Slack signal found for signal_key: ${args.signal_key}`);
+          }
+          source = resolveSource(ref.source);
+          const resolved = resolveChannelId(ctx.stateDir, source, ref.channel);
+          if (!resolved) {
+            throw new Error(
+              `channel "${ref.channel}" not found in slack/${source} channel cache; pass an explicit channel_id`,
+            );
+          }
+          channelId = resolved;
+          threadTs = ref.threadTs;
+        } else {
+          if (!args.channel_id || !args.thread_ts) {
+            throw new Error("pass either item_key/signal_key or both channel_id and thread_ts");
+          }
+          source = resolveSource(args.source);
+          channelId = resolveChannelId(ctx.stateDir, source, args.channel_id) ?? args.channel_id;
+          threadTs = args.thread_ts;
+        }
+        return callSlack(source, "conversations_replies", {
+          channel_id: channelId,
+          thread_ts: threadTs,
+          limit: String(args.limit ?? 100),
+          ...(args.cursor ? { cursor: args.cursor } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "slack_history",
+    {
+      description: "Read recent messages from a Slack channel (conversations_history).",
+      inputSchema: {
+        source: z.string().min(1).optional().describe(sourceDesc),
+        channel_id: z.string().min(1).describe("Slack channel ID or channel name"),
+        limit: z.number().int().positive().optional().describe("Maximum messages to return"),
+        cursor: z.string().min(1).optional().describe("Pagination cursor"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const source = resolveSource(args.source);
+        const channelId =
+          resolveChannelId(ctx.stateDir, source, args.channel_id) ?? args.channel_id;
+        return callSlack(source, "conversations_history", {
+          channel_id: channelId,
+          ...(args.limit !== undefined ? { limit: String(args.limit) } : {}),
+          ...(args.cursor ? { cursor: args.cursor } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "slack_search",
+    {
+      description: "Search Slack messages (conversations_search_messages).",
+      inputSchema: {
+        source: z.string().min(1).optional().describe(sourceDesc),
+        search_query: z.string().min(1).describe("Slack search query"),
+        filter_in_channel: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Restrict search to a channel ID or #channel"),
+        filter_users_from: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Restrict search to messages from a user ID or @handle"),
+        filter_date_after: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Restrict search to messages after YYYY-MM-DD"),
+        limit: z.number().int().positive().optional().describe("Maximum results to return"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const source = resolveSource(args.source);
+        return callSlack(source, "conversations_search_messages", {
+          search_query: args.search_query,
+          ...(args.filter_in_channel ? { filter_in_channel: args.filter_in_channel } : {}),
+          ...(args.filter_users_from ? { filter_users_from: args.filter_users_from } : {}),
+          ...(args.filter_date_after ? { filter_date_after: args.filter_date_after } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "slack_unreads",
+    {
+      description: "List unread Slack conversations/messages (conversations_unreads).",
+      inputSchema: {
+        source: z.string().min(1).optional().describe(sourceDesc),
+        channel_types: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Channel types filter (e.g. all, dm, group_dm, internal, partner)"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const source = resolveSource(args.source);
+        return callSlack(source, "conversations_unreads", {
+          ...(args.channel_types ? { channel_types: args.channel_types } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "slack_channels",
+    {
+      description: "List Slack channels (channels_list).",
+      inputSchema: {
+        source: z.string().min(1).optional().describe(sourceDesc),
+        channel_types: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Comma-separated channel types (default: public_channel,private_channel; also im,mpim)",
+          ),
+        cursor: z.string().min(1).optional().describe("Pagination cursor"),
+        limit: z.number().int().positive().optional().describe("Maximum channels to return"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const source = resolveSource(args.source);
+        return callSlack(source, "channels_list", {
+          channel_types: args.channel_types ?? "public_channel,private_channel",
+          ...(args.cursor ? { cursor: args.cursor } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "slack_users",
+    {
+      description: "Search Slack workspace users (users_search).",
+      inputSchema: {
+        source: z.string().min(1).optional().describe(sourceDesc),
+        query: z.string().min(1).describe("Name, handle, or email query"),
+      },
+    },
+    (args) =>
+      runAsync(async () => {
+        const source = resolveSource(args.source);
+        return callSlack(source, "users_search", { query: args.query });
+      }),
+  );
+}
+
 /** Creates the `watch` MCP server instance. */
 export function createWatchServer(opts: {
   primary: string;
   readOnly?: boolean;
+  noSlack?: boolean;
+  env?: Record<string, string | undefined>;
   now?: () => number;
+  connectSlack?: SlackConnector;
 }): McpServer {
   const ctx: WatchMcpContext = {
     primary: opts.primary,
     stateDir: join(opts.primary, ".state"),
     readOnly: opts.readOnly ?? false,
+    noSlack: opts.noSlack ?? false,
+    env: opts.env ?? process.env,
     now: opts.now ?? Date.now,
+    connectSlack: opts.connectSlack ?? connectServer,
   };
   const server = new McpServer({ name: "watch", version: "1" });
   registerStateTools(server, ctx);
+  registerSlackTools(server, ctx);
   return server;
 }
 
 export function parseWatchMcpArgs(
   argv: string[],
   defaultPrimary = resolve(import.meta.dir, ".."),
-): { primary: string; readOnly: boolean } | { error: string } {
+): { primary: string; readOnly: boolean; noSlack: boolean } | { error: string } {
+  const usage = "usage: bun src/watch-mcp.ts [primary-dir] [--read-only] [--no-slack]";
   let primary: string | undefined;
   let readOnly = false;
+  let noSlack = false;
   for (const arg of argv) {
     if (arg === "--read-only") {
       readOnly = true;
+    } else if (arg === "--no-slack") {
+      noSlack = true;
     } else if (arg.startsWith("-")) {
-      return { error: "usage: bun src/watch-mcp.ts [primary-dir] [--read-only]" };
+      return { error: usage };
     } else if (!primary) {
       primary = arg;
     } else {
-      return { error: "usage: bun src/watch-mcp.ts [primary-dir] [--read-only]" };
+      return { error: usage };
     }
   }
-  return { primary: primary ?? defaultPrimary, readOnly };
+  return { primary: primary ?? defaultPrimary, readOnly, noSlack };
 }
 
 if (import.meta.main) {

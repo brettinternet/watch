@@ -8,13 +8,26 @@ import { type Followups, ledgerPath } from "./followups";
 import { type Inbox, inboxPath, writeInbox } from "./inbox";
 import { readState, writeState } from "./signal";
 import { appendRunLog } from "./stats";
-import { createWatchServer, parseWatchMcpArgs } from "./watch-mcp";
+import {
+  createWatchServer,
+  parseWatchMcpArgs,
+  type SlackConnector,
+  slackReadOnlyEnv,
+  WATCH_SLACK_READ_ONLY_TOOLS,
+} from "./watch-mcp";
 
 const NOW = Date.parse("2026-06-10T15:00:00Z");
 const hoursAgo = (h: number) => new Date(NOW - h * 3_600_000).toISOString();
 
-async function connectWatch(opts: { primary: string; readOnly?: boolean; now?: () => number }) {
-  const server = createWatchServer(opts);
+async function connectWatch(opts: {
+  primary: string;
+  readOnly?: boolean;
+  noSlack?: boolean;
+  env?: Record<string, string | undefined>;
+  now?: () => number;
+  connectSlack?: SlackConnector;
+}) {
+  const server = createWatchServer({ env: {}, ...opts });
   const client = new Client({ name: "watch-test", version: "1" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -206,15 +219,26 @@ function seedPrimary(): string {
   return dir;
 }
 
-test("parseWatchMcpArgs parses primary dir, --read-only, and rejects unknown flags", () => {
-  expect(parseWatchMcpArgs([], "/default")).toEqual({ primary: "/default", readOnly: false });
+test("parseWatchMcpArgs parses primary dir, --read-only, --no-slack, and rejects unknown flags", () => {
+  expect(parseWatchMcpArgs([], "/default")).toEqual({
+    primary: "/default",
+    readOnly: false,
+    noSlack: false,
+  });
   expect(parseWatchMcpArgs(["/repo", "--read-only"], "/default")).toEqual({
     primary: "/repo",
     readOnly: true,
+    noSlack: false,
   });
-  expect(parseWatchMcpArgs(["--read-only"], "/default")).toEqual({
+  expect(parseWatchMcpArgs(["--read-only", "--no-slack"], "/default")).toEqual({
     primary: "/default",
     readOnly: true,
+    noSlack: true,
+  });
+  expect(parseWatchMcpArgs(["--no-slack", "/repo"], "/default")).toEqual({
+    primary: "/repo",
+    readOnly: false,
+    noSlack: true,
   });
   expect("error" in parseWatchMcpArgs(["--unknown"], "/default")).toBe(true);
 });
@@ -381,6 +405,379 @@ test("watch MCP server omits mutation tools under --read-only and ignores expire
     const st = JSON.parse(textOf(await conn.client.callTool({ name: "status", arguments: {} })));
     expect(st.openFollowups).toBe(1);
     expect(st.pause).toBeNull();
+  } finally {
+    await conn.close();
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+type RecordedCall = { source: string; tool: string; args: Record<string, unknown> };
+
+function fakeSlackConnector(opts?: { failFirst?: Set<string> }) {
+  const connects: { source: string; env: Record<string, string> }[] = [];
+  const calls: RecordedCall[] = [];
+  const closed: string[] = [];
+  const failFirst = opts?.failFirst ?? new Set<string>();
+
+  const connectSlack: SlackConnector = async (source, env) => {
+    connects.push({ source, env });
+    if (failFirst.has(source)) {
+      failFirst.delete(source);
+      throw new Error(`startup failed for ${source}`);
+    }
+    const fake = {
+      callTool: async ({
+        name,
+        arguments: args,
+      }: {
+        name: string;
+        arguments: Record<string, unknown>;
+      }) => {
+        calls.push({ source, tool: name, args });
+        return {
+          content: [{ type: "text", text: JSON.stringify({ source, tool: name, args }) }],
+        };
+      },
+      close: async () => {
+        closed.push(source);
+      },
+    };
+    return fake as unknown as Client;
+  };
+
+  return { connectSlack, connects, calls, closed };
+}
+
+test("Slack tools are gated by tokens, --no-slack, and WATCH_MCP_SLACK=false", async () => {
+  const primary = seedPrimary();
+  const envWithToken = { SLACK_ACME_XOXP_TOKEN: "xoxp-acme" };
+  try {
+    // --no-slack omits Slack tools even when tokens exist
+    const noSlackFlag = await connectWatch({
+      primary,
+      noSlack: true,
+      env: envWithToken,
+      now: () => NOW,
+    });
+    try {
+      const { tools } = await noSlackFlag.client.listTools();
+      expect(tools.some((t) => t.name.startsWith("slack_"))).toBe(false);
+      expect(tools.some((t) => t.name === "status")).toBe(true);
+    } finally {
+      await noSlackFlag.close();
+    }
+
+    // WATCH_MCP_SLACK=false omits Slack tools even when tokens exist
+    const noSlackEnv = await connectWatch({
+      primary,
+      env: { ...envWithToken, WATCH_MCP_SLACK: "false" },
+      now: () => NOW,
+    });
+    try {
+      const { tools } = await noSlackEnv.client.listTools();
+      expect(tools.some((t) => t.name.startsWith("slack_"))).toBe(false);
+    } finally {
+      await noSlackEnv.close();
+    }
+
+    // With tokens and Slack enabled, all 6 read-only Slack tools are registered without connecting eagerly
+    const fake = fakeSlackConnector();
+    const enabled = await connectWatch({
+      primary,
+      env: envWithToken,
+      now: () => NOW,
+      connectSlack: fake.connectSlack,
+    });
+    try {
+      const { tools } = await enabled.client.listTools();
+      expect(
+        tools
+          .filter((t) => t.name.startsWith("slack_"))
+          .map((t) => t.name)
+          .sort(),
+      ).toEqual([
+        "slack_channels",
+        "slack_history",
+        "slack_search",
+        "slack_thread",
+        "slack_unreads",
+        "slack_users",
+      ]);
+      // Non-Slack tools work without ever starting slack-mcp-server
+      await enabled.client.callTool({ name: "status", arguments: {} });
+      expect(fake.connects).toHaveLength(0);
+    } finally {
+      await enabled.close();
+    }
+  } finally {
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+test("multi-workspace routing, lazy startup, retry after failed start, and read-only env enforcement", async () => {
+  const primary = seedPrimary();
+  writeFileSync(
+    join(primary, "triage.local.yaml"),
+    [
+      "sources:",
+      "  slack:",
+      "    acme: {}",
+      "    beta: {}",
+      "    gamma: {}",
+      "  github:",
+      "    acme:",
+      "      repos: [acme/api]",
+    ].join("\n"),
+  );
+  // acme has NO tokens; beta and gamma have tokens (beta is first active -> default)
+  const env: Record<string, string> = {
+    SLACK_BETA_XOXP_TOKEN: "xoxp-beta",
+    SLACK_BETA_ENABLED_TOOLS: "all",
+    SLACK_BETA_ADD_MESSAGE_TOOL: "true",
+    SLACK_BETA_REACTION_TOOL: "true",
+    SLACK_BETA_MARK_TOOL: "true",
+    SLACK_BETA_ATTACHMENT_TOOL: "true",
+    SLACK_GAMMA_XOXP_TOKEN: "xoxp-gamma",
+  };
+  const fake = fakeSlackConnector({ failFirst: new Set(["beta"]) });
+  const conn = await connectWatch({
+    primary,
+    env,
+    now: () => NOW,
+    connectSlack: fake.connectSlack,
+  });
+  try {
+    // Still lazy at startup
+    expect(fake.connects).toHaveLength(0);
+
+    // First call to beta fails startup, evicts cached promise, and next call retries and succeeds
+    const failed = await conn.client.callTool({
+      name: "slack_users",
+      arguments: { query: "pat" },
+    });
+    expect(failed.isError).toBe(true);
+    expect(textOf(failed)).toContain("startup failed for beta");
+    expect(fake.connects).toHaveLength(1);
+
+    const retried = JSON.parse(
+      textOf(await conn.client.callTool({ name: "slack_users", arguments: { query: "pat" } })),
+    );
+    expect(retried).toEqual({ source: "beta", tool: "users_search", args: { query: "pat" } });
+    expect(fake.connects).toHaveLength(2);
+
+    // Subsequent call to default (beta) reuses existing client
+    const unreads = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_unreads",
+          arguments: { channel_types: "dm" },
+        }),
+      ),
+    );
+    expect(unreads).toEqual({
+      source: "beta",
+      tool: "conversations_unreads",
+      args: { channel_types: "dm" },
+    });
+    expect(fake.connects).toHaveLength(2);
+
+    // Explicit source routes to gamma with isolated tokens
+    const channels = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_channels",
+          arguments: { source: "gamma", limit: 25 },
+        }),
+      ),
+    );
+    expect(channels).toEqual({
+      source: "gamma",
+      tool: "channels_list",
+      args: { channel_types: "public_channel,private_channel", limit: 25 },
+    });
+    expect(fake.connects).toHaveLength(3);
+
+    // Exercise slack_history and slack_search
+    const hist = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_history",
+          arguments: { channel_id: "C999", limit: 20, cursor: "cur1" },
+        }),
+      ),
+    );
+    expect(hist).toEqual({
+      source: "beta",
+      tool: "conversations_history",
+      args: { channel_id: "C999", limit: "20", cursor: "cur1" },
+    });
+
+    const search = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_search",
+          arguments: {
+            source: "gamma",
+            search_query: "outage",
+            filter_in_channel: "#incidents",
+            filter_users_from: "@pat",
+            filter_date_after: "2026-06-01",
+            limit: 10,
+          },
+        }),
+      ),
+    );
+    expect(search).toEqual({
+      source: "gamma",
+      tool: "conversations_search_messages",
+      args: {
+        search_query: "outage",
+        filter_in_channel: "#incidents",
+        filter_users_from: "@pat",
+        filter_date_after: "2026-06-01",
+        limit: 10,
+      },
+    });
+
+    // Unknown source lists configured workspaces
+    const unknown = await conn.client.callTool({
+      name: "slack_unreads",
+      arguments: { source: "nope" },
+    });
+    expect(unknown.isError).toBe(true);
+    expect(textOf(unknown)).toContain('unknown Slack source "nope"');
+    expect(textOf(unknown)).toContain("acme, beta, gamma");
+
+    // Configured workspace without tokens errors clearly
+    const missingTokens = await conn.client.callTool({
+      name: "slack_unreads",
+      arguments: { source: "acme" },
+    });
+    expect(missingTokens.isError).toBe(true);
+    expect(textOf(missingTokens)).toContain('Slack source "acme" has no tokens configured');
+
+    // Read-only enforcement: SLACK_MCP_ENABLED_TOOLS is locked and write gates are stripped
+    const betaEnv = fake.connects.find((c) => c.source === "beta")!.env;
+    expect(betaEnv.SLACK_MCP_XOXP_TOKEN).toBe("xoxp-beta");
+    expect(betaEnv.SLACK_MCP_ENABLED_TOOLS).toBe(WATCH_SLACK_READ_ONLY_TOOLS);
+    expect(betaEnv.SLACK_MCP_ENABLED_TOOLS).not.toContain("conversations_add_message");
+    expect(betaEnv.SLACK_MCP_ENABLED_TOOLS).not.toContain("reactions_add");
+    expect(betaEnv.SLACK_MCP_ENABLED_TOOLS).not.toContain("conversations_mark");
+    expect(betaEnv.SLACK_MCP_ADD_MESSAGE_TOOL).toBeUndefined();
+    expect(betaEnv.SLACK_MCP_REACTION_TOOL).toBeUndefined();
+    expect(betaEnv.SLACK_MCP_MARK_TOOL).toBeUndefined();
+    expect(betaEnv.SLACK_MCP_ATTACHMENT_TOOL).toBeUndefined();
+
+    const gammaEnv = fake.connects.find((c) => c.source === "gamma")!.env;
+    expect(gammaEnv.SLACK_MCP_XOXP_TOKEN).toBe("xoxp-gamma");
+    expect(gammaEnv.SLACK_MCP_ENABLED_TOOLS).toBe(WATCH_SLACK_READ_ONLY_TOOLS);
+
+    // Direct helper check
+    const roEnv = slackReadOnlyEnv("beta", env, join(primary, ".state"));
+    expect(roEnv.SLACK_MCP_ENABLED_TOOLS).toBe(WATCH_SLACK_READ_ONLY_TOOLS);
+  } finally {
+    await conn.close();
+    rmSync(primary, { recursive: true, force: true });
+  }
+  expect(fake.closed.sort()).toEqual(["beta", "gamma"]);
+});
+
+test("slack_thread resolves inbox item_key, signal_key (inbox/skipped/followups), and explicit channel_id/thread_ts", async () => {
+  const primary = seedPrimary();
+  const slackCache = join(primary, ".state", "slack", "acme");
+  mkdirSync(slackCache, { recursive: true });
+  writeFileSync(
+    join(slackCache, "channels_cache_v2.json"),
+    JSON.stringify([
+      { id: "C1", name: "#incidents" },
+      { id: "C2", name: "#random" },
+      { id: "D9", name: "@pat", im: true },
+    ]),
+  );
+  const fake = fakeSlackConnector();
+  const conn = await connectWatch({
+    primary,
+    env: { SLACK_ACME_XOXP_TOKEN: "xoxp-acme" },
+    now: () => NOW,
+    connectSlack: fake.connectSlack,
+  });
+  try {
+    // 1. Resolve via inbox item_key (maps #incidents -> C1 and uses thread root ts)
+    const byItem = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_thread",
+          arguments: { item_key: "item-incident" },
+        }),
+      ),
+    );
+    expect(byItem).toEqual({
+      source: "acme",
+      tool: "conversations_replies",
+      args: { channel_id: "C1", thread_ts: "1700000050.000100", limit: "100" },
+    });
+
+    // 2. Resolve via skipped signal_key (maps #random -> C2 and falls back to ts)
+    const bySkipped = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_thread",
+          arguments: { signal_key: "slack/acme:#random:1700000090.000100" },
+        }),
+      ),
+    );
+    expect(bySkipped).toEqual({
+      source: "acme",
+      tool: "conversations_replies",
+      args: { channel_id: "C2", thread_ts: "1700000090.000100", limit: "100" },
+    });
+
+    // 3. Resolve via followup anchor signal_key (maps @pat -> D9)
+    const byFollowup = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_thread",
+          arguments: { signal_key: "slack/acme:@pat:1700000010.000100" },
+        }),
+      ),
+    );
+    expect(byFollowup).toEqual({
+      source: "acme",
+      tool: "conversations_replies",
+      args: { channel_id: "D9", thread_ts: "1700000010.000100", limit: "100" },
+    });
+
+    // 4. Explicit channel_id + thread_ts + custom limit
+    const explicit = JSON.parse(
+      textOf(
+        await conn.client.callTool({
+          name: "slack_thread",
+          arguments: { channel_id: "C42", thread_ts: "1700000999.000100", limit: 25 },
+        }),
+      ),
+    );
+    expect(explicit).toEqual({
+      source: "acme",
+      tool: "conversations_replies",
+      args: { channel_id: "C42", thread_ts: "1700000999.000100", limit: "25" },
+    });
+
+    // 5. Validation errors: mixing lookup & explicit, missing args, non-Slack item
+    const mixed = await conn.client.callTool({
+      name: "slack_thread",
+      arguments: { item_key: "item-incident", channel_id: "C1", thread_ts: "1700000050.000100" },
+    });
+    expect(mixed.isError).toBe(true);
+
+    const empty = await conn.client.callTool({ name: "slack_thread", arguments: {} });
+    expect(empty.isError).toBe(true);
+
+    const nonSlack = await conn.client.callTool({
+      name: "slack_thread",
+      arguments: { item_key: "item-fyi" },
+    });
+    expect(nonSlack.isError).toBe(true);
+    expect(textOf(nonSlack)).toContain("has no Slack signals");
   } finally {
     await conn.close();
     rmSync(primary, { recursive: true, force: true });

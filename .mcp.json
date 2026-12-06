@@ -1,7 +1,6 @@
 {
   "mcpServers": {
     "noon": { "command": "mise", "args": ["exec", "--", "noon", "mcp"] },
-    "slack-local": { "command": "mise", "args": ["exec", "--", "task", "slack:mcp"] },
     "tell": { "command": "mise", "args": ["exec", "--", "tell", "mcp"] },
     "watch": { "command": "mise", "args": ["exec", "--", "task", "mcp"] }
   }

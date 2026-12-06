@@ -53,12 +53,34 @@ tasks:
     cmd: mise exec bun -- bun src/pause.ts --resume {{.CLI_ARGS}}
 
   mcp:
-    desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations
+    desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
     silent: true
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+    cmd: |
+      case " {{.CLI_ARGS}} " in
+        *" --no-slack "*)
+          mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          ;;
+        *)
+          if [ "${WATCH_MCP_SLACK:-}" != "false" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
+            mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
+              -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+              -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          else
+            mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          fi
+          ;;
+      esac
+
+  mcp:readonly:
+    desc: Serve watch MCP in zero-secret read-only mode (no Varlock, no Slack tools, no state mutations)
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" --read-only --no-slack {{.CLI_ARGS}}
 
   drafts:
     desc: Review, edit, approve, or discard staged drafts (`.state/drafts.json`)
@@ -81,21 +103,6 @@ tasks:
     preconditions:
       - sh: test -f .env.local
         msg: .env.local is missing; run task init
-
-  slack:mcp:
-    desc: Serve Slack MCP over stdio for agent sessions; `-- <source>` picks a workspace
-    silent: true
-    vars:
-      PRIMARY:
-        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: |
-      if [ -f "{{.PRIMARY}}/.env.local" ]; then
-        mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
-          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-          -- bun src/slack-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-      else
-        mise exec -- bun src/slack-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-      fi
 
   slack:reply:
     desc: Serve Slack replies to one triaged item's threads for an action's agent ($NOON_EVENT_FILE); `-- --draft-only` disables direct posting
