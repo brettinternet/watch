@@ -60,6 +60,21 @@ tasks:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
     cmd: mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
 
+  drafts:
+    desc: Review, edit, approve, or discard staged drafts (`.state/drafts.json`)
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        mise exec -- varlock run --no-redact-stdout \
+          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+          -- bun src/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
+      else
+        mise exec -- bun src/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
+      fi
+
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
     cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"
@@ -83,29 +98,33 @@ tasks:
       fi
 
   slack:reply:
-    desc: Serve Slack replies to one triaged item's threads for an action's agent ($NOON_EVENT_FILE)
-    silent: true
-    vars:
-      PRIMARY:
-        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: >-
-      mise exec -- varlock run --no-redact-stdout --filter "SLACK_*"
-      -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local"
-      -- bun src/slack-reply.ts "{{.PRIMARY}}"
-
-  action:mcp:
-    desc: Serve item-scoped GitHub, Linear, Jira, and follow-up tools for an action's agent ($NOON_EVENT_FILE)
+    desc: Serve Slack replies to one triaged item's threads for an action's agent ($NOON_EVENT_FILE); `-- --draft-only` disables direct posting
     silent: true
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
     cmd: |
       if [ -f "{{.PRIMARY}}/.env.local" ]; then
-        mise exec -- varlock run --no-redact-stdout --filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*" \
+        mise exec -- varlock run --no-redact-stdout --filter "SLACK_*,PUSHOVER_*" \
           -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-          -- bun src/action-mcp.ts "{{.PRIMARY}}"
+          -- bun src/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       else
-        mise exec -- bun src/action-mcp.ts "{{.PRIMARY}}"
+        mise exec -- bun src/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+      fi
+
+  action:mcp:
+    desc: Serve item-scoped GitHub, Linear, Jira, and follow-up tools for an action's agent ($NOON_EVENT_FILE); `-- --draft-only` disables direct posting
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        mise exec -- varlock run --no-redact-stdout --filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*" \
+          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+          -- bun src/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+      else
+        mise exec -- bun src/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       fi
 
   test:

@@ -129,6 +129,7 @@ test("registers only tools for recorded target kinds and enforces strict scope o
       "github_draft_review",
       "github_read_pr",
       "snooze",
+      "stage_draft",
     ]);
 
     // Out-of-scope repo and PR number are rejected without calling gh.
@@ -262,6 +263,7 @@ test("registers only tools for recorded target kinds and enforces strict scope o
       "linear_comment_issue",
       "linear_read_issue",
       "snooze",
+      "stage_draft",
     ]);
 
     // Out-of-scope Linear and Jira issues are rejected without calling the APIs.

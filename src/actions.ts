@@ -89,6 +89,15 @@ export function minimalEnv(env: Record<string, string | undefined>) {
   return out;
 }
 
+/** Minimal env for `gh`: preserves gh/system vars while stripping Linear, Jira, Slack, and Pushover secrets. */
+export function ghEnv(env: Record<string, string | undefined>): Record<string, string> {
+  const out = minimalEnv(env);
+  for (const [k, v] of Object.entries(env)) {
+    if (v && (k.startsWith("GH_") || k.startsWith("GITHUB_"))) out[k] = v;
+  }
+  return out;
+}
+
 export function actionEnv(env: Record<string, string | undefined>, name: string, item: Item) {
   return {
     ...minimalEnv(env),

@@ -485,9 +485,10 @@ Give the receiving agent the `slack-reply` MCP server to act as you:
 | `react`             | Adds an emoji to the message, or with `thread`, its root.                                           |
 | `mark_read`         | Marks a channel message and everything before it read, only while unread; a reply marks its thread. |
 | `save`              | Saves the message, with optional `remind_in` (e.g. `2h`).                                           |
+| `stage_draft`       | Stages a draft reply in `.state/drafts.json` and notifies you via Tell instead of posting directly. |
 | `dismiss`, `snooze` | Closes, or holds for `for` (e.g. `4h`), the item's follow-ups.                                      |
 
-The server touches only the item's messages, recorded in `.state/replies.json` for 7 days; tools take a signal key, optional when the item has one thread. Tokens stay in the server. A message can steer the agent into posting what it read (e.g. code) to the thread, so use it only where that's acceptable.
+The server touches only the item's messages, recorded in `.state/replies.json` for 7 days; tools take a signal key, optional when the item has one thread. Tokens stay in the server. A message can steer the agent into posting what it read (e.g. code) to the thread, so use `--draft-only` (below) for untrusted channels or direct posting only where that's acceptable.
 
 ### Tracker tools for actions
 
@@ -507,13 +508,46 @@ Give the receiving agent the `action-mcp` server to act on the item's GitHub PRs
 | `github_draft_review`                       | Creates a **PENDING** draft review on an allowlisted PR (never approves, requests changes, or merges). |
 | `linear_read_issue`, `linear_comment_issue` | Reads details/comments or posts a comment on an allowlisted Linear issue.                              |
 | `jira_read_issue`, `jira_comment_issue`     | Reads summary/status/description/comments or posts a comment on an allowlisted Jira issue.             |
+| `stage_draft`                               | Stages a draft comment in `.state/drafts.json` and notifies you via Tell instead of posting directly.  |
 | `dismiss`, `snooze`                         | Closes, or holds for `for` (e.g. `4h`), the item's follow-ups.                                         |
 
 Trust boundaries:
 
 - The server binds to `$NOON_EVENT_FILE` → item key → `.state/replies.json` (7-day TTL). Outside a Noon action (`NOON_EVENT_FILE` unset), it starts cleanly with no tools; an unknown key fails closed.
 - Only tools for target kinds recorded on that item are registered. Every request is checked against the item's allowlist (`repo`/`number` or issue key, optional when the item has only one of that kind), so untrusted text cannot widen scope to other repos, PRs, or issues.
-- Credentials (`LINEAR_*`, `JIRA_*`, `gh`) stay inside the MCP server via Varlock (`--filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*"`), and `gh` subprocesses never see Linear/Jira tokens. As with `slack-reply`, untrusted text can still steer what the agent posts to an allowlisted PR or issue, so use it only where that's acceptable.
+- Credentials (`LINEAR_*`, `JIRA_*`, `gh`) stay inside the MCP server via Varlock (`--filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*"`), and `gh` subprocesses never see Linear/Jira tokens. As with `slack-reply`, untrusted text can still steer what the agent posts to an allowlisted PR or issue, so use `--draft-only` when human approval is required.
+
+### Draft-and-approve staging
+
+To let background action agents prepare replies and comments without unsupervised posting, run `slack:reply` or `action:mcp` with `--draft-only` (or `WATCH_DRAFT_ONLY=true`):
+
+```json
+{
+    "mcpServers": {
+        "slack-reply": {
+            "command": "task",
+            "args": ["-d", "/path/to/watch", "slack:reply", "--", "--draft-only"]
+        },
+        "action-mcp": {
+            "command": "task",
+            "args": ["-d", "/path/to/watch", "action:mcp", "--", "--draft-only"]
+        }
+    }
+}
+```
+
+In `--draft-only` mode, direct posting/write tools (`reply`, `react`, `mark_read`, `save`, `github_comment_pr`, `github_draft_review`, `linear_comment_issue`, `jira_comment_issue`) are omitted; the agent gets only read tools, allowlist-checked `stage_draft`, and follow-up controls (`dismiss`, `snooze`).
+
+Each `stage_draft` call writes a pending draft to `.state/drafts.json` (mode `0600`, 7-day TTL) and sends a concise Tell notification naming the draft ID and target. Review and send drafts from the CLI:
+
+```sh
+task drafts                           # list pending drafts (ID, age, target, rationale, preview)
+task drafts -- list --json            # machine-readable JSON array of pending drafts
+task drafts -- show <id>              # print full draft target, rationale, and text (prefix match)
+task drafts -- edit <id>              # edit draft text in $EDITOR
+task drafts -- approve <id>           # post via the scoped source client and mark sent (--dismiss closes matching follow-ups)
+task drafts -- discard <id>           # mark draft discarded
+```
 
 ## Daily agenda
 
