@@ -2,6 +2,10 @@ version: 1
 project:
   id: github.com/brettinternet/watch
   name: watch
+git:
+  autoCommit: true
+coordination:
+  worklease: {}
 sources:
   - id: tasks
     type: native

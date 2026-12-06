@@ -5,6 +5,7 @@ noon = "github:brettinternet/noon"
 slack-mcp-server = "github:korotovsky/slack-mcp-server"
 tell = "github:brettinternet/tell"
 varlock = "github:dmno-dev/varlock"
+worklease = "github:brettinternet/worklease"
 
 [tools]
 betterleaks = "1.10.1"
@@ -16,6 +17,7 @@ slack-mcp-server = { version = "latest", bin = "slack-mcp-server" }
 task = "3.55.0"
 tell = { version = "latest", minimum_release_age = "0" }
 varlock = { version = "1.22.0", version_prefix = "varlock@" }
+worklease = { version = "latest", minimum_release_age = "0" }
 worktrunk = "latest"
 
 [settings]
