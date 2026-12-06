@@ -1,11 +1,20 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Config } from "./config";
 import { type Followups, ledgerPath, type Loop } from "./followups";
 import type { Triage } from "./llm";
 import {
+  buildTriageJson,
   collectPhase,
   commitPhase,
   decideDelivery,
@@ -13,7 +22,9 @@ import {
   exitCode,
   main,
   NOOP,
+  parseMainArgs,
   planRun,
+  runMain,
 } from "./main";
 import { writePause } from "./pause";
 import { type CollectCtx, type Cursors, readState, type Signal, writeState } from "./signal";
@@ -794,5 +805,73 @@ test("main exits 78 in all pause mode, logs run in runs.jsonl, and skips cursors
     expect(entry.notified).toBeUndefined();
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runMain --dry-run --json emits structured JSON on stdout and routes human logs to stderr", async () => {
+  expect(parseMainArgs(["--dry-run", "--json"])).toEqual({ dryRun: true, json: true });
+  expect("error" in parseMainArgs(["--bogus"])).toBe(true);
+  expect(buildTriageJson({ failures: ["llm: timeout"] })).toEqual({
+    priority: "none",
+    title: "",
+    summary: "",
+    items: [],
+    actions: [],
+    still: [],
+    failures: ["llm: timeout"],
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "watch-main-json-"));
+  const stdoutLogs: string[] = [];
+  const stderrLogs: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (m: string) => stdoutLogs.push(m);
+  console.error = (m: string) => stderrLogs.push(m);
+  try {
+    copyFileSync(resolve(import.meta.dir, "..", "triage.yaml"), join(dir, "triage.yaml"));
+    writeFileSync(
+      join(dir, "triage.local.yaml"),
+      "sources:\n  github:\n    acme:\n      repos: [acme/api]\n      events: [review]\n",
+    );
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const reviewSignal: Signal = {
+      key: "github/acme:acme/api#42:review:1",
+      source: "acme",
+      kind: "github",
+      channel: "acme/api",
+      stream: "acme/api#42:review",
+      ts: nowSec,
+      time: new Date().toISOString(),
+      author: "sam",
+      text: "Review requested: Fix token refresh",
+      url: "https://github.com/acme/api/pull/42",
+    };
+    const code = await runMain({
+      dryRun: true,
+      json: true,
+      root: dir,
+      collectors: [["github/acme", async () => [reviewSignal]]],
+    });
+    expect(code).toBe(NOOP);
+    // Stdout must contain ONLY valid JSON (one payload), while progress logs went to stderr
+    expect(stdoutLogs).toHaveLength(1);
+    const parsed = JSON.parse(stdoutLogs[0]!);
+    expect(parsed).toMatchObject({
+      priority: "normal",
+      actions: [],
+      still: [],
+      failures: [],
+    });
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]).toMatchObject({
+      priority: "normal",
+      category: "review",
+    });
+    expect(stderrLogs.some((l) => l.includes("1 unread, 1 new"))).toBe(true);
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Item } from "./actions";
 import { Config, inWorkHours, nextWorkStart } from "./config";
 import * as F from "./followups";
 import type { Evidence, Followups } from "./followups";
-import type { Signal } from "./signal";
+import { type Signal, writeState } from "./signal";
 import type { JiraOutcome } from "./sources/jira";
 import type { Mine } from "./sources/slack";
 
@@ -520,4 +523,53 @@ test("unread_only mail asks open follow-ups and close when read, guarded by max_
   const m1Read = update(ledger, mailEv([m2], 3));
   expect(open(m1Read)).toHaveLength(1);
   expect(Object.values(m1Read).find((l) => l.closed)?.closed?.reason).toBe("read in Mail");
+});
+
+test("cli --json lists, snoozes, and dismisses follow-ups as valid JSON", () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-followups-cli-"));
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (m: string) => logs.push(m);
+  try {
+    mkdirSync(join(dir, ".state"), { recursive: true });
+    const now = at(9, 10);
+    const openLoop: F.Loop = {
+      ask: "Sam · #eng: review PR",
+      priority: "high",
+      anchors: [slack("review PR", now - 3_600_000)],
+      opened: new Date(now - 3_600_000).toISOString(),
+      next: new Date(now).toISOString(),
+      reminded: [],
+    };
+    const closedLoop: F.Loop = {
+      ask: "Pat · @pat: handled",
+      priority: "normal",
+      anchors: [],
+      opened: new Date(now - 7_200_000).toISOString(),
+      next: new Date(now - 3_600_000).toISOString(),
+      reminded: [],
+      closed: { at: new Date(now - 1_800_000).toISOString(), reason: "replied in Slack" },
+    };
+    writeState(F.ledgerPath(dir), { abc123def456: openLoop, zzz999: closedLoop });
+
+    expect(F.cli(["list", "--json"], dir, now)).toBe(0);
+    const listed = JSON.parse(logs.join("\n"));
+    expect(listed.open.map((l: F.FollowupEntry) => l.id)).toEqual(["abc123def456"]);
+    expect(listed.closed.map((l: F.FollowupEntry) => l.id)).toEqual(["zzz999"]);
+
+    logs.length = 0;
+    expect(F.cli(["snooze", "abc123", "4h", "--json"], dir, now)).toBe(0);
+    const snoozed = JSON.parse(logs.join("\n"));
+    expect(snoozed.id).toBe("abc123def456");
+    expect(snoozed.snoozed).toBe(new Date(now + 4 * 3_600_000).toISOString());
+
+    logs.length = 0;
+    expect(F.cli(["done", "abc123", "--json"], dir, now)).toBe(0);
+    const dismissed = JSON.parse(logs.join("\n"));
+    expect(dismissed.id).toBe("abc123def456");
+    expect(dismissed.closed).toEqual({ at: new Date(now).toISOString(), reason: "dismissed" });
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

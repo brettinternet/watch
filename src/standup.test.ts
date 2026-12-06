@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { Config } from "./config";
 import {
   consolidate,
   githubPrs,
   type Line,
+  parseStandupArgs,
   prLines,
+  runStandup,
   type StandupPr,
   standupWindow,
 } from "./standup";
@@ -158,4 +163,57 @@ test("githubPrs batches repos and searches into one aliased GraphQL call and ded
   expect(calls[0]).toContain("open=repo:acme/api repo:acme/web is:pr author:@me is:open");
   expect(result.me).toBe("me");
   expect(result.prs.map((p) => p.url)).toEqual([shared.url, reviewed.url]);
+});
+
+test("runStandup --dry-run --json emits structured JSON on stdout", async () => {
+  expect(parseStandupArgs(["--dry-run", "--json"])).toEqual({ dryRun: true, json: true });
+  expect("error" in parseStandupArgs(["--bogus"])).toBe(true);
+
+  const dir = mkdtempSync(join(tmpdir(), "watch-standup-json-"));
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (m: string) => logs.push(m);
+  try {
+    copyFileSync(resolve(import.meta.dir, "..", "triage.yaml"), join(dir, "triage.yaml"));
+    const monday = new Date(2026, 10, 30, 8, 0);
+    const code = await runStandup({
+      dryRun: true,
+      json: true,
+      root: dir,
+      now: monday,
+      collectFn: async () => ({
+        tasks: 1,
+        done: ["Merged api#1 Fix hashes"],
+        now: ["api#2 Add retries (awaiting review)"],
+        failed: [],
+      }),
+    });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed).toMatchObject({
+      status: "ok",
+      done: ["Merged api#1 Fix hashes"],
+      now: ["api#2 Add retries (awaiting review)"],
+      failed: [],
+    });
+    expect(parsed.title).toContain("Standup:");
+
+    logs.length = 0;
+    const noopCode = await runStandup({
+      dryRun: true,
+      json: true,
+      root: dir,
+      now: new Date(2026, 10, 29, 8, 0),
+    });
+    expect(noopCode).toBe(78);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({
+      status: "noop",
+      reason: "not a work day",
+      done: [],
+      now: [],
+    });
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

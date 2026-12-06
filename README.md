@@ -264,11 +264,12 @@ Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source c
 Non-dry runs also persist full triaged items (with research briefs, all URLs, signal metadata, and 500-char text previews) and skipped-signal audit records (`backlog_capped`, `dropped_by_llm`, `below_threshold`) to `.state/inbox.json` (mode `0600`), retaining the last 7 days capped at 200 items and 300 skipped records.
 
 ```sh
-task stats                  # summary of the last 7 days
+task stats                  # summary of the last 7 days (--json for machine-readable output)
 task stats -- --days 30     # custom window
 task inbox                  # recent triaged items (default --days 2) with full reasons and URLs
 task inbox -- --skipped     # audit signals that were capped, dropped by LLM, or below threshold
 task inbox -- --all --query "deploy" --json
+task triage -- --dry-run --json
 jq -c 'select(.notified)' .state/runs.jsonl
 ```
 
@@ -352,6 +353,7 @@ Reminders ride on the next notification as "Still open:", or go out alone at `lo
 
 ```sh
 task followups                  # open and recently closed (.state/followups.json)
+task followups -- list --json
 task followups -- done <id>
 task followups -- snooze <id> 1d
 ```
@@ -518,7 +520,7 @@ Trust boundaries:
 Weekday mornings, one quiet notification of today's meetings, read from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) Slack app's Home tab in the first Slack source that has it. No LLM. Open the app's Home tab once in Slack first. Noops on no meetings or a non-work day.
 
 ```sh
-task agenda -- --dry-run
+task agenda -- --dry-run          # add --json for Meeting[] on stdout
 ```
 
 ## Daily standup
@@ -547,12 +549,27 @@ standup:
 ```
 
 ```sh
-task standup -- --dry-run
+task standup -- --dry-run         # add --json for structured sections on stdout
 ```
 
 ## Agent sessions
 
-`.mcp.json` (and `.pi/mcp.json`) adds a read-only `slack-local` MCP server via `task slack:mcp`, using the first configured Slack source's tokens from the primary checkout so worktrees work too (serving no tools when Slack isn't configured on this host). Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
+`.mcp.json` (and `.pi/mcp.json`) configures two local stdio MCP servers that resolve the primary checkout's `.state/` and config so git worktrees work too:
+
+- `watch` (`task mcp`): reads local state without requiring Varlock secrets, exposing `inbox_recent`, `inbox_get`, `followups_list`, `followups_dismiss`, `followups_snooze`, `stats_summary`, `owners_info` (source IDs, repos, and GitHub ownership without raw coordinates or secrets), and `status`. Pass `-- --read-only` to omit `followups_dismiss` and `followups_snooze`.
+- `slack-local` (`task slack:mcp`): read-only Slack MCP using the first configured Slack source's tokens (serving no tools when Slack isn't configured on this host). Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
+
+To expose `watch` in other repositories or user-scope agent configs:
+
+```json
+{
+    "mcpServers": {
+        "watch": { "command": "task", "args": ["-d", "/path/to/watch", "mcp"] }
+    }
+}
+```
+
+Add `"--", "--read-only"` to `args` for strictly read-only callers.
 
 ## Development
 

@@ -398,23 +398,69 @@ async function collect(cfg: Config, from: Date, to: Date, env: Env) {
   };
 }
 
-async function main(dryRun: boolean): Promise<number> {
-  const root = resolve(import.meta.dir, "..");
+export type StandupJson = {
+  status: "ok" | "noop";
+  reason?: string;
+  title?: string;
+  window?: { from: string; to: string };
+  done: string[];
+  now: string[];
+  failed: string[];
+};
+
+export function parseStandupArgs(
+  args: string[],
+): { dryRun: boolean; json: boolean } | { error: string } {
+  if (args.some((a) => a !== "--dry-run" && a !== "--json")) {
+    return { error: "usage: bun src/standup.ts [--dry-run] [--json]" };
+  }
+  return { dryRun: args.includes("--dry-run"), json: args.includes("--json") };
+}
+
+export async function runStandup(opts: {
+  dryRun: boolean;
+  json?: boolean;
+  root?: string;
+  now?: Date;
+  collectFn?: typeof collect;
+}): Promise<number> {
+  const { dryRun, json = false } = opts;
+  const root = opts.root ?? resolve(import.meta.dir, "..");
   const cfg = loadConfig(root);
-  const now = new Date();
+  const now = opts.now ?? new Date();
+  const emitJson = (payload: StandupJson) => console.log(JSON.stringify(payload, null, 2));
+
   if (cfg.work_hours && !workDay(cfg.work_hours, now)) {
-    console.log("not a work day; skipping");
+    if (json) emitJson({ status: "noop", reason: "not a work day", done: [], now: [], failed: [] });
+    else console.log("not a work day; skipping");
     return NOOP;
   }
   const { from, to } = standupWindow(cfg.work_hours, now);
-  const { tasks, done, now: open, failed } = await collect(cfg, from, to, process.env);
+  const window = { from: from.toISOString(), to: to.toISOString() };
+  const {
+    tasks,
+    done,
+    now: open,
+    failed,
+  } = await (opts.collectFn ?? collect)(cfg, from, to, process.env);
   if (tasks === 0) {
-    console.log("no github, linear, or jira source; skipping");
+    if (json)
+      emitJson({
+        status: "noop",
+        reason: "no github, linear, or jira source",
+        window,
+        done: [],
+        now: [],
+        failed: [],
+      });
+    else console.log("no github, linear, or jira source; skipping");
     return NOOP;
   }
   if (done.length === 0 && open.length === 0) {
     if (failed.length) throw new Error(`couldn't read ${failed.join(", ")}`);
-    console.log("nothing to report");
+    if (json)
+      emitJson({ status: "noop", reason: "nothing to report", window, done: [], now: [], failed });
+    else console.log("nothing to report");
     return NOOP;
   }
   const day = from.toLocaleDateString("en-US", {
@@ -431,24 +477,26 @@ async function main(dryRun: boolean): Promise<number> {
     ].join("\n"),
     900,
   );
-  console.log(`\n${title}\n${body}\n`);
+  if (json) emitJson({ status: "ok", title, window, done, now: open, failed });
+  else console.log(`\n${title}\n${body}\n`);
   const argv = tellArgv(root, cfg.notify, "low", title, body);
   if (dryRun) {
-    console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
+    if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
     return failed.length ? 1 : 0;
   }
   const { delivered, detail } = await notify(argv);
-  console.log(`tell: ${detail}`);
+  if (json) console.error(`tell: ${detail}`);
+  else console.log(`tell: ${detail}`);
   return delivered && !failed.length ? 0 : 1;
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  if (args.some((a) => a !== "--dry-run")) {
-    console.error("usage: bun src/standup.ts [--dry-run]");
+  const parsed = parseStandupArgs(process.argv.slice(2));
+  if ("error" in parsed) {
+    console.error(parsed.error);
     process.exit(2);
   }
-  main(args.includes("--dry-run")).then(
+  runStandup(parsed).then(
     (code) => process.exit(code),
     (e) => {
       console.error(message(e));

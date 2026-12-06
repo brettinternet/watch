@@ -645,14 +645,82 @@ export function settleKeys(
   return { ledger: next, asks };
 }
 
-function cli(args: string[]): number {
-  const path = ledgerPath(resolve(import.meta.dir, ".."));
+export type FollowupEntry = { id: string } & Loop;
+
+function resolveOpenLoop(
+  ledger: Followups,
+  prefix: string,
+): { id: string; loop: Loop } | { error: string } {
+  const ids = Object.keys(ledger).filter((id) => id.startsWith(prefix) && !ledger[id]!.closed);
+  if (ids.length !== 1) {
+    return {
+      error: ids.length ? `${prefix} matches ${ids.join(", ")}` : `no open follow-up ${prefix}`,
+    };
+  }
+  const id = ids[0]!;
+  return { id, loop: ledger[id]! };
+}
+
+/** Dismisses an open follow-up by ID or unique prefix and persists the updated ledger. */
+export function dismissFollowup(
+  path: string,
+  prefix: string,
+  now = Date.now(),
+): { entry: FollowupEntry } | { error: string } {
   const ledger = readState<Followups>(path);
-  const now = Date.now();
-  const [cmd = "list", prefix, duration] = args;
-  if (cmd === "list") {
+  const found = resolveOpenLoop(ledger, prefix);
+  if ("error" in found) return found;
+  const updated = settle(found.loop, now);
+  ledger[found.id] = updated;
+  writeState(path, ledger);
+  return { entry: { id: found.id, ...updated } };
+}
+
+/** Snoozes an open follow-up by ID or unique prefix for a Duration string and persists the ledger. */
+export function snoozeFollowup(
+  path: string,
+  prefix: string,
+  duration: string,
+  now = Date.now(),
+): { entry: FollowupEntry } | { error: string; usage?: true } {
+  const ledger = readState<Followups>(path);
+  const found = resolveOpenLoop(ledger, prefix);
+  if ("error" in found) return found;
+  const ms = Duration.safeParse(duration);
+  if (!ms.success) return { error: ms.error.issues[0]!.message, usage: true };
+  const updated = settle(found.loop, now, now + ms.data);
+  ledger[found.id] = updated;
+  writeState(path, ledger);
+  return { entry: { id: found.id, ...updated } };
+}
+
+export function cli(
+  args: string[],
+  root = resolve(import.meta.dir, ".."),
+  now = Date.now(),
+): number {
+  const json = args.includes("--json");
+  const pos = args.filter((a) => a !== "--json");
+  const path = ledgerPath(root);
+  const [cmd = "list", prefix, duration, extra] = pos;
+  if (cmd === "list" && !prefix) {
+    const ledger = readState<Followups>(path);
     const loops = Object.entries(ledger).sort(([, a], [, b]) => a.next.localeCompare(b.next));
     const open = loops.filter(([, l]) => !l.closed);
+    const closed = loops.filter(([, l]) => l.closed);
+    if (json) {
+      console.log(
+        JSON.stringify(
+          {
+            open: open.map(([id, l]): FollowupEntry => ({ id, ...l })),
+            closed: closed.map(([id, l]): FollowupEntry => ({ id, ...l })),
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
     for (const [id, l] of open) {
       const until = l.snoozed && Date.parse(l.snoozed) > now ? l.snoozed : l.next;
       const when = Date.parse(until) <= now ? "due" : `next ${new Date(until).toLocaleString()}`;
@@ -665,39 +733,35 @@ function cli(args: string[]): number {
         `${id}  ${stillOpen([l], now)[0]}\n      ${tags.filter(Boolean).join(" · ")} · ${when}${l.url ? ` · ${l.url}` : ""}`,
       );
     }
-    const closed = loops.filter(([, l]) => l.closed);
     if (closed.length) console.log(`\nclosed in the last ${TTL / DAY}d:`);
     for (const [id, l] of closed) console.log(`${id}  ${l.ask} — ${l.closed!.reason}`);
     if (!loops.length) console.log("no follow-ups");
     return 0;
   }
-  if ((cmd !== "done" && cmd !== "snooze") || !prefix || (cmd === "snooze") !== !!duration) {
+  if (
+    extra ||
+    (cmd !== "done" && cmd !== "snooze") ||
+    !prefix ||
+    (cmd === "snooze") !== !!duration
+  ) {
     console.error(
-      "usage: task followups [-- list | done <id> | snooze <id> <duration, e.g. 4h or 2d>]",
+      "usage: task followups [-- list | done <id> | snooze <id> <duration, e.g. 4h or 2d>] [--json]",
     );
     return 2;
   }
-  const ids = Object.keys(ledger).filter((id) => id.startsWith(prefix) && !ledger[id]!.closed);
-  if (ids.length !== 1) {
-    console.error(
-      ids.length ? `${prefix} matches ${ids.join(", ")}` : `no open follow-up ${prefix}`,
+  const result =
+    cmd === "done"
+      ? dismissFollowup(path, prefix, now)
+      : snoozeFollowup(path, prefix, duration!, now);
+  if ("error" in result) {
+    console.error(result.error);
+    return "usage" in result && result.usage ? 2 : 1;
+  }
+  if (json) console.log(JSON.stringify(result.entry, null, 2));
+  else
+    console.log(
+      `${cmd === "done" ? "dismissed" : `snoozed until ${result.entry.snoozed}`}: ${result.entry.ask}`,
     );
-    return 1;
-  }
-  const id = ids[0]!;
-  if (cmd === "done") ledger[id] = settle(ledger[id]!, now);
-  else {
-    const ms = Duration.safeParse(duration);
-    if (!ms.success) {
-      console.error(ms.error.issues[0]!.message);
-      return 2;
-    }
-    ledger[id] = settle(ledger[id]!, now, now + ms.data);
-  }
-  writeState(path, ledger);
-  console.log(
-    `${cmd === "done" ? "dismissed" : `snoozed until ${ledger[id]!.snoozed}`}: ${ledger[id]!.ask}`,
-  );
   return 0;
 }
 

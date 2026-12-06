@@ -880,21 +880,82 @@ export async function commitPhase(opts: {
   return exitCode(failures, notified);
 }
 
-export async function main(
-  dryRun: boolean,
-  root = resolve(import.meta.dir, ".."),
-  now = Date.now(),
-): Promise<number> {
+export type TriageJson = {
+  priority: Priority;
+  title: string;
+  summary: string;
+  items: {
+    key: string;
+    priority: Priority;
+    category: string;
+    reason: string;
+    repeat?: true;
+    signals: Signal[];
+  }[];
+  actions: string[];
+  still: string[];
+  failures: string[];
+};
+
+export function buildTriageJson(opts: {
+  decision?: DeliveryDecision;
+  still?: readonly string[];
+  failures: readonly string[];
+}): TriageJson {
+  const { decision, still = [], failures } = opts;
+  const newsSet = new Set(decision?.news ?? []);
+  return {
+    priority: decision?.priority ?? "none",
+    title: decision?.triaged?.title ?? "",
+    summary: decision?.triaged?.summary ?? "",
+    items: (decision?.items ?? []).map((i) => ({
+      key: itemKey(i),
+      priority: i.priority,
+      category: i.category,
+      reason: i.reason,
+      ...(newsSet.has(i) ? {} : { repeat: true as const }),
+      signals: i.signals,
+    })),
+    actions: decision?.actionNames ?? [],
+    still: [...still],
+    failures: [...failures],
+  };
+}
+
+export function parseMainArgs(
+  args: string[],
+): { dryRun: boolean; json: boolean } | { error: string } {
+  if (args.some((a) => a !== "--dry-run" && a !== "--json")) {
+    return { error: "usage: bun src/main.ts [--dry-run] [--json]" };
+  }
+  return { dryRun: args.includes("--dry-run"), json: args.includes("--json") };
+}
+
+export async function runMain(opts: {
+  dryRun: boolean;
+  json?: boolean;
+  root?: string;
+  now?: number;
+  collectors?: readonly Collector[];
+}): Promise<number> {
+  const { dryRun, json = false } = opts;
+  const root = opts.root ?? resolve(import.meta.dir, "..");
+  const now = opts.now ?? Date.now();
   const log: RunLog = { at: new Date(now).toISOString() };
   const servers = new Map<string, SlackServer>();
+  const jsonOut: { value?: TriageJson } = {};
+  const origLog = console.log;
+  if (json) console.log = console.error;
   try {
-    log.exit = await run(root, dryRun, log, servers, now);
+    log.exit = await run(root, dryRun, log, servers, now, jsonOut, opts.collectors);
     return log.exit;
   } catch (e) {
     log.exit = 1;
     log.failures = [...(log.failures ?? []), message(e)];
     throw e;
   } finally {
+    console.log = origLog;
+    if (json && jsonOut.value) console.log(JSON.stringify(jsonOut.value, null, 2));
     await closeSlack(servers);
     if (!dryRun) {
       const stateDir = join(root, ".state");
@@ -902,6 +963,14 @@ export async function main(
       appendRunLog(join(stateDir, "runs.jsonl"), log);
     }
   }
+}
+
+export async function main(
+  dryRun: boolean,
+  root = resolve(import.meta.dir, ".."),
+  now = Date.now(),
+): Promise<number> {
+  return runMain({ dryRun, root, now });
 }
 
 /** Closes the run's Slack sessions; a later call finds none left. */
@@ -917,6 +986,8 @@ async function run(
   log: RunLog,
   servers: Map<string, SlackServer>,
   now = Date.now(),
+  jsonOut?: { value?: TriageJson },
+  collectorsOverride?: readonly Collector[],
 ): Promise<number> {
   const cfg: Config = loadConfig(root);
   if (sourceIds(cfg).length === 0)
@@ -932,7 +1003,10 @@ async function run(
   if (pause) {
     log.paused = pause.mode;
     console.log(formatPause(pause, now));
-    if (pause.mode === "all") return NOOP;
+    if (pause.mode === "all") {
+      if (jsonOut) jsonOut.value = buildTriageJson({ failures });
+      return NOOP;
+    }
   }
 
   // Phase 1: Plan / Window
@@ -972,7 +1046,7 @@ async function run(
     cfg,
     plan,
     ctx,
-    collectors: buildCollectors(cfg, servers, mailRead),
+    collectors: collectorsOverride ?? buildCollectors(cfg, servers, mailRead),
     prevSourceFailures,
   });
   failures.push(...collected.hardFailures);
@@ -1031,6 +1105,7 @@ async function run(
   if (fresh.length > 0 && !triaged.result) {
     for (const f of failures) console.error(f);
     console.error("triage failed; signals stay unhandled for the next run");
+    if (jsonOut) jsonOut.value = buildTriageJson({ failures });
     return 1;
   }
 
@@ -1076,7 +1151,7 @@ async function run(
   log.actions = decision.actionNames;
 
   // Phase 5: Commit
-  return commitPhase({
+  const code = await commitPhase({
     root,
     stateDir,
     dryRun,
@@ -1100,15 +1175,17 @@ async function run(
     failures,
     log,
   });
+  if (jsonOut) jsonOut.value = buildTriageJson({ decision, still: followups.still, failures });
+  return code;
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  if (args.some((a) => a !== "--dry-run")) {
-    console.error("usage: bun src/main.ts [--dry-run]");
+  const parsed = parseMainArgs(process.argv.slice(2));
+  if ("error" in parsed) {
+    console.error(parsed.error);
     process.exit(2);
   }
-  main(args.includes("--dry-run")).then(
+  runMain(parsed).then(
     (code) => process.exit(code),
     (e) => {
       console.error(message(e));

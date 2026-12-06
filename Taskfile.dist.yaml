@@ -52,6 +52,14 @@ tasks:
     desc: Clear an active local pause
     cmd: mise exec bun -- bun src/pause.ts --resume {{.CLI_ARGS}}
 
+  mcp:
+    desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
     cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"

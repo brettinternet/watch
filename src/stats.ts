@@ -285,14 +285,19 @@ export function formatStats(stats: RunStats): string {
   return lines.join("\n");
 }
 
-export function parseArgs(argv: string[]): { days: number } | { error: string } {
+export function parseArgs(argv: string[]): { days: number; json: boolean } | { error: string } {
   let days = DEFAULT_STATS_DAYS;
+  let json = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
     let raw: string | undefined;
     if (arg === "--days") raw = argv[++i];
     else if (arg.startsWith("--days=")) raw = arg.slice("--days=".length);
-    else return { error: "usage: task stats [-- --days N]" };
+    else return { error: "usage: task stats [-- --days N] [--json]" };
 
     const parsed = Number(raw);
     if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
@@ -300,7 +305,7 @@ export function parseArgs(argv: string[]): { days: number } | { error: string } 
     }
     days = parsed;
   }
-  return { days };
+  return { days, json };
 }
 
 export function cli(
@@ -315,16 +320,26 @@ export function cli(
   }
   const path = join(root, ".state", "runs.jsonl");
   if (!existsSync(path)) {
-    console.log("No run log found at .state/runs.jsonl.");
+    if (parsed.json) {
+      console.log(JSON.stringify(summarizeRuns([], { days: parsed.days, now }), null, 2));
+    } else {
+      console.log("No run log found at .state/runs.jsonl.");
+    }
     return 0;
   }
   const content = readFileSync(path, "utf8");
   if (!content.trim()) {
-    console.log("No runs recorded in .state/runs.jsonl.");
+    if (parsed.json) {
+      console.log(JSON.stringify(summarizeRuns([], { days: parsed.days, now }), null, 2));
+    } else {
+      console.log("No runs recorded in .state/runs.jsonl.");
+    }
     return 0;
   }
   const { logs } = parseRunLogs(content);
-  console.log(formatStats(summarizeRuns(logs, { days: parsed.days, now })));
+  const stats = summarizeRuns(logs, { days: parsed.days, now });
+  if (parsed.json) console.log(JSON.stringify(stats, null, 2));
+  else console.log(formatStats(stats));
   return 0;
 }
 

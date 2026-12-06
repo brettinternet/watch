@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -152,16 +152,39 @@ test("appendRunLog prunes entries older than retentionDays when exceeding maxByt
   }
 });
 
-test("cli handles missing/empty run logs and validates --days", () => {
+test("cli handles missing/empty run logs, --json, and validates --days", () => {
   const dir = mkdtempSync(join(tmpdir(), "watch-stats-cli-"));
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (m: string) => logs.push(m);
   try {
     expect(cli([], dir, NOW)).toBe(0);
-    expect(parseArgs(["--days", "14"])).toEqual({ days: 14 });
-    expect(parseArgs(["--days=30"])).toEqual({ days: 30 });
+    expect(parseArgs(["--days", "14"])).toEqual({ days: 14, json: false });
+    expect(parseArgs(["--days=30", "--json"])).toEqual({ days: 30, json: true });
     expect("error" in parseArgs(["--days", "0"])).toBe(true);
     expect("error" in parseArgs(["--unknown"])).toBe(true);
     expect(cli(["--days", "abc"], dir, NOW)).toBe(2);
+
+    logs.length = 0;
+    expect(cli(["--days", "7", "--json"], dir, NOW)).toBe(0);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ days: 7, runs: { total: 0 } });
+
+    const stateDir = join(dir, ".state");
+    mkdirSync(stateDir, { recursive: true });
+    appendRunLog(
+      join(stateDir, "runs.jsonl"),
+      { at: daysAgo(1), exit: 0, new: 3, sources: { "slack/acme": 3 } },
+      { now: NOW },
+    );
+    logs.length = 0;
+    expect(cli(["--days", "7", "--json"], dir, NOW)).toBe(0);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({
+      days: 7,
+      runs: { total: 1, notified: 1, newSignals: 3 },
+      sources: [{ source: "slack/acme", signals: 3, runs: 1 }],
+    });
   } finally {
+    console.log = origLog;
     rmSync(dir, { recursive: true, force: true });
   }
 });

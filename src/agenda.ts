@@ -78,34 +78,48 @@ async function todayBlocks(api: WebApi): Promise<Block[] | undefined> {
 
 const hhmm = (d: Date) => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
-async function main(dryRun: boolean): Promise<number> {
-  const root = resolve(import.meta.dir, "..");
+export function parseAgendaArgs(
+  args: string[],
+): { dryRun: boolean; json: boolean } | { error: string } {
+  if (args.some((a) => a !== "--dry-run" && a !== "--json")) {
+    return { error: "usage: bun src/agenda.ts [--dry-run] [--json]" };
+  }
+  return { dryRun: args.includes("--dry-run"), json: args.includes("--json") };
+}
+
+export async function runAgenda(opts: {
+  dryRun: boolean;
+  json?: boolean;
+  root?: string;
+  now?: Date;
+  env?: Record<string, string | undefined>;
+  fetchBlocks?: (source: string) => Promise<Block[] | undefined>;
+}): Promise<number> {
+  const { dryRun, json = false } = opts;
+  const root = opts.root ?? resolve(import.meta.dir, "..");
+  const env = opts.env ?? process.env;
   const cfg = loadConfig(root);
-  if (cfg.work_hours && !workDay(cfg.work_hours, new Date())) {
-    console.log("not a work day; skipping");
+  const now = opts.now ?? new Date();
+  const noop = (reason: string) => {
+    if (json) console.log("[]");
+    else console.log(reason);
     return NOOP;
-  }
+  };
+  if (cfg.work_hours && !workDay(cfg.work_hours, now)) return noop("not a work day; skipping");
   const sources = Object.keys(cfg.sources.slack);
-  if (sources.length === 0) {
-    console.log("no slack source; skipping");
-    return NOOP;
-  }
+  if (sources.length === 0) return noop("no slack source; skipping");
 
-  const allowed = sources.filter((name) => directWebApiAllowed(name, process.env));
-  if (allowed.length === 0) {
-    console.log("no slack source with direct web API enabled; skipping");
-    return NOOP;
-  }
+  const allowed = sources.filter((name) => directWebApiAllowed(name, env));
+  if (allowed.length === 0) return noop("no slack source with direct web API enabled; skipping");
 
+  const readBlocks = opts.fetchBlocks ?? ((name: string) => todayBlocks(webApi(name, env)));
   let blocks: Block[] | undefined;
-  for (const name of allowed) if ((blocks = await todayBlocks(webApi(name, process.env)))) break;
+  for (const name of allowed) if ((blocks = await readBlocks(name))) break;
   if (!blocks) throw new Error(`Outlook Calendar isn't installed in slack/${allowed.join(", ")}`);
 
   const list = meetings(blocks);
-  if (list.length === 0) {
-    console.log("no meetings today");
-    return NOOP;
-  }
+  if (list.length === 0) return noop("no meetings today");
+
   const title = `${list.length} meeting${list.length === 1 ? "" : "s"} today`;
   const body = clip(
     list
@@ -116,24 +130,26 @@ async function main(dryRun: boolean): Promise<number> {
       .join("\n"),
     900,
   );
-  console.log(`\n${title}\n${body}\n`);
+  if (json) console.log(JSON.stringify(list, null, 2));
+  else console.log(`\n${title}\n${body}\n`);
   const argv = tellArgv(root, cfg.notify, "low", title, body);
   if (dryRun) {
-    console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
+    if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
     return 0;
   }
   const { delivered, detail } = await notify(argv);
-  console.log(`tell: ${detail}`);
+  if (json) console.error(`tell: ${detail}`);
+  else console.log(`tell: ${detail}`);
   return delivered ? 0 : 1;
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  if (args.some((a) => a !== "--dry-run")) {
-    console.error("usage: bun src/agenda.ts [--dry-run]");
+  const parsed = parseAgendaArgs(process.argv.slice(2));
+  if ("error" in parsed) {
+    console.error(parsed.error);
     process.exit(2);
   }
-  main(args.includes("--dry-run")).then(
+  runAgenda(parsed).then(
     (code) => process.exit(code),
     (e) => {
       console.error(message(e));

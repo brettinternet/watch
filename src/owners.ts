@@ -8,7 +8,7 @@ import type { Config } from "./config";
 import { readState, writeState } from "./signal";
 import { gh } from "./sources/github";
 
-type Owners = {
+export type Owners = {
   at: string;
   repos: string[];
   login: string;
