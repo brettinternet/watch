@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterWork, Config, loadConfig, nextWorkStart, unsafeTool } from "./config";
 
 test("research allows only named read tools from listed servers", () => {
@@ -234,5 +234,41 @@ test("triggers parse defaults, require at least one matcher, validate sources, a
     expect(() => loadConfig(root)).toThrow("triggers.bad_src: unknown source slack/missing");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("command source validates command, timeout, cwd expansion, schedule, and instructions", () => {
+  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
+  const parsed = Config.parse({
+    ...base,
+    sources: {
+      command: {
+        ci: {
+          command: ["scripts/check-ci", "--json"],
+          cwd: "~/work/ci",
+          schedule: "*/30 * * * *",
+          instructions: "Failing main is high.",
+        },
+        disk: {
+          command: "df -h",
+          timeout: "10s",
+        },
+      },
+    },
+  });
+  expect(parsed.sources.command.ci).toEqual({
+    command: ["scripts/check-ci", "--json"],
+    timeout: 30_000,
+    cwd: resolve(homedir(), "work/ci"),
+    schedule: "*/30 * * * *",
+    instructions: "Failing main is high.",
+  });
+  expect(parsed.sources.command.disk).toEqual({
+    command: "df -h",
+    timeout: 10_000,
+  });
+
+  for (const bad of [{ command: "" }, { command: [] }, { command: ["ok"], extra: 1 }]) {
+    expect(() => Config.parse({ ...base, sources: { command: { bad } } })).toThrow();
   }
 });

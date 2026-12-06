@@ -75,6 +75,7 @@ import {
   writeState,
 } from "./signal";
 import { collectAirQuality } from "./sources/airquality";
+import { collectCommand } from "./sources/command";
 import { collectDependabot } from "./sources/dependabot";
 import { collectEarthquake } from "./sources/earthquake";
 import { collectFeed } from "./sources/feed";
@@ -205,7 +206,7 @@ function buildCollectors(
   mailRead: Set<string>,
 ): Collector[] {
   const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
-  const { earthquake, airquality, dependabot, kev } = cfg.sources;
+  const { earthquake, airquality, dependabot, kev, command } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
   return [
     ...Object.entries(slack).map(([name, source]): Collector => [
@@ -264,6 +265,10 @@ function buildCollectors(
       `feed/${name}`,
       (ctx) => collectFeed(name, source, ctx),
     ]),
+    ...Object.entries(command).map(([name, source]): Collector => [
+      `command/${name}`,
+      (ctx) => collectCommand(name, source, ctx),
+    ]),
   ];
 }
 
@@ -315,7 +320,7 @@ export async function collectPhase(opts: {
     )
     .map((s) => {
       const floor = floorOf(cfg, s);
-      return floor ? { ...s, floor } : s;
+      return floor && (!s.floor || rank(floor) > rank(s.floor)) ? { ...s, floor } : s;
     });
   const sourceCounts = Object.fromEntries(
     [...ran].sort().map((id) => [id, all.filter((s) => sourceId(s) === id).length]),

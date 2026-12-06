@@ -57,6 +57,7 @@ Signals other than slack, github, linear, jira, and mail are not messages to me.
 - kev: normal, ending with "→ update" and the product.
 - hackernews: normal.
 - feed: a status page incident for a service I use is normal when it is a major or widespread outage and low when minor or resolved. Other feed items are normal only for major news with broad impact or directly relevant to me; otherwise none.
+- command: local watcher output for internal services, pipelines, alerts, or health checks; rate by urgency and follow any source instructions.
 
 Group reports of the same event or story into one item. Start their summary lines with what they are instead of a person, e.g. "Weather:", "Traffic · Main St:", "GitHub status:", or "HN:".
 

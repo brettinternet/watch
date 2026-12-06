@@ -99,6 +99,7 @@ Sources are keyed by kind, then name. The name sets the env prefix (`slack/acme`
 | `kev`        | `match: [text, …]`                                                                                                                                                                                                  | CISA Known Exploited Vulnerabilities whose vendor or product matches                                                                                                    |
 | `hackernews` | `min_points` (1000)                                                                                                                                                                                                 | stories within `max_age` with that many points                                                                                                                          |
 | `feed`       | `url` (RSS/Atom)                                                                                                                                                                                                    | new items; the LLM keeps only major news                                                                                                                                |
+| `command`    | `command` (shell string or argv), `timeout` (`30s`), `cwd` (optional)                                                                                                                                               | JSON array of signals emitted on stdout by a local watcher script                                                                                                       |
 
 - Location sources hold coordinates: configure them only in `triage.local.yaml`. `traffic` reads `TRAFFIC_<NAME>_API_KEY`.
 - Stories, traffic events, earthquakes, alerts, and vulnerabilities each get a cursor, so one that crosses the threshold late still arrives once.
@@ -119,6 +120,27 @@ Neither client stores credentials; both read what's already signed in.
 ```
 
 Outlook times come from row labels; an unparseable one falls back to collection time and may notify twice.
+
+### Command
+
+Run per-clone local watchers (internal CI pipelines, Sentry/Datadog alerts, disk/cert/cluster checks, etc.) without adding source kinds to the shared repo.
+
+```yaml
+sources:
+    command:
+        ci:
+            command: [scripts/check-ci] # argv array, or a shell command string
+            cwd: ~/dev/service # optional
+            timeout: 30s # default: 30s
+            schedule: "*/30 * * * *" # optional
+            instructions: Failing main builds are high; flaky retries are low.
+```
+
+- **Env isolation**: runs with the minimal action environment (`PATH`, `HOME`, locale, etc.) plus only `COMMAND_<NAME>_*` variables from `.env.local` (e.g. `COMMAND_CI_TOKEN`), `WATCH_SOURCE` (`command/<name>`), and `WATCH_SINCE` (ISO lower bound). Secrets for Slack, Pushover, Linear, Jira, or other command sources are never exposed.
+- **Stdout JSON contract**: empty stdout or `[]` yields no signals. Otherwise stdout must be a JSON array of objects validated strictly:
+    - Required: `key`, `channel`, `text` (non-empty strings).
+    - Optional: `ts` (decimal timestamp string), `time` (ISO timestamp; derives `ts` when omitted, or both default to collection time), `author` (defaults to `<name>`), `email`, `authorTitle`, `thread`, `stream`, `url`, `to`, `bot` (`boolean`), `floor` (`none`/`low`/`normal`/`high`/`emergency`).
+- **Failures & doctor**: nonzero exit, timeout, or invalid JSON fails the collector (treated as critical so broken local watchers surface immediately). `task doctor` checks `cwd` and argv executable existence read-only without executing the command.
 
 ### Instructions and schedules
 

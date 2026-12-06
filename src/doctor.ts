@@ -202,6 +202,29 @@ if (research) {
   }
 }
 
+// Command sources: read-only executable and cwd checks (never execute user commands).
+for (const [name, s] of Object.entries(sources?.command ?? {})) {
+  const label = `command/${name}`;
+  const issues: string[] = [];
+  if (s.cwd) {
+    if (!existsSync(s.cwd)) issues.push(`cwd not found: ${s.cwd}`);
+    else if (!statSync(s.cwd).isDirectory()) issues.push(`cwd is not a directory: ${s.cwd}`);
+  }
+  if (Array.isArray(s.command)) {
+    const bin = s.command[0]!;
+    const found = bin.includes("/")
+      ? existsSync(resolve(s.cwd ?? root, bin))
+      : Boolean(Bun.which(bin));
+    if (!found) issues.push(`executable not found: ${bin}`);
+  }
+  if (issues.length) {
+    report("fail", label, issues.join("; "));
+  } else {
+    const what = Array.isArray(s.command) ? s.command[0]! : "shell";
+    report("ok", label, s.cwd ? `${what} · cwd ${s.cwd}` : what);
+  }
+}
+
 // Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.
 for (const [name, s] of Object.entries(sources?.mail ?? {})) {
   const label = `mail/${name}`;

@@ -87,6 +87,9 @@ const Channels = z
   )
   .min(1);
 
+/** A configured path with `~` for the home directory, made absolute. */
+export const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
+
 const SlackSource = z
   .object({
     url: z.url().optional(), // workspace URL, e.g. https://acme.slack.com; enables message links
@@ -146,6 +149,17 @@ export type HackernewsSource = z.infer<typeof HackernewsSource>;
 
 const FeedSource = z.object({ url: z.url(), ...Common }).strict(); // RSS or Atom
 export type FeedSource = z.infer<typeof FeedSource>;
+
+// Per-clone local command returning a JSON array of signals on stdout
+const CommandSource = z
+  .object({
+    command: z.union([z.string().min(1), Argv]),
+    timeout: Duration.prefault("30s"),
+    cwd: z.string().min(1).transform(expand).optional(),
+    ...Common,
+  })
+  .strict();
+export type CommandSource = z.infer<typeof CommandSource>;
 
 // Email in a mailbox. `apple` reads Mail.app's inboxes locally; `outlook` reads the inbox
 // rendered in a Chrome already signed in to Outlook on the web, over its DevTools protocol.
@@ -232,6 +246,7 @@ export const KINDS = [
   "kev",
   "hackernews",
   "feed",
+  "command",
 ] as const;
 
 /** Source kinds and activity the morning standup reports; see src/standup.ts. */
@@ -343,9 +358,6 @@ const words = (name: string) =>
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
-/** A configured path with `~` for the home directory, made absolute. */
-export const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
-
 /** Why an allow-listed research tool is refused, or undefined when it's acceptable. */
 export function unsafeTool(tool: string, servers: string[]): string | undefined {
   // Only the characters MCP names use: claude splits --allowedTools on commas and spaces, so
@@ -448,6 +460,7 @@ export const Config = z
         kev: byName(KevSource),
         hackernews: byName(HackernewsSource),
         feed: byName(FeedSource),
+        command: byName(CommandSource),
       })
       .strict()
       .prefault({}),
