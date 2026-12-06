@@ -445,7 +445,7 @@ task standup -- --dry-run
 
 ## Agent sessions
 
-`.mcp.json` (and `.pi/mcp.json`) adds a read-only `slack-local` MCP server via `task slack:mcp`, using the first Slack source's tokens from the primary checkout so worktrees work too. Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
+`.mcp.json` (and `.pi/mcp.json`) adds a read-only `slack-local` MCP server via `task slack:mcp`, using the first configured Slack source's tokens from the primary checkout so worktrees work too (serving no tools when Slack isn't configured on this host). Pass `-- <source>` for another workspace, and set `SLACK_<NAME>_ENABLED_TOOLS` to a tool list or `all` (including posting).
 
 ## Development
 

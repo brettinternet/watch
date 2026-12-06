@@ -9,6 +9,13 @@ import type { Resolver } from "../verify";
 
 const TIMEOUT_MS = 5 * 60_000; // first sync of a large workspace's user/channel cache is slow
 
+export function hasSlackTokens(name: string, env: Record<string, string | undefined>): boolean {
+  const prefix = `SLACK_${name.toUpperCase()}_`;
+  return Boolean(
+    (env[`${prefix}XOXC_TOKEN`] && env[`${prefix}XOXD_TOKEN`]) || env[`${prefix}XOXP_TOKEN`],
+  );
+}
+
 /**
  * `SLACK_<NAME>_*` variables become this workspace's `SLACK_MCP_*` server settings
  * (e.g. SLACK_ACME_XOXC_TOKEN → SLACK_MCP_XOXC_TOKEN). Nothing else is inherited, so one

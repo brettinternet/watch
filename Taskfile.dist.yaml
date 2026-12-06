@@ -53,10 +53,14 @@ tasks:
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: >-
-      mise exec -- varlock run --no-redact-stdout --filter "SLACK_*"
-      -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local"
-      -- bun src/slack-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
+          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+          -- bun src/slack-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+      else
+        mise exec -- bun src/slack-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+      fi
 
   slack:reply:
     desc: Serve Slack replies to one triaged item's threads for an action's agent ($NOON_EVENT_FILE)
