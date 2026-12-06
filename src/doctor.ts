@@ -8,6 +8,7 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type Config, expand, loadConfig, sourceIds } from "./config";
+import { formatPause, readPause } from "./pause";
 import { probe } from "./research";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
@@ -98,201 +99,239 @@ async function whoami(label: string, check: () => Promise<string>) {
   }
 }
 
-// Checkout: scheduled jobs run only from the primary checkout.
-const primary = dirname(
-  run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).out,
-);
-if (primary === root) report("ok", "checkout", root);
-else report("warn", "checkout", `worktree; scheduled jobs run from ${primary}`);
-const counts = run(["git", "rev-list", "--left-right", "--count", "@{upstream}...HEAD"]);
-if (counts.code !== 0) report("warn", "upstream", "no upstream branch; the update job can't pull");
-else {
-  const [behind, ahead] = counts.out.split(/\s+/).map(Number);
-  if (behind)
-    report("warn", "upstream", `${behind} behind as of last fetch; the update job pulls hourly`);
-  else report("ok", "upstream", ahead ? `${ahead} ahead` : "current as of last fetch");
+export function heartbeatCheck(
+  env: Record<string, string | undefined>,
+  hasNoonHealthchecks: boolean,
+): { status: "ok" | "warn"; detail: string } {
+  if (env.WATCH_HEARTBEAT_CMD)
+    return { status: "ok", detail: "configured via WATCH_HEARTBEAT_CMD (redacted)" };
+  if (env.WATCH_HEARTBEAT_URL)
+    return { status: "ok", detail: "configured via WATCH_HEARTBEAT_URL (redacted)" };
+  if (hasNoonHealthchecks)
+    return { status: "ok", detail: "configured via noon-healthchecks on PATH" };
+  return {
+    status: "warn",
+    detail: "not configured; set WATCH_HEARTBEAT_URL or WATCH_HEARTBEAT_CMD in .env.local",
+  };
 }
 
-// Per-clone files
-if (existsSync(join(root, "triage.local.yaml"))) report("ok", "triage.local.yaml", "present");
-else report("fail", "triage.local.yaml", "missing; run task setup:config");
-const envMode = statSync(join(root, ".env.local")).mode & 0o777;
-if (envMode & 0o077)
-  report("warn", ".env.local", `mode ${envMode.toString(8)}; run chmod 600 .env.local`);
-else report("ok", ".env.local", `mode ${envMode.toString(8)}`);
-const tellYaml = join(primary, ".git", "tell.yaml");
-if (existsSync(tellYaml)) report("ok", "tell.yaml", tellYaml);
-else report("fail", "tell.yaml", "missing, so notifications go to stderr; run task setup:tell");
-
-// Config, tools, and credentials
-let cfg: Config | undefined;
-try {
-  cfg = loadConfig(root);
-  const names = sourceIds(cfg);
-  if (names.length) report("ok", "config", `llm ${cfg.llm.agent}; sources ${names.join(", ")}`);
-  else report("fail", "config", "no sources; add one to triage.local.yaml");
-} catch (e) {
-  report("fail", "config", (e as Error).message);
+export function pauseCheck(
+  root: string,
+  now = Date.now(),
+): { status: "ok" | "warn"; detail: string } {
+  const pause = readPause(root, now, { cleanup: false });
+  return pause
+    ? { status: "warn", detail: formatPause(pause, now) }
+    : { status: "ok", detail: "not paused" };
 }
 
-const sources = cfg?.sources;
-const tools = ["tell", "noon"];
-if (cfg) tools.push(cfg.llm.agent === "command" ? cfg.llm.command![0]! : cfg.llm.agent);
-if (cfg?.research && !tools.includes("claude")) tools.push("claude");
-if (Object.keys(sources?.slack ?? {}).length) tools.push("slack-mcp-server");
-const usesGh = Object.keys({ ...sources?.github, ...sources?.dependabot }).length > 0;
-if (usesGh) tools.push("gh");
-const missing = tools.filter((t) => !Bun.which(t));
-if (missing.length) report("fail", "tools", `not on PATH: ${missing.join(", ")}`);
-else report("ok", "tools", tools.join(", "));
-
-await Promise.all([
-  ...Object.keys(sources?.slack ?? {}).map(slackAuth),
-  ...Object.keys(sources?.linear ?? {}).map((name) =>
-    whoami(`linear/${name}`, async () => {
-      const { viewer } = await linearQuery<{ viewer: { name: string } }>(
-        linearKey(name, process.env),
-        "{ viewer { name } }",
-      );
-      return viewer.name;
-    }),
-  ),
-  ...Object.entries(sources?.jira ?? {}).map(([name, s]) =>
-    whoami(`jira/${name}`, async () => {
-      const auth = jiraAuth(name, process.env);
-      const me = await jiraGet<{ displayName: string }>(s, auth, "/rest/api/2/myself");
-      return `${me.displayName} @ ${s.url}`;
-    }),
-  ),
-  ...Object.entries(sources?.traffic ?? {}).map(([name, s]) =>
-    whoami(`traffic/${name}`, async () => {
-      const events = await trafficEvents(name, s, process.env);
-      return `${events.length} events @ ${s.url}`;
-    }),
-  ),
-]);
-if (usesGh) {
-  const gh = run(["gh", "auth", "status"]);
-  if (gh.code === 0) report("ok", "gh", "authenticated");
-  else report("fail", "gh", gh.out.split("\n")[0] ?? `exit ${gh.code}`);
-}
-
-// Research: what its restricted agent gets on this host, so a server that needs signing in again
-// shows here rather than as briefs quietly missing.
-const research = cfg?.research;
-if (research) {
-  if (!Object.keys(research.profiles).length)
-    report("warn", "research", "no profiles, so nothing is researched");
-  const gone = research.repos.filter((p) => !existsSync(expand(p)));
-  if (gone.length) report("fail", "research repos", `missing: ${gone.join(", ")}`);
-  else if (research.repos.length) report("ok", "research repos", research.repos.join(", "));
-  try {
-    const { servers, tools: offered } = await probe(research);
-    for (const s of servers) {
-      const label = `research ${s.name}`;
-      const count = offered.filter((t) => t.startsWith(`mcp__${s.name}__`)).length;
-      if (s.status === "connected") report("ok", label, `connected, ${count} tools`);
-      else report("fail", label, `${s.status}; check it with claude mcp list`);
-    }
-    const absent = research.tools.filter((t) => !offered.includes(t));
-    if (absent.length) report("fail", "research tools", `not offered: ${absent.join(", ")}`);
-    else report("ok", "research tools", `${research.tools.length} allowed`);
-  } catch (e) {
-    report("fail", "research", (e as Error).message);
-  }
-}
-
-// Command sources: read-only executable and cwd checks (never execute user commands).
-for (const [name, s] of Object.entries(sources?.command ?? {})) {
-  const label = `command/${name}`;
-  const issues: string[] = [];
-  if (s.cwd) {
-    if (!existsSync(s.cwd)) issues.push(`cwd not found: ${s.cwd}`);
-    else if (!statSync(s.cwd).isDirectory()) issues.push(`cwd is not a directory: ${s.cwd}`);
-  }
-  if (Array.isArray(s.command)) {
-    const bin = s.command[0]!;
-    const found = bin.includes("/")
-      ? existsSync(resolve(s.cwd ?? root, bin))
-      : Boolean(Bun.which(bin));
-    if (!found) issues.push(`executable not found: ${bin}`);
-  }
-  if (issues.length) {
-    report("fail", label, issues.join("; "));
-  } else {
-    const what = Array.isArray(s.command) ? s.command[0]! : "shell";
-    report("ok", label, s.cwd ? `${what} · cwd ${s.cwd}` : what);
-  }
-}
-
-// Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.
-for (const [name, s] of Object.entries(sources?.mail ?? {})) {
-  const label = `mail/${name}`;
-  if (s.client === "apple") {
-    report("ok", label, "apple · reads Mail.app inboxes");
-    continue;
-  }
-  try {
-    const res = await fetch(`${s.cdp}/json/version`, { signal: AbortSignal.timeout(3_000) });
-    if (res.ok) report("ok", label, `outlook · DevTools at ${s.cdp}`);
-    else report("warn", label, `outlook · ${s.cdp} HTTP ${res.status}`);
-  } catch {
-    report(
-      "warn",
-      label,
-      `outlook · ${s.cdp} not reachable; start Chrome with --remote-debugging-port and open ${s.url}`,
-    );
-  }
-}
-
-// VIPs and configured Slack channels, checked against the Slack caches the last run synced
-const slackCache = (name: string) => join(root, ".state", "slack", name);
-const slackNames = Object.keys(sources?.slack ?? {});
-const vips = Object.keys(cfg?.vips ?? {});
-if (vips.length && slackNames.length) {
-  const emails = new Set(
-    slackNames.flatMap((n) => [...readUsers(slackCache(n)).values()].flatMap((u) => u.email ?? [])),
+async function main() {
+  // Checkout: scheduled jobs run only from the primary checkout.
+  const primary = dirname(
+    run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).out,
   );
-  const unknown = vips.filter((e) => !emails.has(e));
-  if (!emails.size)
-    report("warn", "vips", "not checked; no Slack users cache before the first run");
-  else if (unknown.length)
-    report(
-      "warn",
-      "vips",
-      `not in any Slack workspace (typo, or Linear/Jira only): ${unknown.join(", ")}`,
-    );
-  else report("ok", "vips", `${vips.length} found in Slack`);
-}
-for (const name of slackNames) {
-  const slack = sources!.slack[name]!;
-  const checks: [string, string[]][] = [
-    ["priority_channels", Object.keys(slack.priority_channels)],
-    ["exclude_channels", slack.exclude_channels],
-  ];
-  if (checks.every(([, wanted]) => !wanted.length)) continue;
-  const known = new Set(readChannels(slackCache(name)).map((c) => c.name.replace(/^#/, "")));
-  for (const [field, wanted] of checks) {
-    if (!wanted.length) continue;
-    const label = `slack/${name} ${field}`;
-    const unknown = wanted.filter((c) => !known.has(c));
-    if (!known.size) report("warn", label, "not checked; no channel cache before the first run");
-    else if (unknown.length) report("warn", label, `unknown: ${unknown.join(", ")}`);
-    else report("ok", label, wanted.join(", "));
+  if (primary === root) report("ok", "checkout", root);
+  else report("warn", "checkout", `worktree; scheduled jobs run from ${primary}`);
+  const counts = run(["git", "rev-list", "--left-right", "--count", "@{upstream}...HEAD"]);
+  if (counts.code !== 0)
+    report("warn", "upstream", "no upstream branch; the update job can't pull");
+  else {
+    const [behind, ahead] = counts.out.split(/\s+/).map(Number);
+    if (behind)
+      report("warn", "upstream", `${behind} behind as of last fetch; the update job pulls hourly`);
+    else report("ok", "upstream", ahead ? `${ahead} ahead` : "current as of last fetch");
   }
+
+  // Per-clone files
+  if (existsSync(join(root, "triage.local.yaml"))) report("ok", "triage.local.yaml", "present");
+  else report("fail", "triage.local.yaml", "missing; run task setup:config");
+  const envMode = statSync(join(root, ".env.local")).mode & 0o777;
+  if (envMode & 0o077)
+    report("warn", ".env.local", `mode ${envMode.toString(8)}; run chmod 600 .env.local`);
+  else report("ok", ".env.local", `mode ${envMode.toString(8)}`);
+  const tellYaml = join(primary, ".git", "tell.yaml");
+  if (existsSync(tellYaml)) report("ok", "tell.yaml", tellYaml);
+  else report("fail", "tell.yaml", "missing, so notifications go to stderr; run task setup:tell");
+
+  // Config, tools, and credentials
+  let cfg: Config | undefined;
+  try {
+    cfg = loadConfig(root);
+    const names = sourceIds(cfg);
+    if (names.length) report("ok", "config", `llm ${cfg.llm.agent}; sources ${names.join(", ")}`);
+    else report("fail", "config", "no sources; add one to triage.local.yaml");
+  } catch (e) {
+    report("fail", "config", (e as Error).message);
+  }
+
+  const sources = cfg?.sources;
+  const tools = ["tell", "noon"];
+  if (cfg) tools.push(cfg.llm.agent === "command" ? cfg.llm.command![0]! : cfg.llm.agent);
+  if (cfg?.research && !tools.includes("claude")) tools.push("claude");
+  if (Object.keys(sources?.slack ?? {}).length) tools.push("slack-mcp-server");
+  const usesGh = Object.keys({ ...sources?.github, ...sources?.dependabot }).length > 0;
+  if (usesGh) tools.push("gh");
+  const missing = tools.filter((t) => !Bun.which(t));
+  if (missing.length) report("fail", "tools", `not on PATH: ${missing.join(", ")}`);
+  else report("ok", "tools", tools.join(", "));
+
+  await Promise.all([
+    ...Object.keys(sources?.slack ?? {}).map(slackAuth),
+    ...Object.keys(sources?.linear ?? {}).map((name) =>
+      whoami(`linear/${name}`, async () => {
+        const { viewer } = await linearQuery<{ viewer: { name: string } }>(
+          linearKey(name, process.env),
+          "{ viewer { name } }",
+        );
+        return viewer.name;
+      }),
+    ),
+    ...Object.entries(sources?.jira ?? {}).map(([name, s]) =>
+      whoami(`jira/${name}`, async () => {
+        const auth = jiraAuth(name, process.env);
+        const me = await jiraGet<{ displayName: string }>(s, auth, "/rest/api/2/myself");
+        return `${me.displayName} @ ${s.url}`;
+      }),
+    ),
+    ...Object.entries(sources?.traffic ?? {}).map(([name, s]) =>
+      whoami(`traffic/${name}`, async () => {
+        const events = await trafficEvents(name, s, process.env);
+        return `${events.length} events @ ${s.url}`;
+      }),
+    ),
+  ]);
+  if (usesGh) {
+    const gh = run(["gh", "auth", "status"]);
+    if (gh.code === 0) report("ok", "gh", "authenticated");
+    else report("fail", "gh", gh.out.split("\n")[0] ?? `exit ${gh.code}`);
+  }
+
+  // Research: what its restricted agent gets on this host, so a server that needs signing in again
+  // shows here rather than as briefs quietly missing.
+  const research = cfg?.research;
+  if (research) {
+    if (!Object.keys(research.profiles).length)
+      report("warn", "research", "no profiles, so nothing is researched");
+    const gone = research.repos.filter((p) => !existsSync(expand(p)));
+    if (gone.length) report("fail", "research repos", `missing: ${gone.join(", ")}`);
+    else if (research.repos.length) report("ok", "research repos", research.repos.join(", "));
+    try {
+      const { servers, tools: offered } = await probe(research);
+      for (const s of servers) {
+        const label = `research ${s.name}`;
+        const count = offered.filter((t) => t.startsWith(`mcp__${s.name}__`)).length;
+        if (s.status === "connected") report("ok", label, `connected, ${count} tools`);
+        else report("fail", label, `${s.status}; check it with claude mcp list`);
+      }
+      const absent = research.tools.filter((t) => !offered.includes(t));
+      if (absent.length) report("fail", "research tools", `not offered: ${absent.join(", ")}`);
+      else report("ok", "research tools", `${research.tools.length} allowed`);
+    } catch (e) {
+      report("fail", "research", (e as Error).message);
+    }
+  }
+
+  // Command sources: read-only executable and cwd checks (never execute user commands).
+  for (const [name, s] of Object.entries(sources?.command ?? {})) {
+    const label = `command/${name}`;
+    const issues: string[] = [];
+    if (s.cwd) {
+      if (!existsSync(s.cwd)) issues.push(`cwd not found: ${s.cwd}`);
+      else if (!statSync(s.cwd).isDirectory()) issues.push(`cwd is not a directory: ${s.cwd}`);
+    }
+    if (Array.isArray(s.command)) {
+      const bin = s.command[0]!;
+      const found = bin.includes("/")
+        ? existsSync(resolve(s.cwd ?? root, bin))
+        : Boolean(Bun.which(bin));
+      if (!found) issues.push(`executable not found: ${bin}`);
+    }
+    if (issues.length) {
+      report("fail", label, issues.join("; "));
+    } else {
+      const what = Array.isArray(s.command) ? s.command[0]! : "shell";
+      report("ok", label, s.cwd ? `${what} · cwd ${s.cwd}` : what);
+    }
+  }
+
+  // Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.
+  for (const [name, s] of Object.entries(sources?.mail ?? {})) {
+    const label = `mail/${name}`;
+    if (s.client === "apple") {
+      report("ok", label, "apple · reads Mail.app inboxes");
+      continue;
+    }
+    try {
+      const res = await fetch(`${s.cdp}/json/version`, { signal: AbortSignal.timeout(3_000) });
+      if (res.ok) report("ok", label, `outlook · DevTools at ${s.cdp}`);
+      else report("warn", label, `outlook · ${s.cdp} HTTP ${res.status}`);
+    } catch {
+      report(
+        "warn",
+        label,
+        `outlook · ${s.cdp} not reachable; start Chrome with --remote-debugging-port and open ${s.url}`,
+      );
+    }
+  }
+
+  // VIPs and configured Slack channels, checked against the Slack caches the last run synced
+  const slackCache = (name: string) => join(root, ".state", "slack", name);
+  const slackNames = Object.keys(sources?.slack ?? {});
+  const vips = Object.keys(cfg?.vips ?? {});
+  if (vips.length && slackNames.length) {
+    const emails = new Set(
+      slackNames.flatMap((n) =>
+        [...readUsers(slackCache(n)).values()].flatMap((u) => u.email ?? []),
+      ),
+    );
+    const unknown = vips.filter((e) => !emails.has(e));
+    if (!emails.size)
+      report("warn", "vips", "not checked; no Slack users cache before the first run");
+    else if (unknown.length)
+      report(
+        "warn",
+        "vips",
+        `not in any Slack workspace (typo, or Linear/Jira only): ${unknown.join(", ")}`,
+      );
+    else report("ok", "vips", `${vips.length} found in Slack`);
+  }
+  for (const name of slackNames) {
+    const slack = sources!.slack[name]!;
+    const checks: [string, string[]][] = [
+      ["priority_channels", Object.keys(slack.priority_channels)],
+      ["exclude_channels", slack.exclude_channels],
+    ];
+    if (checks.every(([, wanted]) => !wanted.length)) continue;
+    const known = new Set(readChannels(slackCache(name)).map((c) => c.name.replace(/^#/, "")));
+    for (const [field, wanted] of checks) {
+      if (!wanted.length) continue;
+      const label = `slack/${name} ${field}`;
+      const unknown = wanted.filter((c) => !known.has(c));
+      if (!known.size) report("warn", label, "not checked; no channel cache before the first run");
+      else if (unknown.length) report("warn", label, `unknown: ${unknown.join(", ")}`);
+      else report("ok", label, wanted.join(", "));
+    }
+  }
+
+  // State
+  const cursors = join(root, ".state", "cursors.json");
+  if (existsSync(cursors))
+    report("ok", "cursors", `last advanced ${ago(Date.now() - statSync(cursors).mtimeMs)}`);
+  else report("warn", "cursors", "none yet; no run has handled messages");
+
+  const pauseStatus = pauseCheck(root);
+  report(pauseStatus.status, "pause", pauseStatus.detail);
+  const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
+  report(hbStatus.status, "heartbeat", hbStatus.detail);
+
+  delegate("tell", ["tell", "-C", root, "doctor"]);
+  delegate("noon", ["noon", "-C", root, "doctor"]);
+  console.log("\n# recent runs");
+  Bun.spawnSync(["noon", "-C", root, "history", "-n", "5"], {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+
+  process.exit(failed ? 1 : 0);
 }
 
-// State
-const cursors = join(root, ".state", "cursors.json");
-if (existsSync(cursors))
-  report("ok", "cursors", `last advanced ${ago(Date.now() - statSync(cursors).mtimeMs)}`);
-else report("warn", "cursors", "none yet; no run has handled messages");
-
-delegate("tell", ["tell", "-C", root, "doctor"]);
-delegate("noon", ["noon", "-C", root, "doctor"]);
-console.log("\n# recent runs");
-Bun.spawnSync(["noon", "-C", root, "history", "-n", "5"], {
-  stdio: ["ignore", "inherit", "inherit"],
-});
-
-process.exit(failed ? 1 : 0);
+if (import.meta.main) await main();

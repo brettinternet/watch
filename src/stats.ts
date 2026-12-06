@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Priority } from "./config";
+import type { PauseMode } from "./pause";
 import type { ResearchLog } from "./research";
 
 const DAY_MS = 86_400_000;
@@ -26,6 +27,7 @@ export const DEFAULT_STATS_DAYS = 7;
 export type RunLog = {
   at: string;
   exit?: number;
+  paused?: PauseMode;
   afterHours?: Priority;
   /** Signals collected per source that ran. */
   sources?: Record<string, number>;

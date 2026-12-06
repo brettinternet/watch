@@ -236,6 +236,19 @@ work_hours:
     off: [2026-12-24, 2026-12-28..2027-01-01]
 ```
 
+### Pausing locally
+
+Temporarily override triage on this host without editing `triage.local.yaml` (stored in `.state/pause.json`, mode `0600`, auto-cleaned on expiry):
+
+```sh
+task pause -- 2h                         # after_hours mode: hold normal/low until resume
+task pause -- 1d --all --reason "travel" # all mode: exit 78 without advancing cursors or notifying
+task pause                               # show current pause state (or `-- --status`)
+task resume                              # clear active pause immediately
+```
+
+In `after_hours` mode (the default), triage behaves like outside `work_hours` so held messages summarize on resume while `after_hours_min_priority` items still come through. In `all` mode, triage logs the pause, records the run in `.state/runs.jsonl`, and exits `78` without advancing cursors, notifying, or running actions. `task doctor` warns while a pause is active.
+
 ### Exit codes and failures
 
 | Exit | Meaning                                               |
@@ -258,6 +271,17 @@ task inbox -- --skipped     # audit signals that were capped, dropped by LLM, or
 task inbox -- --all --query "deploy" --json
 jq -c 'select(.notified)' .state/runs.jsonl
 ```
+
+### Success heartbeat
+
+To detect silent host stops (sleep, lost VPN, rebooted Keychain, or stopped Noon), configure an optional dead-man's switch in `.env.local` (sensitive by default via `.env.schema`):
+
+```dotenv
+WATCH_HEARTBEAT_URL=https://hc-ping.com/<uuid>   # short-timeout GET; never logged
+# WATCH_HEARTBEAT_CMD="my-heartbeat-cmd"         # takes precedence over WATCH_HEARTBEAT_URL
+```
+
+On non-dry runs that exit `0` or `78`, `scripts/triage` invokes `WATCH_HEARTBEAT_CMD`, else pings `WATCH_HEARTBEAT_URL`, else runs `noon-healthchecks` if present on `PATH`. Heartbeat failures warn to stderr without failing triage or printing the URL. `task doctor` reports whether a heartbeat is configured (redacting its value).
 
 ## Research
 

@@ -44,6 +44,14 @@ tasks:
     desc: Browse recent triaged items and skipped-signal audit from `.state/inbox.json`
     cmd: mise exec bun -- bun src/inbox.ts {{.CLI_ARGS}}
 
+  pause:
+    desc: Pause triage locally (`-- <duration> [--all] [--reason "..."]`, or no args for status)
+    cmd: mise exec bun -- bun src/pause.ts {{.CLI_ARGS}}
+
+  resume:
+    desc: Clear an active local pause
+    cmd: mise exec bun -- bun src/pause.ts --resume {{.CLI_ARGS}}
+
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
     cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"

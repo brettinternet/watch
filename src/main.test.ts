@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "./config";
@@ -11,9 +11,11 @@ import {
   decideDelivery,
   evaluateFollowups,
   exitCode,
+  main,
   NOOP,
   planRun,
 } from "./main";
+import { writePause } from "./pause";
 import { type CollectCtx, type Cursors, readState, type Signal, writeState } from "./signal";
 import { executeTriggers, triggerKey } from "./triggers";
 
@@ -722,4 +724,75 @@ test("evaluateFollowups fetches Jira outcomes only when open Jira loops exist an
   expect(calls).toBe(2);
   expect(closed.failures).toEqual([]);
   expect(closed.ledger.jira1?.closed?.reason).toBe("done in Jira");
+});
+
+test("planRun treats after_hours pause identically to outside work_hours during work hours", () => {
+  const cfg = baseConfig();
+  // Monday 10:00 local -> normally inside work_hours (9..17)
+  const friday = new Date(2026, 5, 5, 17, 0, 0).getTime();
+  const monday = new Date(2026, 5, 8, 10, 0, 0).getTime();
+  const handled = { "slack/acme": { "#eng": "1700000100" } };
+  const held = { "slack/acme": { "#eng": "1700000200" } };
+  const workCollected = { "slack/acme": new Date(friday).toISOString() };
+
+  const paused = planRun({
+    cfg,
+    now: monday,
+    handled,
+    held,
+    workCollected,
+    afterHoursCollected: {},
+    pause: {
+      until: new Date(monday + 3_600_000).toISOString(),
+      mode: "after_hours",
+      setAt: new Date(monday - 60_000).toISOString(),
+    },
+  });
+  expect(paused.afterHours).toBe("high");
+  expect(paused.minPriority).toBe("high");
+  expect(paused.cursorsFile).toBe("after-hours-cursors.json");
+  expect(paused.collectedFile).toBe("after-hours-collected.json");
+  expect(paused.cursors["slack/acme"]?.["#eng"]).toBe("1700000200");
+  expect(paused.notifiedFrom).toBeLessThanOrEqual(friday);
+});
+
+test("main exits 78 in all pause mode, logs run in runs.jsonl, and skips cursors/actions/notifications", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-main-pause-"));
+  try {
+    writeFileSync(
+      join(root, "triage.yaml"),
+      [
+        "version: 1",
+        "llm: {}",
+        "categories:",
+        "  fyi: fyi",
+        "notify:",
+        "  min_priority: normal",
+        "  after_hours_min_priority: high",
+        "sources:",
+        "  feed:",
+        "    test:",
+        "      url: https://example.invalid/feed.xml",
+      ].join("\n"),
+    );
+    const now = Date.parse("2026-06-08T15:00:00.000Z");
+    writePause(root, { durationMs: 3_600_000, mode: "all", reason: "focus", now });
+
+    const code = await main(false, root, now);
+    expect(code).toBe(NOOP);
+    expect(existsSync(join(root, ".state", "cursors.json"))).toBe(false);
+    expect(existsSync(join(root, ".state", "notified.json"))).toBe(false);
+    expect(existsSync(join(root, ".state", "collected.json"))).toBe(false);
+
+    const lines = readFileSync(join(root, ".state", "runs.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]!);
+    expect(entry.exit).toBe(NOOP);
+    expect(entry.paused).toBe("all");
+    expect(entry.notified).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

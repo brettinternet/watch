@@ -53,6 +53,7 @@ import {
 import { capSignals, joinSummary, triage, type Triage } from "./llm";
 import { assembleNotifications, type NotificationPlan, notify, tellArgv } from "./notify";
 import { refreshOwners } from "./owners";
+import { formatPause, type PauseState, readPause } from "./pause";
 import { recheck } from "./recheck";
 import type { ResearchBrief, ResearchLog } from "./research";
 import {
@@ -133,11 +134,15 @@ export function planRun(opts: {
   workCollected: Collected;
   afterHoursCollected: Collected;
   lastWorkRecorded?: number;
+  pause?: PauseState;
 }): RunPlan {
-  const { cfg, now, handled, held, workCollected, afterHoursCollected, lastWorkRecorded } = opts;
-  const afterHours = inWorkHours(cfg.work_hours, new Date(now))
-    ? undefined
-    : cfg.notify.after_hours_min_priority;
+  const { cfg, now, handled, held, workCollected, afterHoursCollected, lastWorkRecorded, pause } =
+    opts;
+  const pausedAfterHours = pause?.mode === "after_hours";
+  const afterHours =
+    !pausedAfterHours && inWorkHours(cfg.work_hours, new Date(now))
+      ? undefined
+      : cfg.notify.after_hours_min_priority;
   const minPriority = afterHours ?? cfg.notify.min_priority;
   // After hours, scanned messages advance separate cursors, so they stay unhandled until the
   // next work-hours run summarizes them.
@@ -875,12 +880,15 @@ export async function commitPhase(opts: {
   return exitCode(failures, notified);
 }
 
-async function main(dryRun: boolean): Promise<number> {
-  const root = resolve(import.meta.dir, "..");
-  const log: RunLog = { at: new Date().toISOString() };
+export async function main(
+  dryRun: boolean,
+  root = resolve(import.meta.dir, ".."),
+  now = Date.now(),
+): Promise<number> {
+  const log: RunLog = { at: new Date(now).toISOString() };
   const servers = new Map<string, SlackServer>();
   try {
-    log.exit = await run(root, dryRun, log, servers);
+    log.exit = await run(root, dryRun, log, servers, now);
     return log.exit;
   } catch (e) {
     log.exit = 1;
@@ -908,6 +916,7 @@ async function run(
   dryRun: boolean,
   log: RunLog,
   servers: Map<string, SlackServer>,
+  now = Date.now(),
 ): Promise<number> {
   const cfg: Config = loadConfig(root);
   if (sourceIds(cfg).length === 0)
@@ -918,6 +927,14 @@ async function run(
   const failures: string[] = [];
   log.failures = failures;
 
+  // Local pause override: expired pause.json is cleaned up automatically (unless --dry-run).
+  const pause = readPause(root, now, { cleanup: !dryRun });
+  if (pause) {
+    log.paused = pause.mode;
+    console.log(formatPause(pause, now));
+    if (pause.mode === "all") return NOOP;
+  }
+
   // Phase 1: Plan / Window
   const lastWorkPath = join(stateDir, "last-work-run");
   const lastWorkRecorded = existsSync(lastWorkPath)
@@ -925,12 +942,13 @@ async function run(
     : undefined;
   const plan = planRun({
     cfg,
-    now: Date.now(),
+    now,
     handled: readState<Cursors>(join(stateDir, "cursors.json")),
     held: readState<Cursors>(join(stateDir, "after-hours-cursors.json")),
     workCollected: readState<Collected>(join(stateDir, "collected.json")),
     afterHoursCollected: readState<Collected>(join(stateDir, "after-hours-collected.json")),
     ...(lastWorkRecorded !== undefined ? { lastWorkRecorded } : {}),
+    ...(pause ? { pause } : {}),
   });
   log.afterHours = plan.afterHours;
   if (plan.afterHours) console.log(`after hours: holding anything below ${plan.afterHours}`);

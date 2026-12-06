@@ -1,7 +1,25 @@
 #!/bin/sh
 # Run triage once with the Varlock environment. Exit codes pass through unchanged
 # (78 is a Noon noop), without go-task's "Failed to run task" line.
+# On exit 0 or 78 (and not --dry-run), run an optional best-effort success heartbeat.
 set -eu
 cd "$(dirname "$0")/.."
 scripts/deps
-exec mise exec -- varlock run -p "$PWD/.env.schema" -p "$PWD/.env.local" -- bun src/main.ts "$@"
+exec mise exec -- varlock run -p "$PWD/.env.schema" -p "$PWD/.env.local" -- sh -c '
+  status=0
+  bun src/main.ts "$@" || status=$?
+  dry_run=0
+  for arg in "$@"; do
+    [ "$arg" = "--dry-run" ] && dry_run=1
+  done
+  if [ "$dry_run" -eq 0 ] && { [ "$status" -eq 0 ] || [ "$status" -eq 78 ]; }; then
+    if [ -n "${WATCH_HEARTBEAT_CMD-}" ]; then
+      sh -c "$WATCH_HEARTBEAT_CMD" || printf "heartbeat: command failed\n" >&2
+    elif [ -n "${WATCH_HEARTBEAT_URL-}" ]; then
+      bun -e "try { const r = await fetch(String(process.env.WATCH_HEARTBEAT_URL), { signal: AbortSignal.timeout(10_000) }); if (!r.ok) process.exit(1); } catch { process.exit(1); }" 2>/dev/null || printf "heartbeat: ping failed\n" >&2
+    elif command -v noon-healthchecks >/dev/null 2>&1; then
+      noon-healthchecks || printf "heartbeat: noon-healthchecks failed\n" >&2
+    fi
+  fi
+  exit "$status"
+' triage "$@"
