@@ -77,12 +77,22 @@ tasks:
     desc: Typecheck TypeScript
     cmd: mise exec bun -- bun x tsc
 
+  security:
+    desc: Scan Git history for leaked secrets
+    cmd: mise exec betterleaks -- betterleaks git --redact --verbose --no-banner
+
   check:
     desc: Run all project checks
     cmds:
       - mise exec prettier -- prettier --check .
       - task: typecheck
       - task: test
+
+  ci:
+    desc: Full local and CI gate
+    cmds:
+      - task: security
+      - task: check
 
   check:staged:
     desc: Run checks only for staged files

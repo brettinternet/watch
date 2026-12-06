@@ -13,7 +13,7 @@ tasks:
   mise:
     desc: Install workstation dependencies
     cmds:
-      - mise trust -q -a
+      - mise trust -q
       - mise install -q
     preconditions:
       - sh: command -v mise
@@ -80,6 +80,10 @@ tasks:
   env:run:
     desc: Run a command with the Varlock environment
     cmd: "{{.ENV_RUN}} -- {{.CLI_ARGS}}"
+
+  upgrade:
+    desc: Upgrade pinned project tools and rewrite mise.toml
+    cmd: mise upgrade --bump --local
 
   lefthook:
     desc: Install Lefthook

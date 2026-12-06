@@ -1,14 +1,18 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/evilmartians/lefthook/master/schema.json
 
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
   jobs:
     - name: Check staged formatting
-      run: mise exec prettier -- prettier --check --ignore-unknown -- {staged_files}
-      exclude:
-        - CLAUDE.md
-        - .pi/mcp.json
+      run: scripts/prettier-check-staged.sh {staged_files}
     - name: Check for secret leaks
       run: mise exec betterleaks -- betterleaks git --pre-commit --redact --staged --verbose --no-banner
     - name: Check for configured secret values
-      run: mise exec varlock -- varlock scan -p .env.schema -p .env.local --staged
+      run: scripts/varlock-scan-staged.sh
+
+commit-msg:
+  jobs:
+    - name: Check commit message
+      run: scripts/check-commit-message {1}
