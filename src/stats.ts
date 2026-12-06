@@ -291,9 +291,12 @@ export function parseArgs(argv: string[]): { days: number } | { error: string } 
     else if (arg.startsWith("--days=")) raw = arg.slice("--days=".length);
     else return { error: "usage: task stats [-- --days N]" };
 
-    const parsed = Number(raw);
-    if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
+    if (!raw || !/^\d+$/.test(raw)) {
       return { error: `invalid --days value: ${raw ?? "(missing)"}` };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return { error: `invalid --days value: ${raw}` };
     }
     days = parsed;
   }

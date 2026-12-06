@@ -159,6 +159,9 @@ test("cli handles missing/empty run logs and validates --days", () => {
     expect(parseArgs(["--days", "14"])).toEqual({ days: 14 });
     expect(parseArgs(["--days=30"])).toEqual({ days: 30 });
     expect("error" in parseArgs(["--days", "0"])).toBe(true);
+    expect("error" in parseArgs(["--days", "1.5"])).toBe(true);
+    expect("error" in parseArgs(["--days", "1e3"])).toBe(true);
+    expect("error" in parseArgs(["--days", "9007199254740992"])).toBe(true);
     expect("error" in parseArgs(["--unknown"])).toBe(true);
     expect(cli(["--days", "abc"], dir, NOW)).toBe(2);
   } finally {
