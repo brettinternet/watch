@@ -224,17 +224,29 @@ export function researchPrompt(
   ].join("\n\n");
 }
 
+export type ResearchBrief = z.infer<typeof Brief>;
+
+/** Normalizes a research brief, returning undefined when findings are empty. */
+export function normalizeBrief(brief: ResearchBrief): ResearchBrief | undefined {
+  const findings = brief.findings.trim();
+  if (!findings) return undefined;
+  return {
+    findings,
+    next_action: brief.next_action.trim(),
+    links: brief.links.filter((l) => /^https:\/\//.test(l)),
+  };
+}
+
 /** A brief as a context signal for the second pass, or none when nothing turned up. */
 export function briefSignal(
   profile: string,
   id: string,
-  brief: z.infer<typeof Brief>,
+  brief: ResearchBrief,
   now: number,
 ): Signal | undefined {
-  const findings = brief.findings.trim();
-  if (!findings) return;
-  const links = brief.links.filter((l) => /^https:\/\//.test(l));
-  const next = brief.next_action.trim();
+  const normalized = normalizeBrief(brief);
+  if (!normalized) return;
+  const { findings, next_action: next, links } = normalized;
   return {
     key: `research/${profile}/${id}`,
     source: profile,
@@ -254,7 +266,7 @@ export async function research(
   cfg: Config,
   pick: Pick,
   context: Context,
-): Promise<{ signal?: Signal; log: ResearchLog }> {
+): Promise<{ signal?: Signal; brief?: ResearchBrief; log: ResearchLog }> {
   const r = cfg.research!;
   const started = Date.now();
   const log: ResearchLog = { item: itemKey(pick.item), profile: pick.profile, ms: 0 };
@@ -262,7 +274,7 @@ export async function research(
   const input = researchPrompt(root, cfg, pick, context, jsonSchema);
   const output = ["--output-format", "json", "--json-schema", JSON.stringify(jsonSchema)];
   try {
-    const brief = await withAgent(r, output, input, async (proc) => {
+    const raw = await withAgent(r, output, input, async (proc) => {
       const [stdout, stderr, code] = await Promise.all([
         new Response(proc.stdout).text(),
         new Response(proc.stderr).text(),
@@ -275,7 +287,12 @@ export async function research(
         throw new Error(`claude exited ${code}: ${(stderr.trim() || stdout.trim()).slice(-300)}`);
       return Brief.parse(agentJson("claude", stdout));
     });
-    return { signal: briefSignal(pick.profile, pick.ids[0]!, brief, Date.now()), log };
+    const brief = normalizeBrief(raw);
+    return {
+      signal: brief ? briefSignal(pick.profile, pick.ids[0]!, brief, Date.now()) : undefined,
+      ...(brief ? { brief } : {}),
+      log,
+    };
   } catch (e) {
     log.error = e instanceof Error ? e.message : String(e);
     return { log };

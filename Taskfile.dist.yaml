@@ -40,6 +40,10 @@ tasks:
     desc: Summarize `.state/runs.jsonl` telemetry (default `--days 7`)
     cmd: mise exec bun -- bun src/stats.ts {{.CLI_ARGS}}
 
+  inbox:
+    desc: Browse recent triaged items and skipped-signal audit from `.state/inbox.json`
+    cmd: mise exec bun -- bun src/inbox.ts {{.CLI_ARGS}}
+
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
     cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"

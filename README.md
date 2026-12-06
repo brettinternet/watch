@@ -226,9 +226,14 @@ Slack and HTTP requests retry twice with jitter on transient 5xx, 429 (`Retry-Af
 
 Every non-dry run appends a line to `.state/runs.jsonl` (exit code, per-source counts, items, notified, actions, follow-ups, research, failures). Raw message text is excluded, though `items[].reason` and `followups` contain LLM paraphrases. Once the file exceeds 2 MB, it is automatically pruned to keep the last 30 days.
 
+Non-dry runs also persist full triaged items (with research briefs, all URLs, signal metadata, and 500-char text previews) and skipped-signal audit records (`backlog_capped`, `dropped_by_llm`, `below_threshold`) to `.state/inbox.json` (mode `0600`), retaining the last 7 days capped at 200 items and 300 skipped records.
+
 ```sh
 task stats                  # summary of the last 7 days
 task stats -- --days 30     # custom window
+task inbox                  # recent triaged items (default --days 2) with full reasons and URLs
+task inbox -- --skipped     # audit signals that were capped, dropped by LLM, or below threshold
+task inbox -- --all --query "deploy" --json
 jq -c 'select(.notified)' .state/runs.jsonl
 ```
 

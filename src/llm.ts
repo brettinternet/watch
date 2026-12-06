@@ -82,7 +82,7 @@ function compareRetention(a: Signal, b: Signal): number {
 export function capSignals(
   cfg: Pick<Config, "max_signals" | "max_signals_per_channel">,
   signals: Signal[],
-): { signals: Signal[]; truncated: number } {
+): { signals: Signal[]; dropped: Signal[]; truncated: number } {
   const indexed = signals.map((signal, index) => ({ signal, index }));
   const byChannel = new Map<string, { signal: Signal; index: number }[]>();
   for (const entry of indexed) {
@@ -109,10 +109,11 @@ export function capSignals(
       : [...afterChannelCap]
           .sort((a, b) => compareRetention(a.signal, b.signal))
           .slice(0, cfg.max_signals);
-  if (kept.length === signals.length) return { signals, truncated: 0 };
+  if (kept.length === signals.length) return { signals, dropped: [], truncated: 0 };
   const keptIndices = new Set(kept.map((e) => e.index));
   return {
     signals: signals.filter((_, i) => keptIndices.has(i)),
+    dropped: signals.filter((_, i) => !keptIndices.has(i)),
     truncated: signals.length - kept.length,
   };
 }

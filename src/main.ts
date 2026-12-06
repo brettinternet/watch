@@ -38,6 +38,7 @@ import {
   watchedSlackReactions,
 } from "./followups";
 import type { HttpCache } from "./http";
+import { inboxPath, readInbox, recordInbox, writeInbox } from "./inbox";
 import {
   floorOf,
   itemLine,
@@ -52,7 +53,7 @@ import { capSignals, joinSummary, triage, type Triage } from "./llm";
 import { assembleNotifications, type NotificationPlan, notify, tellArgv } from "./notify";
 import { refreshOwners } from "./owners";
 import { recheck } from "./recheck";
-import type { ResearchLog } from "./research";
+import type { ResearchBrief, ResearchLog } from "./research";
 import {
   advance,
   type CollectCtx,
@@ -185,6 +186,7 @@ export type Collector = [id: string, collect: (ctx: CollectCtx) => Promise<Signa
 export type CollectResult = {
   all: Signal[];
   fresh: Signal[];
+  dropped: Signal[];
   totalNew: number;
   truncated: number;
   ran: Set<string>;
@@ -317,6 +319,7 @@ export async function collectPhase(opts: {
   return {
     all,
     fresh: capped.signals,
+    dropped: capped.dropped,
     totalNew: unseenSignals.length,
     truncated: capped.truncated,
     ran,
@@ -330,6 +333,7 @@ export async function collectPhase(opts: {
 type TriageEvaluation = {
   result?: Triage;
   checked: Map<string, string[]>;
+  briefs: Map<string, ResearchBrief>;
   research: ResearchLog[];
   failures: string[];
 };
@@ -347,9 +351,10 @@ async function evaluateTriage(opts: {
   const { root, cfg, servers, fresh, afterHours, sent, now } = opts;
   let result: Triage | undefined;
   let checked = new Map<string, string[]>();
+  let briefs = new Map<string, ResearchBrief>();
   const research: ResearchLog[] = [];
   const failures: string[] = [];
-  if (fresh.length === 0) return { checked, research, failures };
+  if (fresh.length === 0) return { checked, briefs, research, failures };
   try {
     result = deterministicTriage(cfg, fresh, afterHours, { now, sent });
     if (result) {
@@ -362,7 +367,11 @@ async function evaluateTriage(opts: {
       result = await triage(root, cfg, fresh, [], afterHours, { sent, fast: true });
       // Filled as research runs finish, so their cost is logged even if the second pass fails.
       try {
-        ({ triage: result, checked } = await verify(root, cfg, servers, fresh, result, {
+        ({
+          triage: result,
+          checked,
+          briefs,
+        } = await verify(root, cfg, servers, fresh, result, {
           afterHours,
           sent,
           research,
@@ -374,7 +383,7 @@ async function evaluateTriage(opts: {
   } catch (e) {
     failures.push(`llm: ${message(e)}`);
   }
-  return { result, checked, research, failures };
+  return { result, checked, briefs, research, failures };
 }
 
 type FollowupsEvaluation = {
@@ -616,6 +625,7 @@ async function commitPhase(opts: {
   plan: RunPlan;
   collected: CollectResult;
   checked: Map<string, string[]>;
+  briefs: Map<string, ResearchBrief>;
   followups: FollowupsEvaluation;
   decision: DeliveryDecision;
   sent: Notified;
@@ -636,6 +646,7 @@ async function commitPhase(opts: {
     plan,
     collected,
     checked,
+    briefs,
     followups,
     decision,
     sent,
@@ -650,6 +661,7 @@ async function commitPhase(opts: {
   } = opts;
   let { ledger } = followups;
   let notified = false;
+  let triageDelivered = false;
   let stillFailed = false;
   const remindableIds = new Set(followups.reminders.map(([id]) => id));
   const deliveredStillIds: string[] = [];
@@ -674,6 +686,7 @@ async function commitPhase(opts: {
     }
     notified = log.notified = true;
     if (notif.carriesTriage) {
+      triageDelivered = true;
       writeState(notifiedPath, record(sent, decision.carried, plan.now, plan.notifiedFrom));
     }
     deliveredStillIds.push(...notif.includedStillIds);
@@ -751,6 +764,24 @@ async function commitPhase(opts: {
       }),
     );
     if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
+  }
+  if (!dryRun && (decision.triaged || collected.dropped.length > 0)) {
+    const path = inboxPath(root);
+    const newsSet = new Set(decision.news);
+    writeInbox(
+      path,
+      recordInbox(readInbox(path), {
+        now: plan.now,
+        items: decision.items,
+        fresh: decision.triaged ? collected.fresh : [],
+        dropped: collected.dropped,
+        notifiedItems: triageDelivered ? new Set(decision.carried) : new Set(),
+        repeatItems: new Set(decision.items.filter((i) => !newsSet.has(i))),
+        runs: decision.runs,
+        minPriority: plan.minPriority,
+        researchBriefs: briefs,
+      }),
+    );
   }
   if (!dryRun && !plan.afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
     writeState(httpCachePath, httpCache);
@@ -927,6 +958,7 @@ async function run(
     plan,
     collected,
     checked: triaged.checked,
+    briefs: triaged.briefs,
     followups,
     decision,
     sent,

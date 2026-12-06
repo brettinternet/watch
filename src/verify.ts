@@ -1,9 +1,9 @@
-import type { Item } from "./actions";
+import { type Item, itemKey } from "./actions";
 import { type Config, type Priority, rank } from "./config";
 import { refs } from "./followups";
 import { type Notified, raised, repeat } from "./items";
 import { type Context, triage, type Triage } from "./llm";
-import { type Pick, picks, research, type ResearchLog } from "./research";
+import { type Pick, picks, research, type ResearchBrief, type ResearchLog } from "./research";
 import { compareTs, type Signal } from "./signal";
 import { resolvePr } from "./sources/github";
 import { resolveJiraIssue } from "./sources/jira";
@@ -158,7 +158,11 @@ export async function verify(
     research: ResearchLog[];
     triage?: typeof triage;
   },
-): Promise<{ triage: Triage; checked: Map<string, string[]> }> {
+): Promise<{
+  triage: Triage;
+  checked: Map<string, string[]>;
+  briefs: Map<string, ResearchBrief>;
+}> {
   const { afterHours } = opts;
   const minPriority = afterHours ?? cfg.notify.min_priority;
   const wanted = lookups(cfg, fresh, first, minPriority);
@@ -166,12 +170,13 @@ export async function verify(
   const fresher = flagged(fresh, first).filter((f) => !repeat(opts.sent, f.item));
   const researched = cfg.research ? picks(cfg.research, fresher, minPriority, Date.now()) : [];
   const checked = new Map<string, string[]>();
+  const briefs = new Map<string, ResearchBrief>();
   for (const l of wanted) {
     const s = l.pr ? fresh[Number(l.for.slice(1)) - 1] : undefined;
     if (!l.pr || !s) continue; // the LLM may name an id that doesn't exist
     checked.set(s.key, [...(checked.get(s.key) ?? []), l.pr]);
   }
-  if (wanted.length === 0 && researched.length === 0) return { triage: first, checked };
+  if (wanted.length === 0 && researched.length === 0) return { triage: first, checked, briefs };
 
   const seen = new Set(fresh.map((s) => s.key));
   const context: Context = [];
@@ -202,16 +207,22 @@ export async function verify(
     }
     return true;
   });
-  const briefs = await Promise.all(
+  const researchContext = await Promise.all(
     toResearch.map(async (p) => {
       const forItem = context.filter((c) => p.ids.includes(c.for));
-      const { signal, log } = await research(root, cfg, p, forItem);
+      const { signal, brief, log } = await research(root, cfg, p, forItem);
       opts.research.push(log);
       if (log.error) console.error(`research ${log.profile}: ${log.error}`);
+      if (brief) {
+        briefs.set(itemKey(p.item), brief);
+        for (const s of p.item.signals) {
+          if (!briefs.has(s.key)) briefs.set(s.key, brief);
+        }
+      }
       return signal && { for: p.ids[0]!, signal };
     }),
   );
-  for (const b of briefs) if (b) context.push(b);
+  for (const b of researchContext) if (b) context.push(b);
   const labels = [...wanted.map((l) => l.label), ...toResearch.map((p) => `research ${p.profile}`)];
   console.log(`context: ${context.length} entries from ${labels.join(", ")}`);
   return {
@@ -222,5 +233,6 @@ export async function verify(
         })
       : first,
     checked,
+    briefs,
   };
 }
