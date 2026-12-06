@@ -15,10 +15,15 @@ const APPLE_TIMEOUT = 30_000;
 const FUTURE_SKEW = 5 * 60_000;
 const SEEN_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
-export function collectMail(name: string, source: MailSource, ctx: CollectCtx): Promise<Signal[]> {
+export function collectMail(
+  name: string,
+  source: MailSource,
+  ctx: CollectCtx,
+  opts?: { onRead?: () => void },
+): Promise<Signal[]> {
   return source.client === "apple"
-    ? collectAppleMail(name, source)
-    : collectOutlook(name, source, ctx, Date.now());
+    ? collectAppleMail(name, source, opts?.onRead)
+    : collectOutlook(name, source, ctx, Date.now(), opts?.onRead);
 }
 
 /** "Display Name <addr@host>" → its name and lowercased address, so `vips` can match by email. */
@@ -120,11 +125,17 @@ async function runAppleMail(args: string[]): Promise<string> {
   return stdout.trim();
 }
 
-async function collectAppleMail(name: string, source: AppleMailSource): Promise<Signal[]> {
+async function collectAppleMail(
+  name: string,
+  source: AppleMailSource,
+  onRead?: () => void,
+): Promise<Signal[]> {
   const args = ["--limit", String(source.max_messages)];
   if (source.unread_only) args.push("--unread-only");
   const out = await runAppleMail(args);
-  return appleToSignals(name, out ? (JSON.parse(out) as AppleRow[]) : []);
+  const signals = appleToSignals(name, out ? (JSON.parse(out) as AppleRow[]) : []);
+  onRead?.();
+  return signals;
 }
 
 async function fetchAppleMailBody(
@@ -335,6 +346,7 @@ async function collectOutlook(
   source: OutlookMailSource,
   ctx: CollectCtx,
   now: number,
+  onRead?: () => void,
 ): Promise<Signal[]> {
   const res = await evaluate(
     source.cdp,
@@ -350,6 +362,7 @@ async function collectOutlook(
     console.warn(`mail/${name}: unexpected Outlook reader result`);
     return [];
   }
+  onRead?.();
   const seenPath = join(ctx.stateDir, `outlook-seen-${name}.json`);
   const seen = readState<SeenTimes>(seenPath);
   const before = Object.keys(seen).length;

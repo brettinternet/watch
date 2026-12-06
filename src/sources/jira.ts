@@ -171,6 +171,53 @@ export function issuesToSignals(
   });
 }
 
+export type JiraOutcome = {
+  assigneeAccountId: string | null;
+  assignedToMe: boolean;
+  statusCategory: string | null;
+  myLatestCommentAt: string | null;
+};
+
+type OutcomeIssue = {
+  key: string;
+  fields: {
+    assignee: { accountId: string } | null;
+    status?: { name?: string; statusCategory?: { key?: string; name?: string } };
+    comment?: { comments: { id: string; author?: User; created: string }[] };
+  };
+};
+
+/** Lightweight issue state for closing open Jira follow-up loops. */
+export async function jiraOutcome(
+  name: string,
+  source: JiraSource,
+  issueKey: string,
+  env: Record<string, string | undefined>,
+  get: typeof jiraGet = jiraGet,
+): Promise<JiraOutcome> {
+  const auth = jiraAuth(name, env);
+  const [me, issue] = await Promise.all([
+    jiraMyself(name, source, auth, get),
+    get<OutcomeIssue>(
+      source,
+      auth,
+      `/rest/api/2/issue/${encodeURIComponent(issueKey)}?fields=assignee,status,comment`,
+    ),
+  ]);
+  const assigneeAccountId = issue.fields.assignee?.accountId ?? null;
+  const myLatestCommentAt =
+    (issue.fields.comment?.comments ?? [])
+      .filter((c) => c.author?.accountId === me.accountId && !Number.isNaN(Date.parse(c.created)))
+      .sort((a, b) => Date.parse(a.created) - Date.parse(b.created))
+      .at(-1)?.created ?? null;
+  return {
+    assigneeAccountId,
+    assignedToMe: assigneeAccountId === me.accountId,
+    statusCategory: issue.fields.status?.statusCategory?.name ?? null,
+    myLatestCommentAt,
+  };
+}
+
 type IssueState = {
   key: string;
   fields: {

@@ -1,12 +1,20 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "./config";
-import type { Loop } from "./followups";
+import { type Followups, ledgerPath, type Loop } from "./followups";
 import type { Triage } from "./llm";
-import { collectPhase, commitPhase, decideDelivery, exitCode, NOOP, planRun } from "./main";
-import { type CollectCtx, type Cursors, readState, type Signal } from "./signal";
+import {
+  collectPhase,
+  commitPhase,
+  decideDelivery,
+  evaluateFollowups,
+  exitCode,
+  NOOP,
+  planRun,
+} from "./main";
+import { type CollectCtx, type Cursors, readState, type Signal, writeState } from "./signal";
 import { executeTriggers, triggerKey } from "./triggers";
 
 const baseConfig = (overrides: Record<string, unknown> = {}) =>
@@ -605,4 +613,113 @@ test("decideDelivery announces quiet: false triggers alone or alongside a triage
   expect(combined.plans).toHaveLength(1);
   expect(combined.plans[0]!.priority).toBe("high");
   expect(combined.plans[0]!.body).toContain("Triggers: smoke");
+});
+
+test("evaluateFollowups fetches Jira outcomes only when open Jira loops exist and tolerates lookup errors", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-main-jira-"));
+  const stateDir = join(root, ".state");
+  mkdirSync(stateDir, { recursive: true });
+  const cfg = baseConfig({
+    sources: {
+      jira: { work: { url: "https://acme.atlassian.net" } },
+    },
+  });
+  const now = new Date(2026, 5, 8, 12, 0, 0).getTime();
+  const asked = now - 5 * 3_600_000;
+
+  // 1. No open Jira follow-ups -> zero Jira outcome lookups.
+  let calls = 0;
+  const empty = await evaluateFollowups({
+    root,
+    stateDir,
+    cfg,
+    servers: new Map(),
+    ran: new Set(["jira/work"]),
+    all: [],
+    fresh: [],
+    afterHours: undefined,
+    now,
+    fetchJiraOutcome: async () => {
+      calls++;
+      return {
+        assigneeAccountId: "me",
+        assignedToMe: true,
+        statusCategory: "In Progress",
+        myLatestCommentAt: null,
+      };
+    },
+  });
+  expect(calls).toBe(0);
+  expect(empty.failures).toEqual([]);
+
+  // 2. Open Jira loop + lookup error -> loop stays open, no reminder, run does not fail.
+  const openLoop: Followups = {
+    jira1: {
+      ask: "Sam · OPS-1: please look",
+      priority: "normal",
+      anchors: [
+        {
+          key: "work:OPS-1:c11",
+          kind: "jira",
+          source: "work",
+          channel: "OPS-1",
+          ts: (asked / 1000).toFixed(3),
+        },
+      ],
+      opened: new Date(asked).toISOString(),
+      next: new Date(now - 60_000).toISOString(),
+      reminded: [],
+    },
+  };
+  writeState(ledgerPath(root), openLoop);
+  const errSpy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const failedLookup = await evaluateFollowups({
+      root,
+      stateDir,
+      cfg,
+      servers: new Map(),
+      ran: new Set(["jira/work"]),
+      all: [],
+      fresh: [],
+      afterHours: undefined,
+      now,
+      fetchJiraOutcome: async () => {
+        calls++;
+        throw new Error("jira 503");
+      },
+    });
+    expect(calls).toBe(1);
+    expect(failedLookup.failures).toEqual([]);
+    expect(failedLookup.ledger.jira1?.closed).toBeUndefined();
+    expect(failedLookup.reminders).toEqual([]);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    errSpy.mockRestore();
+  }
+
+  // 3. Open Jira loop + Done outcome -> closes the loop cleanly.
+  const closed = await evaluateFollowups({
+    root,
+    stateDir,
+    cfg,
+    servers: new Map(),
+    ran: new Set(["jira/work"]),
+    all: [],
+    fresh: [],
+    afterHours: undefined,
+    now,
+    fetchJiraOutcome: async () => {
+      calls++;
+      return {
+        assigneeAccountId: "me",
+        assignedToMe: true,
+        statusCategory: "Done",
+        myLatestCommentAt: null,
+      };
+    },
+  });
+  expect(calls).toBe(2);
+  expect(closed.failures).toEqual([]);
+  expect(closed.ledger.jira1?.closed?.reason).toBe("done in Jira");
 });

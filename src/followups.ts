@@ -5,6 +5,7 @@ import { afterWork, type Config, Duration, type Priority, rank } from "./config"
 import { clip } from "./llm";
 import { compareTs, readState, type Signal, sourceId, writeState } from "./signal";
 import type { PrOutcome } from "./sources/github";
+import type { JiraOutcome } from "./sources/jira";
 import { LINEAR_LOOKBACK_MS } from "./sources/linear";
 import { type Mine, THREAD_STREAM } from "./sources/slack";
 
@@ -60,6 +61,10 @@ export type Evidence = {
   >;
   /** The PRs `watchedPrs` named, as github:owner/repo#N; a failed look-up is missing. */
   prs: Map<string, PrOutcome>;
+  /** Open Jira issues `watchedJira` named, as jira/<source>:<ISSUE-KEY>; a failed look-up is missing. */
+  jira?: Map<string, JiraOutcome>;
+  /** Unread-only mail sources read this run → their `max_messages` cap. */
+  mail?: Map<string, { maxMessages: number }>;
 };
 
 const HOUR = 3_600_000;
@@ -76,9 +81,14 @@ const firstDelay = (p: Priority, silent: boolean, first: number) =>
 const isReview = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":review");
 const isCiFailed = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":ci_failed");
 const isFeedback = (s: Anchor) => s.kind === "github" && !!s.stream?.endsWith(":feedback");
+const isJiraAssignment = (s: Anchor) => s.kind === "jira" && /:a[^:]+$/.test(s.key);
 /** Kinds with a way to see an ask handled. */
-const trackable = (s: Anchor) =>
-  s.kind === "slack" || s.kind === "linear" || (s.kind === "github" && !!s.stream);
+const trackable = (s: Anchor, unreadMail?: Set<string>) =>
+  s.kind === "slack" ||
+  s.kind === "linear" ||
+  s.kind === "jira" ||
+  (s.kind === "github" && !!s.stream) ||
+  (s.kind === "mail" && !!unreadMail?.has(s.source));
 /**
  * Came straight to me, so the safety net applies even when the LLM rated it low. Thread replies
  * come from search, which carries no unread state to tell a missed one by.
@@ -90,11 +100,13 @@ const direct = (s: Signal) =>
     !s.bot) ||
   isReview(s);
 
-/** One conversation: a Slack message and its thread, a PR's stream, or a tracker issue. */
+/** One conversation: a Slack message and its thread, a PR's stream, a tracker issue, or an email. */
 export const conv = (s: Anchor) =>
   s.kind === "slack"
     ? `slack/${s.source}:${s.channel}:${s.thread ?? s.ts}`
-    : `${s.kind}/${s.source}:${s.stream ?? s.channel}`;
+    : s.kind === "mail"
+      ? `mail/${s.source}:${s.stream ?? (s.key.startsWith(`${s.source}:`) ? s.key.slice(s.source.length + 1) : s.key)}`
+      : `${s.kind}/${s.source}:${s.stream ?? s.channel}`;
 
 const ISSUE = /^[A-Z][A-Z0-9]*-\d+$/;
 
@@ -221,6 +233,26 @@ export function status(a: Anchor, ev: Evidence): { state: State; reason?: string
       // The inbox is read back LINEAR_LOOKBACK_MS; older asks just aren't listed.
       if (Number(a.ts) * 1000 < ev.now - LINEAR_LOOKBACK_MS) return { state: "unknown" };
       return { state: "resolved", reason: "read in Linear" };
+    case "jira": {
+      const outcome = ev.jira?.get(conv(a));
+      if (!outcome) return { state: "unknown" };
+      if (outcome.myLatestCommentAt && Date.parse(outcome.myLatestCommentAt) > Number(a.ts) * 1000)
+        return { state: "resolved", reason: "commented in Jira" };
+      if (outcome.statusCategory?.toLowerCase() === "done")
+        return { state: "resolved", reason: "done in Jira" };
+      if (isJiraAssignment(a) && !outcome.assignedToMe)
+        return { state: "resolved", reason: "reassigned in Jira" };
+      return { state: "pending" };
+    }
+    case "mail": {
+      const mail = ev.mail?.get(a.source);
+      if (!mail) return { state: "unknown" };
+      const unreads = ev.signals.filter(same);
+      if (unreads.some((s) => s.key === a.key)) return { state: "pending" };
+      // A scan that hit max_messages may have cut older unread messages rather than seen them read.
+      if (unreads.length >= mail.maxMessages) return { state: "unknown" };
+      return { state: "resolved", reason: "read in Mail" };
+    }
     case "slack": {
       const slack = ev.slack.get(a.source);
       if (!slack) return { state: "unknown" };
@@ -318,6 +350,22 @@ export function watchedPrs(ledger: Followups, signals: Signal[]): string[] {
             .flatMap((a) => entity(a) ?? []),
         ]),
     ),
+  ];
+}
+
+/** Open Jira issues to look up before updating loops, as `{ key, source, issue }`. */
+export function watchedJira(ledger: Followups): { key: string; source: string; issue: string }[] {
+  return [
+    ...new Map(
+      Object.values(ledger)
+        .filter((l) => !l.closed)
+        .flatMap((l) => deciding(l).filter((a) => a.kind === "jira"))
+        .map((a) => {
+          const issue = a.stream ?? a.channel;
+          const key = `jira/${a.source}:${issue}`;
+          return [key, { key, source: a.source, issue }] as const;
+        }),
+    ).values(),
   ];
 }
 
@@ -465,6 +513,8 @@ export function track(
     repos: Set<string>;
     /** Signal key → PRs looked up for it, e.g. one the LLM resolved from a bare #N. */
     checked?: Map<string, string[]>;
+    /** Mail source names with `unread_only: true`, whose unread-inbox absence is observable. */
+    unreadMail?: Set<string>;
   },
 ): Followups {
   const next = { ...ledger };
@@ -509,7 +559,7 @@ export function track(
   const covered = new Set<Signal>();
   if (opts.notified) {
     for (const item of items) {
-      const signals = item.signals.filter(trackable);
+      const signals = item.signals.filter((s) => trackable(s, opts.unreadMail));
       if (!signals.length || rank(item.priority) < rank(opts.minPriority)) continue;
       if (!ASKS.has(item.category) && !signals.some(isReview)) continue;
       open(signals, line(item.signals, item.reason), item.priority, false);

@@ -34,6 +34,7 @@ import {
   stillOpen,
   track,
   update as updateFollowups,
+  watchedJira,
   watchedPrs,
   watchedSlackReactions,
 } from "./followups";
@@ -79,7 +80,7 @@ import { collectEarthquake } from "./sources/earthquake";
 import { collectFeed } from "./sources/feed";
 import { collectGithub, type PrOutcome, prOutcome } from "./sources/github";
 import { collectHackernews } from "./sources/hackernews";
-import { collectJira } from "./sources/jira";
+import { collectJira, type JiraOutcome, jiraOutcome } from "./sources/jira";
 import { collectKev } from "./sources/kev";
 import { collectLinear } from "./sources/linear";
 import { collectMail } from "./sources/mail";
@@ -198,7 +199,11 @@ export type CollectResult = {
   transientWarnings: string[];
 };
 
-function buildCollectors(cfg: Config, servers: Map<string, SlackServer>): Collector[] {
+function buildCollectors(
+  cfg: Config,
+  servers: Map<string, SlackServer>,
+  mailRead: Set<string>,
+): Collector[] {
   const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
   const { earthquake, airquality, dependabot, kev } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
@@ -225,7 +230,7 @@ function buildCollectors(cfg: Config, servers: Map<string, SlackServer>): Collec
     ]),
     ...Object.entries(mail).map(([name, source]): Collector => [
       `mail/${name}`,
-      (ctx) => collectMail(name, source, ctx),
+      (ctx) => collectMail(name, source, ctx, { onRead: () => mailRead.add(name) }),
     ]),
     ...Object.entries(weather).map(([name, source]): Collector => [
       `weather/${name}`,
@@ -401,8 +406,8 @@ type FollowupsEvaluation = {
   failures: string[];
 };
 
-/** Phase 3b: gather follow-up evidence (PRs & Slack reactions), update ledger, and recheck due asks. */
-async function evaluateFollowups(opts: {
+/** Phase 3b: gather follow-up evidence (PRs, Jira outcomes & Slack reactions), update ledger, and recheck due asks. */
+export async function evaluateFollowups(opts: {
   root: string;
   stateDir: string;
   cfg: Config;
@@ -412,20 +417,38 @@ async function evaluateFollowups(opts: {
   fresh: Signal[];
   afterHours: Priority | undefined;
   now: number;
+  mailRead?: Set<string>;
+  fetchJiraOutcome?: typeof jiraOutcome;
 }): Promise<FollowupsEvaluation> {
-  const { root, stateDir, cfg, servers, ran, all, fresh, afterHours, now } = opts;
+  const {
+    root,
+    stateDir,
+    cfg,
+    servers,
+    ran,
+    all,
+    fresh,
+    afterHours,
+    now,
+    mailRead,
+    fetchJiraOutcome = jiraOutcome,
+  } = opts;
   const failures: string[] = [];
-  // Follow-ups close on what this run collected and the PRs they mention. After hours, held items
-  // come back in the work-hours summary, which opens and reminds them.
+  // Follow-ups close on what this run collected and the PRs/issues they watch. After hours, held
+  // items come back in the work-hours summary, which opens and reminds them.
   const ledgerFile = ledgerPath(root);
   const ledgerBefore = readState<Followups>(ledgerFile);
   const prs = new Map<string, PrOutcome>();
+  const jira = new Map<string, JiraOutcome>();
   // My reactions on Slack asks and their thread roots answer them; reading them needs the
   // desktop session's web API.
   const reacted = new Map<string, Map<string, string[]>>();
   const asked = watchedSlackReactions(
     ledgerBefore,
     new Map([...servers].map(([name, server]) => [name, server.me.mine])),
+  );
+  const jiraTargets = watchedJira(ledgerBefore).filter(
+    ({ source }) => ran.has(`jira/${source}`) && Boolean(cfg.sources.jira[source]),
   );
   await Promise.all([
     ...watchedPrs(ledgerBefore, all).map(async (key) => {
@@ -434,6 +457,16 @@ async function evaluateFollowups(opts: {
         prs.set(key, await prOutcome(repo!, Number(n), process.env));
       } catch (e) {
         console.error(`follow-up look-up ${repo}#${n}: ${message(e)}`);
+      }
+    }),
+    ...jiraTargets.map(async ({ key, source, issue }) => {
+      try {
+        jira.set(
+          key,
+          await fetchJiraOutcome(source, cfg.sources.jira[source]!, issue, process.env),
+        );
+      } catch (e) {
+        console.error(`follow-up jira ${key}: ${message(e)}`);
       }
     }),
     ...[...servers]
@@ -458,6 +491,12 @@ async function evaluateFollowups(opts: {
       }),
     ),
     prs,
+    jira,
+    mail: new Map(
+      Object.entries(cfg.sources.mail)
+        .filter(([name, source]) => source.unread_only && (!mailRead || mailRead.has(name)))
+        .map(([name, source]) => [name, { maxMessages: source.max_messages }]),
+    ),
   };
   let ledger: Followups = updateFollowups(ledgerBefore, evidence, cfg.followups);
   // The digest lists every waiting follow-up at the first work-hours run after each occurrence.
@@ -745,6 +784,11 @@ export async function commitPhase(opts: {
         repos: new Set(
           Object.values(cfg.sources.github).flatMap((g) => g.repos.map((r) => r.toLowerCase())),
         ),
+        unreadMail: new Set(
+          Object.entries(cfg.sources.mail)
+            .filter(([, m]) => m.unread_only)
+            .map(([name]) => name),
+        ),
       });
     const built = await runBuiltins(decision.builtins, {
       stateDir,
@@ -900,11 +944,12 @@ async function run(
   };
   const sourceFailuresPath = join(stateDir, "source-failures.json");
   const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
+  const mailRead = new Set<string>();
   const collected = await collectPhase({
     cfg,
     plan,
     ctx,
-    collectors: buildCollectors(cfg, servers),
+    collectors: buildCollectors(cfg, servers, mailRead),
     prevSourceFailures,
   });
   failures.push(...collected.hardFailures);
@@ -976,6 +1021,7 @@ async function run(
     fresh,
     afterHours: plan.afterHours,
     now: plan.now,
+    mailRead,
   });
   failures.push(...followups.failures);
 

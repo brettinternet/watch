@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type Issue, issueStateToSignals, issuesToSignals, jiraMyself } from "./jira";
+import { type Issue, issueStateToSignals, issuesToSignals, jiraMyself, jiraOutcome } from "./jira";
 
 const ME = "me-1";
 const person = (accountId: string) => ({
@@ -140,4 +140,45 @@ test("jiraMyself caches per workspace URL and evicts on rejection", async () => 
   const uB = await jiraMyself("other", srcB, "auth", fakeGet);
   expect(uB.accountId).toBe("id:https://cache-b.atlassian.net");
   expect(calls).toBe(3);
+});
+
+test("jiraOutcome extracts assignee, statusCategory, and my latest comment timestamp", async () => {
+  const src = { url: "https://outcome.atlassian.net/" };
+  const env = { JIRA_OUT_EMAIL: "me@acme.com", JIRA_OUT_API_TOKEN: "tok" };
+  let myselfCalls = 0;
+  let issuePath = "";
+  const fakeGet = (async (_source: { url: string }, _auth: string, path: string) => {
+    if (path === "/rest/api/2/myself") {
+      myselfCalls++;
+      return { accountId: ME, displayName: "Me", accountType: "atlassian" };
+    }
+    issuePath = path;
+    return {
+      key: "OPS-42",
+      fields: {
+        assignee: { accountId: "other" },
+        status: { name: "Resolved", statusCategory: { key: "done", name: "Done" } },
+        comment: {
+          comments: [
+            { id: "1", author: person(ME), created: "2026-11-19T10:00:00.000+0000" },
+            { id: "2", author: person("sam"), created: "2026-11-19T15:00:00.000+0000" },
+            { id: "3", author: person(ME), created: "2026-11-19T12:00:00.000+0000" },
+          ],
+        },
+      },
+    };
+  }) as unknown as typeof import("./jira").jiraGet;
+
+  const first = await jiraOutcome("out", src, "OPS-42", env, fakeGet);
+  expect(issuePath).toBe("/rest/api/2/issue/OPS-42?fields=assignee,status,comment");
+  expect(first).toEqual({
+    assigneeAccountId: "other",
+    assignedToMe: false,
+    statusCategory: "Done",
+    myLatestCommentAt: "2026-11-19T12:00:00.000+0000",
+  });
+
+  // Subsequent outcome lookups reuse cached jiraMyself.
+  await jiraOutcome("out", src, "OPS-42", env, fakeGet);
+  expect(myselfCalls).toBe(1);
 });

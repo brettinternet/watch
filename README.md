@@ -283,15 +283,16 @@ Each ask of you stays open until the source shows it handled; acting where it ha
 
 | Opens on                                                       | Closes when                                                                                                          |
 | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| notified `request`/`review` item                               | you reply later in the thread/DM, react to the ask, or ✅ its thread root; the Linear notification leaves your inbox |
+| notified `request`/`review` item (Slack, Linear)               | you reply later in the thread/DM, react to the ask, or ✅ its thread root; the Linear notification leaves your inbox |
+| notified `request`/`review` item (Jira)                        | you comment on the issue after the ask, it reaches `Done`, or an assignment ask is reassigned away                   |
+| notified `request`/`review` item (`unread_only` Mail)          | the message leaves your unread inbox                                                                                 |
 | GitHub review request                                          | review no longer requested, PR merged, or no longer ready (re-notifies once ready)                                   |
 | ask linking PRs (`owner/repo#N`, URL, or a looked-up `#42`)    | every linked PR merges, closes, or gets your review after the ask                                                    |
 | below-threshold DM or top-level mention from a person (silent) | you read it                                                                                                          |
 
 - A newer ask in the same thread, PR, or issue replaces the old one. A Slack ask linking a tracked PR or Linear issue joins its loop, so both remind as one line and the PR/issue state decides.
 - Before a Slack ask reminds, its thread is re-read. If someone else spoke since, one tool-less LLM call decides whether it still waits on you.
-- A source that couldn't be checked this run neither closes nor reminds. Same for silent loops when the scan hit `max_channels` or `max_messages_per_channel`. Thread replies have no unread state, so they get no silent loop.
-- Jira asks aren't tracked yet.
+- A source that couldn't be checked this run neither closes nor reminds. Same for silent Slack loops when the scan hit `max_channels` or `max_messages_per_channel`, and for Mail loops when unread messages hit `max_messages`. Thread replies have no unread state, so they get no silent loop.
 
 ```yaml
 followups:

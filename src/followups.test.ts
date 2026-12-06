@@ -4,6 +4,7 @@ import { Config, inWorkHours, nextWorkStart } from "./config";
 import * as F from "./followups";
 import type { Evidence, Followups } from "./followups";
 import type { Signal } from "./signal";
+import type { JiraOutcome } from "./sources/jira";
 import type { Mine } from "./sources/slack";
 
 const work: Config["work_hours"] = { days: ["mon", "tue", "wed", "thu", "fri"], start: 8, end: 18 };
@@ -357,4 +358,166 @@ test("watchedSlackReactions skips already-replied anchors and entity-linked loop
     `#ops:${unanswered.ts}`,
     `#ops:${root}`,
   ]);
+});
+
+test("Jira asks anchor on jira/<source>:<ISSUE-KEY> and close on comment, Done, or reassignment", () => {
+  const asked = at(23, 9);
+  const later = at(23, 15);
+  const jiraSig = (issue: string, suffix: string, text: string, ms = asked): Signal => ({
+    key: `work:${issue}:${suffix}`,
+    source: "work",
+    kind: "jira",
+    channel: issue,
+    ts: (ms / 1000).toFixed(3),
+    time: new Date(ms).toISOString(),
+    author: "Sam Lee",
+    text,
+    url: `https://acme.atlassian.net/browse/${issue}`,
+  });
+
+  const commentAsk = jiraSig("OPS-1", "c11", "comment: OPS-1 — @me can you check?");
+  const assignAsk = jiraSig("OPS-2", "a1", "assigned to me: OPS-2");
+  expect(F.conv(commentAsk)).toBe("jira/work:OPS-1");
+  expect(F.conv(assignAsk)).toBe("jira/work:OPS-2");
+
+  const ledger = track(
+    {},
+    [item([commentAsk], "normal", "request"), item([assignAsk], "normal", "request")],
+    [commentAsk, assignAsk],
+    opts(asked),
+  );
+  expect(open(ledger)).toHaveLength(2);
+  expect(F.watchedJira(ledger)).toEqual([
+    { key: "jira/work:OPS-1", source: "work", issue: "OPS-1" },
+    { key: "jira/work:OPS-2", source: "work", issue: "OPS-2" },
+  ]);
+
+  const ev = (outcomes: Record<string, JiraOutcome>, ran = ["jira/work"]): Evidence => ({
+    ...evidence(later, [], undefined, ran),
+    jira: new Map(Object.entries(outcomes)),
+  });
+  const pending: JiraOutcome = {
+    assigneeAccountId: "me-1",
+    assignedToMe: true,
+    statusCategory: "In Progress",
+    myLatestCommentAt: new Date(asked - 1000).toISOString(),
+  };
+
+  // Missing outcome (fetch failure) or unrun source leaves loops open and suppresses reminders.
+  expect(open(update(ledger, ev({})))).toHaveLength(2);
+  expect(due(ledger, ev({}), [])).toEqual([]);
+  expect(open(update(ledger, ev({ "jira/work:OPS-1": pending }, [])))).toHaveLength(2);
+
+  // Earlier comment doesn't close; a comment ask stays open even if assigned to someone else.
+  const commentAssignedAway: JiraOutcome = {
+    ...pending,
+    assigneeAccountId: "bob",
+    assignedToMe: false,
+  };
+  const stillOpen = update(
+    ledger,
+    ev({ "jira/work:OPS-1": commentAssignedAway, "jira/work:OPS-2": pending }),
+  );
+  expect(open(stillOpen)).toHaveLength(2);
+  expect(
+    due(stillOpen, ev({ "jira/work:OPS-1": commentAssignedAway, "jira/work:OPS-2": pending }), []),
+  ).toHaveLength(2);
+
+  // Comment after ask closes OPS-1; reassignment closes OPS-2 (assignment ask).
+  const closedByAction = update(
+    ledger,
+    ev({
+      "jira/work:OPS-1": { ...pending, myLatestCommentAt: new Date(asked + 1000).toISOString() },
+      "jira/work:OPS-2": { ...pending, assigneeAccountId: "bob", assignedToMe: false },
+    }),
+  );
+  expect(open(closedByAction)).toEqual([]);
+  expect(Object.values(closedByAction).map((l) => l.closed?.reason)).toEqual([
+    "commented in Jira",
+    "reassigned in Jira",
+  ]);
+
+  // Done statusCategory closes either ask.
+  const doneOutcome: JiraOutcome = { ...pending, statusCategory: "Done" };
+  const closedByDone = update(
+    ledger,
+    ev({ "jira/work:OPS-1": doneOutcome, "jira/work:OPS-2": doneOutcome }),
+  );
+  expect(open(closedByDone)).toEqual([]);
+  expect(Object.values(closedByDone).map((l) => l.closed?.reason)).toEqual([
+    "done in Jira",
+    "done in Jira",
+  ]);
+});
+
+test("unread_only mail asks open follow-ups and close when read, guarded by max_messages and failures", () => {
+  const asked = at(23, 9);
+  const later = at(23, 15);
+  const mailSig = (id: string, source = "work", extra: Partial<Signal> = {}): Signal => ({
+    key: `${source}:${id}`,
+    source,
+    kind: "mail",
+    channel: "Inbox",
+    ts: (asked / 1000).toFixed(3),
+    time: new Date(asked).toISOString(),
+    author: "Jane",
+    text: `Please review ${id}`,
+    ...extra,
+  });
+
+  const m1 = mailSig("msg-1");
+  const m2 = mailSig("msg-2");
+  const bulk = mailSig("msg-3", "bulk");
+  // Distinct Apple Mail messages get distinct conversations so they don't supersede each other.
+  expect(F.conv(m1)).toBe("mail/work:msg-1");
+  expect(F.conv(m2)).toBe("mail/work:msg-2");
+
+  // Only unread_only mail sources open loops; below-threshold mail never opens silent loops.
+  const ledger = track(
+    {},
+    [
+      item([m1], "normal", "request"),
+      item([m2], "normal", "review"),
+      item([bulk], "normal", "request"),
+    ],
+    [m1, m2, bulk],
+    { ...opts(asked), unreadMail: new Set(["work"]) },
+  );
+  expect(open(ledger)).toHaveLength(2);
+  expect(
+    track({}, [item([m1], "none", "noise")], [m1], {
+      ...opts(asked, false),
+      unreadMail: new Set(["work"]),
+    }),
+  ).toEqual({});
+
+  const mailEv = (
+    signals: Signal[],
+    maxMessages = 3,
+    ran = ["mail/work"],
+    hasMail = true,
+  ): Evidence => ({
+    ...evidence(later, signals, undefined, ran),
+    mail: hasMail ? new Map([["work", { maxMessages }]]) : new Map(),
+  });
+
+  // Source failed (not in ran) or Outlook tab unavailable (missing from ev.mail): stays open, no reminder.
+  expect(open(update(ledger, mailEv([], 3, [])))).toHaveLength(2);
+  expect(due(ledger, mailEv([], 3, []), [])).toEqual([]);
+  expect(open(update(ledger, mailEv([], 3, ["mail/work"], false)))).toHaveLength(2);
+  expect(due(ledger, mailEv([], 3, ["mail/work"], false), [])).toEqual([]);
+
+  // Still unread -> stays open and reminds when due.
+  expect(open(update(ledger, mailEv([m1, m2], 3)))).toHaveLength(2);
+  expect(due(ledger, mailEv([m1, m2], 3), [])).toHaveLength(2);
+
+  // Missing from unread inbox while hitting max_messages cap -> guarded, neither closes nor reminds.
+  const cappedSignals = [mailSig("other-1"), mailSig("other-2"), mailSig("other-3")];
+  expect(open(update(ledger, mailEv(cappedSignals, 3)))).toHaveLength(2);
+  expect(due(ledger, mailEv(cappedSignals, 3), [])).toEqual([]);
+
+  // Below max_messages cap and absent -> closed as read in Mail.
+  const m1Read = update(ledger, mailEv([m2], 3));
+  expect(open(m1Read)).toHaveLength(1);
+  expect(Object.values(m1Read).find((l) => l.closed)?.closed?.reason).toBe("read in Mail");
 });
