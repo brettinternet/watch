@@ -48,6 +48,14 @@ sources:
 # Always include messages from these people, at no less than this priority (empty means normal).
 # vips:
 #   sam@acme.com: high
+# Pre-LLM deterministic triggers: evaluate on unseen signals before capSignals and LLM triage.
+# triggers:
+#   verify-staging:
+#     when: { sources: [slack/acme], channels: ["#deploys"], bot: true, author: deploy-bot, text: now on staging }
+#     run: noon -C ~/dev/service run smoke --detach --key "$TRIAGE_KEY" --data -
+#     consume: true # exclude matched signals from LLM triage and advance cursors on success
+#     quiet: true   # default true; set false to announce via Tell
+#   shared-trigger: null # drop a shared trigger from triage.yaml
 # actions:
 #   investigate:
 #     when: { categories: [incident], min_priority: high }

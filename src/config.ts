@@ -67,6 +67,25 @@ const Common = {
 
 const Name = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "use lowercase letters, digits, - or _");
 const Argv = z.array(z.string().min(1)).min(1);
+const Regex = z
+  .string()
+  .min(1)
+  .transform((s, ctx) => {
+    try {
+      return new RegExp(s, "i");
+    } catch (e) {
+      ctx.addIssue({ code: "custom", message: (e as Error).message });
+      return z.NEVER;
+    }
+  });
+const Channels = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .transform((c) => c.replace(/^#/, "")),
+  )
+  .min(1);
 
 const SlackSource = z
   .object({
@@ -240,32 +259,50 @@ const When = z
     max_priority: Priority.optional(),
     after: z.number().int().min(0).max(23).optional(), // local hour
     // Signal filters: one of the item's signals must pass all set filters, and `sources`.
-    channels: z
-      .array(
-        z
-          .string()
-          .min(1)
-          .transform((c) => c.replace(/^#/, "")),
-      )
-      .min(1)
-      .optional(),
+    channels: Channels.optional(),
     to: z.array(z.string().min(1)).min(1).optional(), // e.g. dm, me, my_thread, others
     bot: z.boolean().optional(),
-    text: z // case-insensitive regex
-      .string()
-      .min(1)
-      .transform((s, ctx) => {
-        try {
-          return new RegExp(s, "i");
-        } catch (e) {
-          ctx.addIssue({ code: "custom", message: (e as Error).message });
-          return z.NEVER;
-        }
-      })
-      .optional(),
+    text: Regex.optional(), // case-insensitive regex
   })
   .strict();
 export type When = z.infer<typeof When>;
+
+/** Signal-level matchers for pre-LLM deterministic triggers; requires at least one filter. */
+const TriggerWhen = z
+  .object({
+    sources: z.array(z.string()).min(1).optional(), // kind/name, e.g. slack/acme
+    channels: Channels.optional(),
+    to: z.array(z.string().min(1)).min(1).optional(), // e.g. dm, me, my_thread, others
+    bot: z.boolean().optional(),
+    author: z.union([Regex, z.array(z.string().min(1)).min(1)]).optional(),
+    text: Regex.optional(), // case-insensitive regex
+    after: z.number().int().min(0).max(23).optional(), // local hour
+    work_hours_only: z.boolean().default(false),
+  })
+  .strict()
+  .refine(
+    (w) =>
+      w.sources !== undefined ||
+      w.channels !== undefined ||
+      w.to !== undefined ||
+      w.bot !== undefined ||
+      w.author !== undefined ||
+      w.text !== undefined ||
+      w.after !== undefined,
+    { message: "set at least one matcher in when" },
+  );
+export type TriggerWhen = z.infer<typeof TriggerWhen>;
+
+const Trigger = z
+  .object({
+    when: TriggerWhen,
+    run: z.union([z.string().min(1), Argv]),
+    timeout: Duration.prefault("30s"),
+    quiet: z.boolean().default(true),
+    consume: z.boolean().default(false),
+  })
+  .strict();
+export type Trigger = z.infer<typeof Trigger>;
 
 const Action = z
   .object({
@@ -423,6 +460,13 @@ export const Config = z
       .transform((r) =>
         Object.fromEntries(Object.entries(r).filter((e): e is [string, Action] => e[1] !== null)),
       ),
+    // Pre-LLM deterministic triggers; a clone drops a shared trigger by setting it to null.
+    triggers: z
+      .record(Name, Trigger.nullable())
+      .default({})
+      .transform((r) =>
+        Object.fromEntries(Object.entries(r).filter((e): e is [string, Trigger] => e[1] !== null)),
+      ),
     research: Research.optional(),
     followups: z
       .object({
@@ -557,8 +601,9 @@ export function loadConfig(root: string): Config {
     );
     throw new Error(`invalid config (${CONFIG_FILES.join(" + ")}):\n${issues.join("\n")}`);
   }
-  const filters = [
+  const filters: readonly (readonly [string, { categories?: string[]; sources?: string[] }])[] = [
     ...Object.entries(parsed.data.actions).map(([n, a]) => [`actions.${n}`, a.when] as const),
+    ...Object.entries(parsed.data.triggers).map(([n, t]) => [`triggers.${n}`, t.when] as const),
     ...Object.entries(parsed.data.research?.profiles ?? {}).map(
       ([n, p]) => [`research.profiles.${n}`, p.when] as const,
     ),

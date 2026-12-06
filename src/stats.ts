@@ -41,6 +41,7 @@ export type RunLog = {
   }[];
   notified?: boolean;
   actions?: string[];
+  triggers?: string[];
   followups?: string[];
   /** Research runs: the item, profile, duration, cost, and any error. */
   research?: ResearchLog[];

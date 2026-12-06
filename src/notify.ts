@@ -32,6 +32,7 @@ export type AssembleNotificationInput = {
     url?: string;
   };
   actions?: string[];
+  triggers?: string[];
   still?: StillOpenEntry[];
   stillPriority?: Priority;
   limit?: number;
@@ -130,6 +131,7 @@ export function assembleNotifications(input: AssembleNotificationInput): Notific
   const {
     carrier,
     actions = [],
+    triggers = [],
     still = [],
     stillPriority = "low",
     limit = PUSHOVER_LIMIT,
@@ -137,7 +139,11 @@ export function assembleNotifications(input: AssembleNotificationInput): Notific
   if (!carrier && !still.length) return [];
   if (!carrier) return [assembleStill(still, stillPriority, limit)];
 
-  const actionsLine = actions.length ? `Actions: ${actions.join(", ")}` : undefined;
+  const footerLines = [
+    actions.length ? `Actions: ${actions.join(", ")}` : undefined,
+    triggers.length ? `Triggers: ${triggers.join(", ")}` : undefined,
+  ].filter((l): l is string => Boolean(l));
+  const actionsLine = footerLines.length ? footerLines.join("\n") : undefined;
   if (!still.length) return [assembleCarrier(carrier, actionsLine, limit)];
 
   const stillBlock = `Still open:\n${still.map((s) => `• ${s.line}`).join("\n")}`;

@@ -93,6 +93,7 @@ import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
 import { appendRunLog, type RunLog } from "./stats";
 import { syncTodos } from "./todo";
+import { executeTriggers, triggerLine, type TriggerRun } from "./triggers";
 import { verify } from "./verify";
 
 export const NOOP = 78; // noon.yaml noop_exit_code: nothing new or nothing worth notifying
@@ -185,6 +186,7 @@ export type Collector = [id: string, collect: (ctx: CollectCtx) => Promise<Signa
 
 export type CollectResult = {
   all: Signal[];
+  unseen: Signal[];
   fresh: Signal[];
   dropped: Signal[];
   totalNew: number;
@@ -318,6 +320,7 @@ export async function collectPhase(opts: {
   const capped = capSignals(cfg, unseenSignals);
   return {
     all,
+    unseen: unseenSignals,
     fresh: capped.signals,
     dropped: capped.dropped,
     totalNew: unseenSignals.length,
@@ -522,8 +525,21 @@ export function decideDelivery(opts: {
   reminders: readonly [string, Loop][];
   listed: readonly [string, Loop][];
   still: readonly string[];
+  loudTriggers?: readonly TriggerRun[];
 }): DeliveryDecision {
-  const { cfg, result, fresh, sent, afterHours, minPriority, now, reminders, listed, still } = opts;
+  const {
+    cfg,
+    result,
+    fresh,
+    sent,
+    afterHours,
+    minPriority,
+    now,
+    reminders,
+    listed,
+    still,
+    loudTriggers = [],
+  } = opts;
   const triaged = result ? toItems(result, fresh, Object.keys(cfg.categories)) : undefined;
   const items = triaged?.items ?? [];
   // An item already notified at its priority doesn't notify again; one that escalates does.
@@ -562,7 +578,8 @@ export function decideDelivery(opts: {
   // unless one was high. A command action notifies unless quiet, so a loud one never runs
   // unannounced; built-in actions never do. Below the threshold, the push covers only the
   // items loud actions apply to, since the LLM's headline may say nothing needs attention.
-  const carrier = !!triaged && (above || loud.length > 0);
+  const triageCarrier = !!triaged && (above || loud.length > 0);
+  const carrier = triageCarrier || loudTriggers.length > 0;
   const carried = [
     ...new Set([
       ...(above ? items.filter((i) => rank(i.priority) >= rank(minPriority)) : []),
@@ -571,25 +588,35 @@ export function decideDelivery(opts: {
   ];
   let plans: NotificationPlan[] = [];
   if (carrier || still.length) {
-    const announced = [...new Set(loud.map((r) => r.item))].map(itemLine);
-    const url = carrier
-      ? // Link the newest linkable message of the headline's item.
-        (above ? news.find((i) => i.priority === priority) : loud[0]!.item)?.signals.findLast(
-          (s) => s.url,
-        )?.url
-      : undefined;
+    const loudTriggerNames = [...new Set(loudTriggers.map((t) => t.name))];
+    let carrierInput:
+      { priority: Priority; title: string; summary: string; url?: string } | undefined;
+    if (triageCarrier) {
+      const announced = [...new Set(loud.map((r) => r.item))].map(itemLine);
+      // Link the newest linkable message of the headline's item.
+      const url = (
+        above ? news.find((i) => i.priority === priority) : loud[0]!.item
+      )?.signals.findLast((s) => s.url)?.url;
+      carrierInput = {
+        priority: above ? priority : loudPriority(loud),
+        title: above ? triaged.title : announced[0]!,
+        summary: above ? triaged.summary : joinSummary(announced),
+        ...(url ? { url } : {}),
+      };
+    } else if (loudTriggers.length > 0) {
+      const lines = loudTriggers.map(triggerLine);
+      const url = loudTriggers[0]!.signals.findLast((s) => s.url)?.url;
+      carrierInput = {
+        priority: "low",
+        title: lines[0]!,
+        summary: joinSummary(lines),
+        ...(url ? { url } : {}),
+      };
+    }
     plans = assembleNotifications({
-      ...(carrier
-        ? {
-            carrier: {
-              priority: above ? priority : loudPriority(loud),
-              title: above ? triaged.title : announced[0]!,
-              summary: above ? triaged.summary : joinSummary(announced),
-              ...(url ? { url } : {}),
-            },
-          }
-        : {}),
+      ...(carrierInput ? { carrier: carrierInput } : {}),
       actions: names(commands),
+      triggers: triageCarrier ? loudTriggerNames : [],
       still: listed.map(([id, l], i) => ({
         id,
         line: still[i]!,
@@ -617,13 +644,16 @@ export function decideDelivery(opts: {
 }
 
 /** Phase 5: deliver notifications, run built-ins & actions, sync todos, and persist state. */
-async function commitPhase(opts: {
+export async function commitPhase(opts: {
   root: string;
   stateDir: string;
   dryRun: boolean;
   cfg: Config;
   plan: RunPlan;
   collected: CollectResult;
+  fresh: Signal[];
+  dropped: Signal[];
+  consumed: Signal[];
   checked: Map<string, string[]>;
   briefs: Map<string, ResearchBrief>;
   followups: FollowupsEvaluation;
@@ -645,6 +675,9 @@ async function commitPhase(opts: {
     cfg,
     plan,
     collected,
+    fresh,
+    dropped,
+    consumed,
     checked,
     briefs,
     followups,
@@ -687,7 +720,9 @@ async function commitPhase(opts: {
     notified = log.notified = true;
     if (notif.carriesTriage) {
       triageDelivered = true;
-      writeState(notifiedPath, record(sent, decision.carried, plan.now, plan.notifiedFrom));
+      if (decision.carried.length > 0) {
+        writeState(notifiedPath, record(sent, decision.carried, plan.now, plan.notifiedFrom));
+      }
     }
     deliveredStillIds.push(...notif.includedStillIds);
   }
@@ -699,7 +734,7 @@ async function commitPhase(opts: {
 
   if (decision.triaged) {
     if (!plan.afterHours)
-      ledger = track(ledger, decision.items, collected.fresh, {
+      ledger = track(ledger, decision.items, fresh, {
         notified: decision.carrier,
         minPriority: plan.minPriority,
         now: plan.now,
@@ -734,12 +769,13 @@ async function commitPhase(opts: {
         if (err) failures.push(err);
       }
     }
-    if (!dryRun)
-      writeState(
-        join(stateDir, plan.cursorsFile),
-        prune(advance(plan.cursors, collected.fresh), plan.minTs, plan.windows),
-      );
   }
+  const handledSignals = [...consumed, ...(decision.triaged ? fresh : [])];
+  if (!dryRun && handledSignals.length > 0)
+    writeState(
+      join(stateDir, plan.cursorsFile),
+      prune(advance(plan.cursors, handledSignals), plan.minTs, plan.windows),
+    );
   await closeSlack(servers);
   for (const c of changes(followups.ledgerBefore, ledger)) console.log(`follow-up ${c}`);
   const { todo } = cfg.followups;
@@ -765,7 +801,7 @@ async function commitPhase(opts: {
     );
     if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
-  if (!dryRun && (decision.triaged || collected.dropped.length > 0)) {
+  if (!dryRun && (decision.triaged || dropped.length > 0)) {
     const path = inboxPath(root);
     const newsSet = new Set(decision.news);
     writeInbox(
@@ -773,8 +809,8 @@ async function commitPhase(opts: {
       recordInbox(readInbox(path), {
         now: plan.now,
         items: decision.items,
-        fresh: decision.triaged ? collected.fresh : [],
-        dropped: collected.dropped,
+        fresh: decision.triaged ? fresh : [],
+        dropped,
         notifiedItems: triageDelivered ? new Set(decision.carried) : new Set(),
         repeatItems: new Set(decision.items.filter((i) => !newsSet.has(i))),
         runs: decision.runs,
@@ -884,9 +920,29 @@ async function run(
   console.log(`${collected.all.length} unread, ${collected.totalNew} new`);
   log.sources = collected.sourceCounts;
   log.new = collected.totalNew;
-  if (collected.truncated > 0) {
+
+  // Phase 2b: Pre-LLM deterministic triggers on unseen signals (before capSignals and LLM triage)
+  const triggerOutcome = await executeTriggers({
+    root,
+    stateDir,
+    triggers: cfg.triggers,
+    signals: collected.unseen,
+    now: plan.now,
+    workHours: cfg.work_hours,
+    dryRun,
+  });
+  failures.push(...triggerOutcome.failures);
+  if (triggerOutcome.fired.length) log.triggers = triggerOutcome.fired;
+  const consumedKeys = new Set(triggerOutcome.consumed.map((s) => s.key));
+  const remaining =
+    consumedKeys.size > 0
+      ? collected.unseen.filter((s) => !consumedKeys.has(s.key))
+      : collected.unseen;
+  const capped = capSignals(cfg, remaining);
+  const fresh = capped.signals;
+  if (capped.truncated > 0) {
     console.log(
-      `prompt capped: truncated ${collected.truncated} signals (kept ${collected.fresh.length} of ${collected.totalNew})`,
+      `prompt capped: truncated ${capped.truncated} signals (kept ${fresh.length} of ${remaining.length})`,
     );
   }
 
@@ -897,14 +953,14 @@ async function run(
     root,
     cfg,
     servers,
-    fresh: collected.fresh,
+    fresh,
     afterHours: plan.afterHours,
     sent,
     now: plan.now,
   });
   failures.push(...triaged.failures);
   if (triaged.research.length) log.research = triaged.research;
-  if (collected.fresh.length > 0 && !triaged.result) {
+  if (fresh.length > 0 && !triaged.result) {
     for (const f of failures) console.error(f);
     console.error("triage failed; signals stay unhandled for the next run");
     return 1;
@@ -917,7 +973,7 @@ async function run(
     servers,
     ran: collected.ran,
     all: collected.all,
-    fresh: collected.fresh,
+    fresh,
     afterHours: plan.afterHours,
     now: plan.now,
   });
@@ -927,7 +983,7 @@ async function run(
   const decision = decideDelivery({
     cfg,
     result: triaged.result,
-    fresh: collected.fresh,
+    fresh,
     sent,
     afterHours: plan.afterHours,
     minPriority: plan.minPriority,
@@ -935,6 +991,7 @@ async function run(
     reminders: followups.reminders,
     listed: followups.listed,
     still: followups.still,
+    loudTriggers: triggerOutcome.loud,
   });
   if (decision.triaged) {
     log.priority = decision.priority;
@@ -957,6 +1014,9 @@ async function run(
     cfg,
     plan,
     collected,
+    fresh,
+    dropped: capped.dropped,
+    consumed: triggerOutcome.consumed,
     checked: triaged.checked,
     briefs: triaged.briefs,
     followups,

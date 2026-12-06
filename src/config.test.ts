@@ -157,3 +157,82 @@ test("github source defaults to [merged] and accepts ci_failed and feedback even
     }),
   ).toThrow();
 });
+
+test("triggers parse defaults, require at least one matcher, validate sources, and support null overrides", () => {
+  const base = {
+    version: 1,
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {},
+    sources: { slack: { acme: {} } },
+  };
+  const parsed = Config.parse({
+    ...base,
+    triggers: {
+      smoke: {
+        when: { channels: ["#deploys"], bot: true, author: "deploy-bot" },
+        run: ["scripts/smoke"],
+      },
+      noisy: {
+        when: { author: ["Sam", "Pat"], work_hours_only: true },
+        run: "echo hi",
+        timeout: "1m",
+        quiet: false,
+        consume: true,
+      },
+    },
+  });
+  expect(parsed.triggers.smoke).toMatchObject({
+    run: ["scripts/smoke"],
+    timeout: 30_000,
+    quiet: true,
+    consume: false,
+  });
+  expect(parsed.triggers.smoke!.when.channels).toEqual(["deploys"]);
+  expect(parsed.triggers.smoke!.when.author).toBeInstanceOf(RegExp);
+  expect(parsed.triggers.smoke!.when.work_hours_only).toBe(false);
+  expect(parsed.triggers.noisy).toMatchObject({
+    timeout: 60_000,
+    quiet: false,
+    consume: true,
+  });
+  expect(parsed.triggers.noisy!.when.author).toEqual(["Sam", "Pat"]);
+  expect(parsed.triggers.noisy!.when.work_hours_only).toBe(true);
+
+  // Empty when or work_hours_only alone must be rejected
+  for (const when of [
+    {},
+    { work_hours_only: true },
+    { categories: ["fyi"] },
+    { min_priority: "high" },
+  ])
+    expect(() => Config.parse({ ...base, triggers: { bad: { when, run: "true" } } })).toThrow();
+
+  // Null override in triage.local.yaml and unknown source validation via loadConfig
+  const root = mkdtempSync(join(tmpdir(), "watch-triggers-cfg-"));
+  try {
+    writeFileSync(
+      join(root, "triage.yaml"),
+      JSON.stringify({
+        ...base,
+        triggers: {
+          shared: { when: { sources: ["slack/acme"], bot: true }, run: "true" },
+        },
+      }),
+    );
+    writeFileSync(join(root, "triage.local.yaml"), JSON.stringify({ triggers: { shared: null } }));
+    expect(loadConfig(root).triggers).toEqual({});
+
+    writeFileSync(
+      join(root, "triage.local.yaml"),
+      JSON.stringify({
+        triggers: {
+          bad_src: { when: { sources: ["slack/missing"] }, run: "true" },
+        },
+      }),
+    );
+    expect(() => loadConfig(root)).toThrow("triggers.bad_src: unknown source slack/missing");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

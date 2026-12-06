@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Config } from "./config";
 import type { Loop } from "./followups";
 import type { Triage } from "./llm";
-import { collectPhase, decideDelivery, exitCode, NOOP, planRun } from "./main";
-import type { CollectCtx, Signal } from "./signal";
+import { collectPhase, commitPhase, decideDelivery, exitCode, NOOP, planRun } from "./main";
+import { type CollectCtx, type Cursors, readState, type Signal } from "./signal";
+import { executeTriggers, triggerKey } from "./triggers";
 
 const baseConfig = (overrides: Record<string, unknown> = {}) =>
   Config.parse({
@@ -372,4 +376,233 @@ test("collectPhase isolates partial source failures, respects windows/skips, and
   });
   expect(critical.transientWarnings).toEqual([]);
   expect(critical.hardFailures).toEqual(["source slack/acme: auth expired"]);
+});
+
+test("consume: true triggers evaluate before capSignals, exclude from triage, and advance cursors in commitPhase", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-main-triggers-"));
+  const stateDir = join(root, ".state");
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    const cfg = baseConfig({
+      max_signals: 1,
+      triggers: {
+        deploy: {
+          when: { sources: ["slack/acme"], channels: ["#deploys"], bot: true },
+          run: "true",
+          consume: true,
+        },
+      },
+    });
+    const monday = new Date(2026, 5, 8, 10, 0, 0).getTime();
+    const ts1 = String(Math.floor(monday / 1000) - 60);
+    const ts2 = String(Math.floor(monday / 1000) - 30);
+    const plan = planRun({
+      cfg,
+      now: monday,
+      handled: {},
+      held: {},
+      workCollected: {},
+      afterHoursCollected: {},
+    });
+    const ctx: CollectCtx = { stateDir, env: {}, since: plan.since, vips: new Set() };
+    const deploySig = sig({
+      key: "slack/acme:#deploys:1",
+      channel: "#deploys",
+      ts: ts1,
+      time: new Date(monday - 60_000).toISOString(),
+      bot: true,
+      text: "staging deploy done",
+    });
+    const otherSig = sig({
+      key: "slack/acme:#eng:2",
+      channel: "#eng",
+      ts: ts2,
+      time: new Date(monday - 30_000).toISOString(),
+      text: "hello",
+    });
+
+    const collected = await collectPhase({
+      cfg,
+      plan,
+      ctx,
+      prevSourceFailures: {},
+      collectors: [["slack/acme", async () => [deploySig, otherSig]]],
+    });
+    // max_signals: 1 capped collected.fresh to 1, but collected.unseen has both signals
+    expect(collected.fresh).toHaveLength(1);
+    expect(collected.unseen).toHaveLength(2);
+
+    // Dry-run: previews consume without writing cursors.json or triggered.json
+    const dryOutcome = await executeTriggers({
+      root,
+      stateDir,
+      triggers: cfg.triggers,
+      signals: collected.unseen,
+      now: monday,
+      workHours: cfg.work_hours,
+      dryRun: true,
+    });
+    expect(dryOutcome.consumed.map((s) => s.key)).toEqual([deploySig.key]);
+    const dryDecision = decideDelivery({
+      cfg,
+      result: undefined,
+      fresh: [],
+      sent: {},
+      afterHours: undefined,
+      minPriority: "normal",
+      now: monday,
+      reminders: [],
+      listed: [],
+      still: [],
+      loudTriggers: dryOutcome.loud,
+    });
+    const emptyFollowups = {
+      ledgerFile: join(stateDir, "followups.json"),
+      ledgerBefore: {},
+      ledger: {},
+      digesting: false,
+      lastDigestPath: join(stateDir, "last-digest"),
+      reminders: [],
+      listed: [],
+      still: [],
+      failures: [],
+    };
+    await commitPhase({
+      root,
+      stateDir,
+      dryRun: true,
+      cfg,
+      plan,
+      collected,
+      fresh: [],
+      dropped: [],
+      consumed: dryOutcome.consumed,
+      checked: new Map(),
+      briefs: new Map(),
+      followups: emptyFollowups,
+      decision: dryDecision,
+      sent: {},
+      notifiedPath: join(stateDir, "notified.json"),
+      httpCache: {},
+      httpCachePath: join(stateDir, "http-cache.json"),
+      httpCacheBefore: "{}",
+      lastWorkPath: join(stateDir, "last-work-run"),
+      servers: new Map(),
+      failures: [],
+      log: { at: new Date(monday).toISOString() },
+    });
+    expect(existsSync(join(stateDir, "cursors.json"))).toBe(false);
+    expect(existsSync(join(stateDir, "triggered.json"))).toBe(false);
+
+    // Real run where all unseen signals are consumed: fresh is empty (no LLM triage), cursor advances
+    const realOutcome = await executeTriggers({
+      root,
+      stateDir,
+      triggers: cfg.triggers,
+      signals: [deploySig],
+      now: monday,
+      workHours: cfg.work_hours,
+      dryRun: false,
+      runner: async () => undefined,
+    });
+    expect(realOutcome.consumed.map((s) => s.key)).toEqual([deploySig.key]);
+    const code = await commitPhase({
+      root,
+      stateDir,
+      dryRun: false,
+      cfg,
+      plan,
+      collected,
+      fresh: [],
+      dropped: [],
+      consumed: realOutcome.consumed,
+      checked: new Map(),
+      briefs: new Map(),
+      followups: emptyFollowups,
+      decision: dryDecision,
+      sent: {},
+      notifiedPath: join(stateDir, "notified.json"),
+      httpCache: {},
+      httpCachePath: join(stateDir, "http-cache.json"),
+      httpCacheBefore: "{}",
+      lastWorkPath: join(stateDir, "last-work-run"),
+      servers: new Map(),
+      failures: [],
+      log: { at: new Date(monday).toISOString() },
+    });
+    expect(code).toBe(NOOP);
+    const cursors = readState<Cursors>(join(stateDir, "cursors.json"));
+    expect(cursors["slack/acme"]?.["#deploys"]).toBe(ts1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("decideDelivery announces quiet: false triggers alone or alongside a triage carrier", () => {
+  const cfg = baseConfig({
+    triggers: {
+      smoke: {
+        when: { channels: ["#deploys"], bot: true },
+        run: "true",
+        quiet: false,
+      },
+    },
+  });
+  const now = new Date(2026, 5, 8, 10, 0, 0).getTime();
+  const s1 = sig({
+    key: "k1",
+    channel: "#deploys",
+    bot: true,
+    text: "deployed v2.1 to staging",
+    url: "https://slack.test/deploy",
+  });
+  const loudTrigger = {
+    name: "smoke",
+    trigger: cfg.triggers.smoke!,
+    stream: "slack/acme:#deploys",
+    key: triggerKey("smoke", [s1]),
+    signals: [s1],
+  };
+
+  // Standalone loud trigger when no triage carrier exists
+  const standalone = decideDelivery({
+    cfg,
+    result: undefined,
+    fresh: [],
+    sent: {},
+    afterHours: undefined,
+    minPriority: "normal",
+    now,
+    reminders: [],
+    listed: [],
+    still: [],
+    loudTriggers: [loudTrigger],
+  });
+  expect(standalone.carrier).toBe(true);
+  expect(standalone.plans).toHaveLength(1);
+  expect(standalone.plans[0]!.priority).toBe("low");
+  expect(standalone.plans[0]!.title).toContain("Trigger smoke");
+  expect(standalone.plans[0]!.url).toBe("https://slack.test/deploy");
+
+  // Riding along on a triage carrier -> appends Triggers: footer
+  const combined = decideDelivery({
+    cfg,
+    result: {
+      title: "Prod issue",
+      summary: "• API errors",
+      items: [{ ids: ["m1"], priority: "high", category: "incident", reason: "500s" }],
+    },
+    fresh: [sig({ key: "k2" })],
+    sent: {},
+    afterHours: undefined,
+    minPriority: "normal",
+    now,
+    reminders: [],
+    listed: [],
+    still: [],
+    loudTriggers: [loudTrigger],
+  });
+  expect(combined.plans).toHaveLength(1);
+  expect(combined.plans[0]!.priority).toBe("high");
+  expect(combined.plans[0]!.body).toContain("Triggers: smoke");
 });

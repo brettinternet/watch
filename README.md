@@ -326,6 +326,35 @@ adapter done <id>
 adapter check <id>...     # prints ids completed or gone
 ```
 
+## Triggers
+
+Use `triggers` instead of `actions` for deterministic machine or agent events (deploy bots, review requests, Dependabot alerts) that should not depend on LLM classification or backlog caps. Triggers run on unseen signals **before** `capSignals` and LLM triage.
+
+```yaml
+triggers:
+    verify-staging:
+        when: # at least one matcher required: sources, channels, to, bot, author, text, after
+            sources: [slack/acme]
+            channels: ["#deploys"]
+            bot: true
+            author: deploy-bot # case-insensitive regex, or list of names/emails
+            text: now on staging # case-insensitive regex
+            work_hours_only: false # default: false (fires after hours too)
+        run: noon -C ~/dev/service run smoke --detach --key "$TRIAGE_KEY" --data -
+        timeout: 30s # default: 30s
+        quiet: true # default: true; set false to announce via Tell
+        consume: true # default: false; true excludes matched signals from LLM triage and advances cursors
+    shared-trigger: null # drop a shared trigger from triage.yaml
+```
+
+Matched signals are grouped per `(trigger, stream)` and deduped for 7 days in `.state/triggered.json` so after-hours holds and retries never double-fire. Each command runs from this repo with no secrets (`PATH`, `HOME`, locale, `TRIAGE_TRIGGER`, `TRIAGE_KEY`) and JSON on stdin:
+
+```json
+{ "trigger": "verify-staging", "key": "trigger-…", "signals": [] }
+```
+
+Slack targets are recorded in `.state/replies.json` under `TRIAGE_KEY` before execution so receiving agents can use [`slack-reply`](#slack-tools-for-actions). Fired trigger names are logged under `triggers` in `.state/runs.jsonl`, and `--dry-run` previews matches without spawning or writing state.
+
 ## Actions
 
 ```yaml

@@ -160,13 +160,14 @@ export function channelIds(stateDir: string, source: string): (name: string) => 
 }
 
 /**
- * Records what `task slack:reply` and `task action:mcp` let the item's agent touch: its Slack
- * messages (leaving out any whose channel id isn't in the triage cache), its allowlisted GitHub
- * PRs, Linear issues, and Jira issues, and its signals' follow-ups.
+ * Records what `task slack:reply` and `task action:mcp` let an action's or trigger's agent touch
+ * under `key`: its Slack messages (leaving out any whose channel id isn't in the triage cache),
+ * its allowlisted GitHub PRs, Linear issues, and Jira issues, and its signals' follow-ups.
  */
-export function recordReplies(
+export function recordReplyTargets(
   stateDir: string,
-  item: Item,
+  key: string,
+  signals: readonly Signal[],
   now: number,
   opts?: RecordRepliesOpts,
 ): void {
@@ -197,7 +198,7 @@ export function recordReplies(
     if (!jiraMap.has(k)) jiraMap.set(k, t);
   };
 
-  for (const s of item.signals) {
+  for (const s of signals) {
     if (s.kind === "slack") {
       let id = lookups.get(s.source);
       if (!id) lookups.set(s.source, (id = channelIds(stateDir, s.source)));
@@ -232,7 +233,7 @@ export function recordReplies(
     }
   }
 
-  for (const s of item.signals) {
+  for (const s of signals) {
     const prRefs = [...refs(s.text), ...(s.url ? refs(s.url) : []), ...(checked?.get(s.key) ?? [])];
     for (const r of prRefs) {
       const gh = /^github:([\w.-]+\/[\w.-]+)#(\d+)$/.exec(r);
@@ -277,15 +278,29 @@ export function recordReplies(
   const replies = Object.fromEntries(
     Object.entries(readState<Replies>(path)).filter(([, r]) => now - r.at < REPLIES_TTL_MS),
   );
-  replies[itemKey(item)] = {
+  replies[key] = {
     at: now,
     targets: targets.sort((a, b) => compareTs(a.ts, b.ts)),
-    keys: item.signals.map((s) => s.key),
+    keys: signals.map((s) => s.key),
     ...(github.length ? { github } : {}),
     ...(linear.length ? { linear } : {}),
     ...(jira.length ? { jira } : {}),
   };
   writeState(path, replies);
+}
+
+/**
+ * Records what `task slack:reply` and `task action:mcp` let the item's agent touch: its Slack
+ * messages (leaving out any whose channel id isn't in the triage cache), its allowlisted GitHub
+ * PRs, Linear issues, and Jira issues, and its signals' follow-ups.
+ */
+export function recordReplies(
+  stateDir: string,
+  item: Item,
+  now: number,
+  opts?: RecordRepliesOpts,
+): void {
+  recordReplyTargets(stateDir, itemKey(item), item.signals, now, opts);
 }
 
 /** The target `message` names or, when omitted, the latest message of the item's only thread. */
