@@ -17,8 +17,6 @@ exec mise exec -- varlock run -p "$PWD/.env.schema" -p "$PWD/.env.local" -- sh -
       sh -c "$WATCH_HEARTBEAT_CMD" || printf "heartbeat: command failed\n" >&2
     elif [ -n "${WATCH_HEARTBEAT_URL-}" ]; then
       bun -e "try { const r = await fetch(String(process.env.WATCH_HEARTBEAT_URL), { signal: AbortSignal.timeout(10_000) }); if (!r.ok) process.exit(1); } catch { process.exit(1); }" 2>/dev/null || printf "heartbeat: ping failed\n" >&2
-    elif command -v noon-healthchecks >/dev/null 2>&1; then
-      noon-healthchecks || printf "heartbeat: noon-healthchecks failed\n" >&2
     fi
   fi
   exit "$status"

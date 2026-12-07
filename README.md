@@ -282,7 +282,7 @@ WATCH_HEARTBEAT_URL=https://hc-ping.com/<uuid>   # short-timeout GET; never logg
 # WATCH_HEARTBEAT_CMD="my-heartbeat-cmd"         # takes precedence over WATCH_HEARTBEAT_URL
 ```
 
-On non-dry runs that exit `0` or `78`, `scripts/triage` invokes `WATCH_HEARTBEAT_CMD`, else pings `WATCH_HEARTBEAT_URL`, else runs `noon-healthchecks` if present on `PATH`. Heartbeat failures warn to stderr without failing triage or printing the URL. `task doctor` reports whether a heartbeat is configured (redacting its value).
+On non-dry runs that exit `0` or `78`, `scripts/triage` invokes `WATCH_HEARTBEAT_CMD` or else pings `WATCH_HEARTBEAT_URL`. Heartbeat failures warn to stderr without failing triage or printing the URL. If you already monitor jobs via Noon's `noon-healthchecks` lifecycle hooks, leave both unset so pings are not duplicated; `task doctor` reports configured `WATCH_HEARTBEAT_*` variables (redacted) or `noon-healthchecks` on `PATH`.
 
 ## Research
 
