@@ -249,6 +249,9 @@ export const KINDS = [
   "command",
 ] as const;
 
+/** Source kinds that can open follow-ups; see src/followups.ts. */
+export const FOLLOWUP_KINDS = ["slack", "github", "linear", "jira", "mail"] as const;
+
 /** Source kinds and activity the morning standup reports; see src/standup.ts. */
 export const STANDUP_KINDS = ["github", "linear", "jira"] as const;
 // Previous work day: opened, merged, reviewed PRs and issue status changes. Now: my open PRs and
@@ -483,6 +486,8 @@ export const Config = z
     research: Research.optional(),
     followups: z
       .object({
+        // kind/name of sources that open follow-ups; default every trackable source
+        sources: z.array(z.string()).min(1).optional(),
         // Mirrors loud follow-ups to a todo app; see scripts/reminders for the protocol
         todo: Argv.optional(),
         timeout: Duration.prefault("30s"),
@@ -641,6 +646,13 @@ export function loadConfig(root: string): Config {
     if (dirs.some((d) => guarded.some((g) => holds(d, g)) || watch.some((w) => holds(w, d))))
       throw new Error(
         `research.repos: ${repo} is or holds watch, the home directory, or the temp directory`,
+      );
+  }
+  for (const s of parsed.data.followups.sources ?? []) {
+    const kind = s.split("/")[0] as (typeof FOLLOWUP_KINDS)[number];
+    if (!FOLLOWUP_KINDS.includes(kind) || !sourceIds(parsed.data).includes(s))
+      throw new Error(
+        `followups.sources: unknown source ${s}; use a slack, github, linear, jira, or mail kind/name`,
       );
   }
   for (const s of parsed.data.standup.sources ?? []) {

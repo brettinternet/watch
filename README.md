@@ -343,6 +343,7 @@ Each ask of you stays open until the source shows it handled; acting where it ha
 
 ```yaml
 followups:
+    sources: [slack/acme] # default: every trackable source
     first: 4h # work hours until first reminder (at most 1h for high)
     again: 12h
     reminders: 2 # 0: digest only

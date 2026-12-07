@@ -515,10 +515,13 @@ export function track(
     checked?: Map<string, string[]>;
     /** Mail source names with `unread_only: true`, whose unread-inbox absence is observable. */
     unreadMail?: Set<string>;
+    /** Sources (`kind/name`) allowed to open follow-ups; omit for every trackable source. */
+    sources?: Set<string>;
   },
 ): Followups {
   const next = { ...ledger };
   const at = new Date(opts.now).toISOString();
+  const allowed = (s: Signal) => !opts.sources || opts.sources.has(sourceId(s));
   const open = (signals: Signal[], ask: string, priority: Priority, silent: boolean) => {
     const id = loopId(signals);
     if (next[id]) return;
@@ -533,7 +536,7 @@ export function track(
     for (const [oid, l] of overlapping)
       next[oid] = { ...l, closed: { at, reason: `superseded by ${id}` } };
     const linked = [
-      ...opts.signals.filter((s) => mentioned.has(entity(s)!)),
+      ...opts.signals.filter((s) => allowed(s) && mentioned.has(entity(s)!)),
       ...overlapping.flatMap(([, l]) => l.anchors.filter((a) => entity(a))),
     ];
     const anchors = [...signals, ...linked]
@@ -559,7 +562,7 @@ export function track(
   const covered = new Set<Signal>();
   if (opts.notified) {
     for (const item of items) {
-      const signals = item.signals.filter((s) => trackable(s, opts.unreadMail));
+      const signals = item.signals.filter((s) => trackable(s, opts.unreadMail) && allowed(s));
       if (!signals.length || rank(item.priority) < rank(opts.minPriority)) continue;
       if (!ASKS.has(item.category) && !signals.some(isReview)) continue;
       open(signals, line(item.signals, item.reason), item.priority, false);
@@ -568,7 +571,8 @@ export function track(
   }
   const groups = new Map<string, Signal[]>();
   for (const s of fresh)
-    if (direct(s) && !covered.has(s)) groups.set(conv(s), [...(groups.get(conv(s)) ?? []), s]);
+    if (direct(s) && allowed(s) && !covered.has(s))
+      groups.set(conv(s), [...(groups.get(conv(s)) ?? []), s]);
   for (const group of groups.values()) {
     const item = items.find((i) => i.signals.includes(group[0]!));
     const reason = item?.reason ?? clip(group.at(-1)!.text.replace(/\s+/g, " "), 120);

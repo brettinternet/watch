@@ -573,3 +573,34 @@ test("cli --json lists, snoozes, and dismisses follow-ups as valid JSON", () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("followups.sources restricts loud, silent, and linked loops to listed sources", () => {
+  const asked = at(9, 10);
+  const dm = slack("can you check acme/api#9?", asked);
+  const pr = review(9, asked);
+  const ci: Signal = {
+    key: `work:acme/api:#10:ci_failed:${asked}`,
+    source: "work",
+    kind: "github",
+    channel: "acme/api",
+    stream: "acme/api#10:ci_failed",
+    ts: ts(asked),
+    time: new Date(asked).toISOString(),
+    author: "me",
+    text: "CI failed: PR 10",
+  };
+  const ledger = track(
+    {},
+    [item([dm], "normal", "request"), item([ci], "normal", "request"), item([pr], "low", "review")],
+    [dm, ci, pr],
+    {
+      ...opts(asked, true, [dm, ci, pr]),
+      sources: new Set(["slack/acme"]),
+    },
+  );
+  const loops = open(ledger);
+  expect(loops).toHaveLength(1);
+  // Only the Slack anchor is kept (no unlisted github review anchor linked), while PR ref stays.
+  expect(loops[0]!.anchors.map((a) => `${a.kind}/${a.source}`)).toEqual(["slack/acme"]);
+  expect(loops[0]!.prs).toEqual(["github:acme/api#9"]);
+});

@@ -799,6 +799,7 @@ export async function commitPhase(opts: {
             .filter(([, m]) => m.unread_only)
             .map(([name]) => name),
         ),
+        sources: cfg.followups.sources ? new Set(cfg.followups.sources) : undefined,
       });
     const built = await runBuiltins(decision.builtins, {
       stateDir,
