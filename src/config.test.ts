@@ -272,3 +272,35 @@ test("command source validates command, timeout, cwd expansion, schedule, and in
     expect(() => Config.parse({ ...base, sources: { command: { bad } } })).toThrow();
   }
 });
+
+test("followups.sources accepts configured trackable sources and rejects unknown or untrackable ones", () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-config-followups-"));
+  const write = (followups?: { sources?: string[] }) => {
+    writeFileSync(
+      join(root, "triage.yaml"),
+      JSON.stringify({
+        version: 1,
+        llm: {},
+        categories: { request: "x" },
+        notify: {},
+        sources: {
+          slack: { acme: {} },
+          weather: { home: { lat: 37, lon: -122 } },
+        },
+        ...(followups ? { followups } : {}),
+      }),
+    );
+  };
+  try {
+    write({ sources: ["slack/acme"] });
+    expect(loadConfig(root).followups.sources).toEqual(["slack/acme"]);
+
+    write({ sources: ["slack/missing"] });
+    expect(() => loadConfig(root)).toThrow("followups.sources: unknown source slack/missing");
+
+    write({ sources: ["weather/home"] });
+    expect(() => loadConfig(root)).toThrow("followups.sources: unknown source weather/home");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
