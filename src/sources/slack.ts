@@ -25,7 +25,7 @@ export function serverEnv(
   name: string,
   env: Record<string, string | undefined>,
   cacheDir: string,
-  { markRead = false }: { markRead?: boolean } = {},
+  { markRead = false, saved = false }: { markRead?: boolean; saved?: boolean } = {},
 ): Record<string, string> {
   const prefix = `SLACK_${name.toUpperCase()}_`;
   const out: Record<string, string> = {};
@@ -46,12 +46,19 @@ export function serverEnv(
       `${prefix}USER_AGENT and ${prefix}CUSTOM_TLS=true are required; re-run \`task setup:slack -- ${name}\` before using the xoxc/xoxd tokens`,
     );
   }
-  const tools =
-    "conversations_unreads,conversations_replies,conversations_history,conversations_search_messages,usergroups_me";
+  const tools = [
+    "conversations_unreads",
+    "conversations_replies",
+    "conversations_history",
+    "conversations_search_messages",
+    "usergroups_me",
+    ...(markRead ? ["conversations_mark"] : []),
+    ...(saved ? ["saved_list"] : []),
+  ].join(",");
   return {
     ...out,
     // usergroups_me can also join and leave groups, but only this code calls it, with action list.
-    SLACK_MCP_ENABLED_TOOLS: markRead ? `${tools},conversations_mark` : tools,
+    SLACK_MCP_ENABLED_TOOLS: tools,
     ...(markRead ? { SLACK_MCP_MARK_TOOL: "true" } : {}),
     SLACK_MCP_USERS_CACHE: join(cacheDir, "users_cache.json"),
     SLACK_MCP_CHANNELS_CACHE: join(cacheDir, "channels_cache_v2.json"),
@@ -273,7 +280,10 @@ export async function openAndCollectSlack(
 ): Promise<{ server: SlackServer; signals: Signal[] }> {
   const cacheDir = join(ctx.stateDir, "slack", name);
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-  const client = await connectServer(name, serverEnv(name, ctx.env, cacheDir, { markRead }));
+  const client = await connectServer(
+    name,
+    serverEnv(name, ctx.env, cacheDir, { markRead, saved: source.saved }),
+  );
   const text: CallText = (tool, args) => callText(client, tool, args);
   const call: Call = async (tool, args) => parseCsv(await text(tool, args));
   try {
@@ -521,6 +531,97 @@ export async function myReactions(
   });
   for (const entry of entries) if (entry) out.set(entry[0], entry[1]);
   return out;
+}
+
+export type SavedItem = {
+  /** Signal-compatible key: `${source}:${channel}:${ts}`. */
+  key: string;
+  source: string;
+  channel: string;
+  channelId: string;
+  ts: string;
+  /** ISO timestamp when the item was saved, if reported. */
+  created?: string;
+  /** ISO timestamp for Slack's Later due/reminder time, if set. */
+  due?: string;
+  url?: string;
+};
+
+/** Parses slack-mcp-server's UTC timestamp ("YYYY-MM-DD HH:MM") or ISO string into ISO-8601. */
+function parseSlackUtc(raw: string | undefined): string | undefined {
+  const s = raw?.trim();
+  if (!s) return undefined;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s) ? `${s.replace(" ", "T")}:00Z` : s;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? undefined : new Date(ms).toISOString();
+}
+
+/**
+ * Active Slack "Later" (saved) items for this workspace, fetched via slack-mcp-server's
+ * `saved_list` with `include_messages: false` (one lightweight call over custom TLS).
+ */
+export async function slackSaved(
+  name: string,
+  source: SlackSource,
+  server: SlackServer,
+): Promise<SavedItem[]> {
+  const rows = await server.call("saved_list", {
+    filter: "saved",
+    include_messages: false,
+    limit: 100,
+  });
+  const byId = new Map(server.channels.map((c) => [c.id, c.name]));
+  const link = source.url ? linker(source.url, server.channels) : undefined;
+  const out: SavedItem[] = [];
+  for (const r of rows) {
+    const channelId = (r.ChannelID || r.ItemID || "").trim();
+    const ts = (r.Ts || "").trim();
+    if (!channelId || !ts) continue;
+    const channel = byId.get(channelId) ?? (r.ChannelName?.trim() || channelId);
+    const created = parseSlackUtc(r.DateCreated);
+    const due = parseSlackUtc(r.DateDue);
+    const url = link?.(channel, ts) ?? link?.(channelId, ts);
+    out.push({
+      key: `${name}:${channel}:${ts}`,
+      source: name,
+      channel,
+      channelId,
+      ts,
+      ...(created ? { created } : {}),
+      ...(due ? { due } : {}),
+      ...(url ? { url } : {}),
+    });
+  }
+  return out;
+}
+
+/** Fetches the single Slack message for a newly seen saved item, or undefined if unavailable. */
+export async function slackSavedMessage(
+  name: string,
+  source: SlackSource,
+  server: SlackServer,
+  item: SavedItem,
+): Promise<Signal | undefined> {
+  try {
+    const rows = await server.call("conversations_replies", {
+      channel_id: item.channelId,
+      thread_ts: item.ts,
+      limit: "1",
+    });
+    const namer = channelNamer(server.channels);
+    const normalized = rows.map((r) => ({
+      ...r,
+      Channel: r.Channel ? namer(r.Channel) : item.channel,
+    }));
+    const link = source.url ? linker(source.url, server.channels) : undefined;
+    const signals = toSignals(name, server, normalized, undefined, link);
+    return signals.find((s) => s.ts === item.ts) ?? signals[0];
+  } catch (e) {
+    console.warn(
+      `slack/${name} saved message ${item.channel}:${item.ts}: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    return undefined;
+  }
 }
 
 type Channel = { id: string; name: string; im?: boolean; mpim?: boolean };

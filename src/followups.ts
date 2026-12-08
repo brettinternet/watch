@@ -7,7 +7,7 @@ import { compareTs, readState, type Signal, sourceId, writeState } from "./signa
 import type { PrOutcome } from "./sources/github";
 import type { JiraOutcome } from "./sources/jira";
 import { LINEAR_LOOKBACK_MS } from "./sources/linear";
-import { type Mine, THREAD_STREAM } from "./sources/slack";
+import { type Mine, type SavedItem, THREAD_STREAM } from "./sources/slack";
 
 /**
  * Asks of me that were notified, or that came straight to me and the LLM rated below the
@@ -31,6 +31,10 @@ export type Loop = {
   recheckedTs?: string;
   /** Set only by the CLI or an action's agent. */
   snoozed?: string;
+  /** Opened explicitly from Slack's "Later" (saved items): closes only when removed there. */
+  saved?: true;
+  /** Slack Later due date last applied, so a newer date_due in Slack pushes `next` out. */
+  savedDue?: string;
   /** Its todo in the app `followups.todo` syncs with, which then does the reminding. */
   todo?: { id: string; done?: true };
   closed?: { at: string; reason: string };
@@ -55,6 +59,8 @@ export type Evidence = {
       mine: Mine[];
       /** `channel:ts` of messages I reacted to → my emoji there. */
       reacted: Map<string, string[]>;
+      /** Active Slack "Later" saved items by `${channel}:${ts}`, when `saved: true` was fetched. */
+      saved?: Map<string, SavedItem>;
       maxChannels: number;
       maxMessages: number;
     }
@@ -70,6 +76,7 @@ export type Evidence = {
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const TTL = 7 * DAY; // open loops expire, and closed ones are forgotten, this long after
+const MAX_SAVED_BACKOFF = 40 * HOUR; // 1 work week (5 × 8h) cap for lengthening saved-item pings
 const ASKS = new Set(["request", "review"]);
 
 type Settings = Config["followups"];
@@ -169,6 +176,10 @@ const loopId = (signals: Signal[]) =>
     )
     .digest("hex")
     .slice(0, 12);
+
+/** Deterministic loop id for an explicit Slack "Later" saved item. */
+export const savedLoopId = (key: string) =>
+  createHash("sha256").update(`saved:${key}`).digest("hex").slice(0, 12);
 
 /**
  * One PR's line comes from its number and title, since the LLM's reason can read the same for
@@ -322,7 +333,7 @@ export function watchedSlackReactions(
     [
       ...new Map(
         Object.values(ledger)
-          .filter((l) => !l.closed)
+          .filter((l) => !l.closed && !l.saved)
           .flatMap((l) => deciding(l).filter((a) => a.kind === "slack"))
           .filter((a) => !slackReplied(a, mineBySource.get(a.source) ?? []))
           .flatMap((a) => [a, ...(a.thread ? [{ ...a, ts: a.thread }] : [])])
@@ -378,10 +389,26 @@ const limit = (states: State[], max: number) => (seen(states) ? Math.min(1, max)
 const waiting = (l: Loop, states: State[]) =>
   states.includes("pending") || (!l.silent && states.length > 0);
 
+/** Whether an explicit Slack Later loop is still saved, completed/removed, or unchecked. */
+function savedState(
+  l: Loop,
+  ev: Evidence,
+): { state: "unknown" | "pending" | "resolved"; reason?: string; item?: SavedItem } {
+  const a = l.anchors[0];
+  if (!a || !ev.ran.has(`slack/${a.source}`)) return { state: "unknown" };
+  const map = ev.slack.get(a.source)?.saved;
+  if (!map) return { state: "unknown" };
+  const item = map.get(`${a.channel}:${a.ts}`);
+  return item
+    ? { state: "pending", item }
+    : { state: "resolved", reason: "completed in Slack Later" };
+}
+
 /**
  * Closes loops the evidence shows handled, silent loops read without a reply, and loops past
  * TTL or, unless a digest or todo app keeps listing them, their last reminder. Forgets loops closed
- * more than TTL ago.
+ * more than TTL ago. Explicit Slack Later loops close only when removed from Slack Later (or
+ * dismissed) and never expire on TTL or reminder count.
  */
 export function update(ledger: Followups, ev: Evidence, cfg: Settings): Followups {
   const { now } = ev;
@@ -389,7 +416,30 @@ export function update(ledger: Followups, ev: Evidence, cfg: Settings): Followup
   const next: Followups = {};
   for (const [id, loop] of Object.entries(ledger)) {
     if (loop.closed) {
-      if (now - Date.parse(loop.closed.at) < TTL) next[id] = loop;
+      const keepDismissedSaved =
+        loop.saved &&
+        loop.closed.reason === "dismissed" &&
+        savedState(loop, ev).state === "pending";
+      if (keepDismissedSaved || now - Date.parse(loop.closed.at) < TTL) next[id] = loop;
+      continue;
+    }
+    if (loop.saved) {
+      const s = savedState(loop, ev);
+      if (s.state === "resolved") {
+        next[id] = { ...loop, closed: { at, reason: s.reason! } };
+      } else if (s.state === "pending" && s.item?.due !== loop.savedDue) {
+        const due = s.item?.due;
+        const pushOut = due !== undefined && Date.parse(due) > Date.parse(loop.next);
+        const updated: Loop = {
+          ...loop,
+          ...(pushOut ? { next: due } : {}),
+        };
+        if (due) updated.savedDue = due;
+        else delete updated.savedDue;
+        next[id] = updated;
+      } else {
+        next[id] = loop;
+      }
       continue;
     }
     const checked = deciding(loop).map((a) => status(a, ev));
@@ -439,6 +489,7 @@ export function due(
         !l.anchors.some((a) => active.has(conv(a))),
     )
     .filter(([, l]) => {
+      if (l.saved) return savedState(l, ev).state === "pending";
       const states = deciding(l).map((a) => status(a, ev).state);
       if (states.includes("unknown")) return false;
       return waiting(l, states) && l.reminded.length < limit(states, max);
@@ -462,15 +513,17 @@ export function digest(ledger: Followups, ev: Evidence): [string, Loop][] {
         !l.closed &&
         (Date.parse(l.next) <= now || l.reminded.length > 0) &&
         (!l.snoozed || Date.parse(l.snoozed) <= now) &&
-        waiting(
-          l,
-          deciding(l).map((a) => status(a, ev).state),
-        ),
+        (l.saved
+          ? savedState(l, ev).state !== "resolved"
+          : waiting(
+              l,
+              deciding(l).map((a) => status(a, ev).state),
+            )),
     )
     .sort(byImportance);
 }
 
-/** Records a reminder for each loop and schedules the next. */
+/** Records a reminder for each loop and schedules the next. Saved loops back off exponentially. */
 export function remind(
   ledger: Followups,
   ids: string[],
@@ -479,13 +532,22 @@ export function remind(
   again: number,
 ): Followups {
   const next = { ...ledger };
-  const nextAt = new Date(afterWork(work, now, again)).toISOString();
-  for (const id of ids)
+  const at = new Date(now).toISOString();
+  const regularNext = new Date(afterWork(work, now, again)).toISOString();
+  const maxBackoff = Math.max(again, MAX_SAVED_BACKOFF);
+  for (const id of ids) {
+    const loop = next[id]!;
+    const nextAt = loop.saved
+      ? new Date(
+          afterWork(work, now, Math.min(again * 2 ** loop.reminded.length, maxBackoff)),
+        ).toISOString()
+      : regularNext;
     next[id] = {
-      ...next[id]!,
-      reminded: [...next[id]!.reminded, new Date(now).toISOString()],
+      ...loop,
+      reminded: [...loop.reminded, at],
       next: nextAt,
     };
+  }
   return next;
 }
 
@@ -532,6 +594,7 @@ export function track(
     const overlapping = Object.entries(next).filter(
       ([, l]) => !l.closed && l.anchors.some((a) => ids(a).some((k) => keys.has(k))),
     );
+    if (overlapping.some(([, l]) => l.saved)) return;
     if (silent && overlapping.length) return;
     for (const [oid, l] of overlapping)
       next[oid] = { ...l, closed: { at, reason: `superseded by ${id}` } };
@@ -581,6 +644,57 @@ export function track(
   return next;
 }
 
+/**
+ * Opens explicit follow-ups for newly seen Slack "Later" saved items, superseding any open
+ * auto-tracked loop in the same conversation so the thread doesn't ping twice. Items already
+ * present in the ledger (including dismissed ones) are left alone.
+ */
+export function syncSaved(
+  ledger: Followups,
+  saved: { item: SavedItem; signal?: Signal }[],
+  opts: {
+    now: number;
+    work: Config["work_hours"];
+    first: number;
+    sources?: Set<string>;
+  },
+): Followups {
+  const next = { ...ledger };
+  const at = new Date(opts.now).toISOString();
+  for (const { item, signal } of saved) {
+    if (opts.sources && !opts.sources.has(`slack/${item.source}`)) continue;
+    const id = savedLoopId(item.key);
+    if (next[id]) continue;
+    const a: Anchor = signal
+      ? anchor(signal)
+      : { key: item.key, kind: "slack", source: item.source, channel: item.channel, ts: item.ts };
+    const thread = conv(a);
+    for (const [oid, l] of Object.entries(next)) {
+      if (!l.closed && !l.saved && l.anchors.some((x) => conv(x) === thread)) {
+        next[oid] = { ...l, closed: { at, reason: `superseded by ${id}` } };
+      }
+    }
+    const text = signal?.text.replace(/\s+/g, " ").trim();
+    const ask = signal
+      ? `${signal.author} · ${signal.channel}: ${clip(text || "saved message", 120)}`
+      : `${item.channel}: saved message`;
+    const url = signal?.url ?? item.url;
+    const nextAt = item.due ?? new Date(afterWork(opts.work, opts.now, opts.first)).toISOString();
+    next[id] = {
+      ask,
+      priority: "normal",
+      saved: true,
+      ...(item.due ? { savedDue: item.due } : {}),
+      anchors: [a],
+      ...(url ? { url } : {}),
+      opened: item.created ?? at,
+      next: nextAt,
+      reminded: [],
+    };
+  }
+  return next;
+}
+
 const age = (from: string, now: number) => {
   const h = Math.max(0, Math.round((now - Date.parse(from)) / HOUR));
   return h < 48 ? `${h}h` : `${Math.round(h / 24)}d`;
@@ -613,7 +727,7 @@ export function save(path: string, ledger: Followups): void {
 export function changes(before: Followups, after: Followups): string[] {
   return Object.entries(after).flatMap(([id, l]) =>
     !before[id]
-      ? [`opened ${id}${l.silent ? " (silent)" : ""}: ${l.ask}`]
+      ? [`opened ${id}${l.silent ? " (silent)" : l.saved ? " (saved)" : ""}: ${l.ask}`]
       : l.closed && !before[id]!.closed
         ? [`closed ${id} (${l.closed.reason}): ${l.ask}`]
         : l.reminded.length > before[id]!.reminded.length

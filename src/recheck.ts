@@ -45,7 +45,7 @@ export async function recheck(
     [];
   for (const id of new Set(ids)) {
     const loop = ledger[id]!;
-    if (loop.anchors.some((a) => entity(a))) continue;
+    if (loop.saved || loop.anchors.some((a) => entity(a))) continue;
     const ask = loop.anchors
       .filter((a) => a.kind === "slack")
       .sort((x, y) => compareTs(x.ts, y.ts))

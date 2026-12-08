@@ -31,7 +31,9 @@ import {
   type Loop,
   remind,
   save as saveFollowups,
+  savedLoopId,
   stillOpen,
+  syncSaved,
   track,
   update as updateFollowups,
   watchedJira,
@@ -88,9 +90,14 @@ import { collectLinear } from "./sources/linear";
 import { collectMail } from "./sources/mail";
 import {
   directWebApiAllowed,
+  mapLimit,
   myReactions,
   openAndCollectSlack,
+  type SavedItem,
+  SLACK_CONCURRENCY,
   type SlackServer,
+  slackSaved,
+  slackSavedMessage,
 } from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
 import { collectWeather } from "./sources/weather";
@@ -453,6 +460,8 @@ export async function evaluateFollowups(opts: {
   // My reactions on Slack asks and their thread roots answer them; reading them needs the
   // desktop session's web API.
   const reacted = new Map<string, Map<string, string[]>>();
+  const savedBySource = new Map<string, Map<string, SavedItem>>();
+  const newSaved: { item: SavedItem; signal?: Signal }[] = [];
   const asked = watchedSlackReactions(
     ledgerBefore,
     new Map([...servers].map(([name, server]) => [name, server.me.mine])),
@@ -460,6 +469,7 @@ export async function evaluateFollowups(opts: {
   const jiraTargets = watchedJira(ledgerBefore).filter(
     ({ source }) => ran.has(`jira/${source}`) && Boolean(cfg.sources.jira[source]),
   );
+  const byKey = new Map(all.map((s) => [s.key, s]));
   await Promise.all([
     ...watchedPrs(ledgerBefore, all).map(async (key) => {
       const [, repo, n] = /^github:(.+)#(\d+)$/.exec(key)!;
@@ -488,6 +498,26 @@ export async function evaluateFollowups(opts: {
           console.error(`follow-up reactions ${name}: ${message(e)}`);
         }
       }),
+    ...[...servers]
+      .filter(([name]) => cfg.sources.slack[name]?.saved)
+      .map(async ([name, server]) => {
+        try {
+          const source = cfg.sources.slack[name]!;
+          const items = await slackSaved(name, source, server);
+          savedBySource.set(
+            name,
+            new Map(items.map((item) => [`${item.channel}:${item.ts}`, item])),
+          );
+          const unseenSaved = items.filter((item) => !ledgerBefore[savedLoopId(item.key)]);
+          const hydrated = await mapLimit(unseenSaved, SLACK_CONCURRENCY, async (item) => ({
+            item,
+            signal: byKey.get(item.key) ?? (await slackSavedMessage(name, source, server, item)),
+          }));
+          newSaved.push(...hydrated);
+        } catch (e) {
+          console.error(`follow-up saved ${name}: ${message(e)}`);
+        }
+      }),
   ]);
   const evidence: Evidence = {
     ran,
@@ -497,7 +527,16 @@ export async function evaluateFollowups(opts: {
       [...servers].map(([name, server]) => {
         const { max_channels, max_messages_per_channel } = cfg.sources.slack[name]!;
         const caps = { maxChannels: max_channels, maxMessages: max_messages_per_channel };
-        return [name, { mine: server.me.mine, reacted: reacted.get(name) ?? new Map(), ...caps }];
+        const saved = savedBySource.get(name);
+        return [
+          name,
+          {
+            mine: server.me.mine,
+            reacted: reacted.get(name) ?? new Map(),
+            ...(saved ? { saved } : {}),
+            ...caps,
+          },
+        ];
       }),
     ),
     prs,
@@ -509,6 +548,14 @@ export async function evaluateFollowups(opts: {
     ),
   };
   let ledger: Followups = updateFollowups(ledgerBefore, evidence, cfg.followups);
+  if (newSaved.length) {
+    ledger = syncSaved(ledger, newSaved, {
+      now,
+      work: cfg.work_hours,
+      first: cfg.followups.first,
+      sources: cfg.followups.sources ? new Set(cfg.followups.sources) : undefined,
+    });
+  }
   // The digest lists every waiting follow-up at the first work-hours run after each occurrence.
   const lastDigestPath = join(stateDir, "last-digest");
   const lastDigest = existsSync(lastDigestPath)

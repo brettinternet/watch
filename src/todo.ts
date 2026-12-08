@@ -23,7 +23,7 @@ async function call(root: string, cfg: Todo, args: string[], stdin?: object): Pr
 }
 
 const warn = (e: unknown) => console.error(e instanceof Error ? e.message : String(e));
-const loud = (l: Loop) => !l.closed && !l.silent;
+const loud = (l: Loop) => !l.closed && !l.silent && !l.saved;
 
 /**
  * Mirrors loud follow-ups to a todo app through the `followups.todo` adapter. A todo completed

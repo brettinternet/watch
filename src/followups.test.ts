@@ -8,7 +8,7 @@ import * as F from "./followups";
 import type { Evidence, Followups } from "./followups";
 import { type Signal, writeState } from "./signal";
 import type { JiraOutcome } from "./sources/jira";
-import type { Mine } from "./sources/slack";
+import type { Mine, SavedItem } from "./sources/slack";
 
 const work: Config["work_hours"] = { days: ["mon", "tue", "wed", "thu", "fri"], start: 8, end: 18 };
 const at = (day: number, hour: number) => new Date(2026, 10, day, hour).getTime(); // Nov 2026, local
@@ -603,4 +603,154 @@ test("followups.sources restricts loud, silent, and linked loops to listed sourc
   // Only the Slack anchor is kept (no unlisted github review anchor linked), while PR ref stays.
   expect(loops[0]!.anchors.map((a) => `${a.kind}/${a.source}`)).toEqual(["slack/acme"]);
   expect(loops[0]!.prs).toEqual(["github:acme/api#9"]);
+});
+
+test("Slack Later saved items back off exponentially, ignore replies/TTL, and close only when removed", () => {
+  const openedAt = at(9, 10); // Mon 10:00
+  const msg = slack("follow up on the vendor contract", openedAt, {
+    channel: "#ops",
+    key: `acme:#ops:${ts(openedAt)}`,
+    to: "me",
+  });
+  const savedItem: SavedItem = {
+    key: msg.key,
+    source: "acme",
+    channel: "#ops",
+    channelId: "C1",
+    ts: msg.ts,
+    created: new Date(openedAt).toISOString(),
+    url: "https://acme.slack.com/archives/C1/p1",
+  };
+  const savedEv = (
+    now: number,
+    items: SavedItem[] | undefined,
+    mine: Mine[] = [],
+    reacted: Record<string, string[]> = {},
+  ): Evidence => ({
+    ran: new Set(["slack/acme"]),
+    signals: [],
+    now,
+    slack: new Map([
+      [
+        "acme",
+        {
+          mine,
+          reacted: new Map(Object.entries(reacted)),
+          ...(items ? { saved: new Map(items.map((i) => [`${i.channel}:${i.ts}`, i])) } : {}),
+          maxChannels: 30,
+          maxMessages: 10,
+        },
+      ],
+    ]),
+    prs: new Map(),
+  });
+
+  // Supersedes an existing auto-tracked loop in the same conversation.
+  let ledger = track({}, [item([msg], "normal", "request")], [msg], opts(openedAt));
+  expect(open(ledger)).toHaveLength(1);
+  ledger = F.syncSaved(ledger, [{ item: savedItem, signal: msg }], {
+    now: openedAt,
+    work,
+    first: settings.first,
+  });
+  const id = F.savedLoopId(msg.key);
+  expect(open(ledger)).toHaveLength(1);
+  expect(ledger[id]!.saved).toBe(true);
+  expect(ledger[id]!.ask).toBe("Sam · #ops: follow up on the vendor contract");
+  // Not watched for reactions.
+  expect(F.watchedSlackReactions(ledger, new Map()).size).toBe(0);
+
+  // Replying, reacting, reading, or passing 7d TTL does NOT close a saved loop.
+  const tenDaysLater = at(20, 14);
+  ledger = update(
+    ledger,
+    savedEv(
+      tenDaysLater,
+      [savedItem],
+      [{ channel: "#ops", ts: ts(openedAt + 60_000), thread: msg.ts }],
+      { [`#ops:${msg.ts}`]: ["white_check_mark"] },
+    ),
+  );
+  expect(ledger[id]!.closed).toBeUndefined();
+
+  // Exponential backoff in work hours: 4h (first) → +12h → +24h → +40h (capped) → +40h.
+  // Mon 10:00 + 4h = Mon 14:00.
+  expect(due(ledger, savedEv(at(9, 13), [savedItem]), [])).toEqual([]);
+  expect(due(ledger, savedEv(at(9, 14), [savedItem]), []).map(([k]) => k)).toEqual([id]);
+  ledger = remind(ledger, [id], at(9, 14));
+  // Mon 14:00 + 12h work (4h Mon + 8h Tue) = Tue 16:00.
+  expect(Date.parse(ledger[id]!.next)).toBe(at(10, 16));
+
+  ledger = remind(ledger, [id], at(10, 16));
+  // Tue 16:00 + 24h work (2h Tue + 10h Wed + 10h Thu + 2h Fri) = Fri 10:00.
+  expect(Date.parse(ledger[id]!.next)).toBe(at(13, 10));
+
+  ledger = remind(ledger, [id], at(13, 10));
+  // Capped at 40h work (not 48h): Fri 10:00 + 40h work (8h Fri + 10h Mon + 10h Tue + 10h Wed + 2h Thu) = Thu Nov 19 10:00.
+  expect(Date.parse(ledger[id]!.next)).toBe(at(19, 10));
+
+  // Still reminds past cfg.reminders (2).
+  expect(ledger[id]!.reminded).toHaveLength(3);
+  expect(due(ledger, savedEv(at(19, 10), [savedItem]), []).map(([k]) => k)).toEqual([id]);
+
+  // Moving date_due later in Slack pushes `next` out.
+  const laterDue = new Date(at(25, 9)).toISOString();
+  ledger = update(ledger, savedEv(at(19, 10), [{ ...savedItem, due: laterDue }]));
+  expect(ledger[id]!.next).toBe(laterDue);
+  expect(due(ledger, savedEv(at(19, 10), [{ ...savedItem, due: laterDue }]), [])).toEqual([]);
+
+  // Failed saved_list fetch (saved omitted) does NOT close the loop.
+  ledger = update(ledger, savedEv(at(25, 10), undefined));
+  expect(ledger[id]!.closed).toBeUndefined();
+
+  // Removing/completing in Slack Later closes the loop.
+  ledger = update(ledger, savedEv(at(25, 10), []));
+  expect(ledger[id]!.closed?.reason).toBe("completed in Slack Later");
+});
+
+test("dismissed Slack Later item is not reopened while still saved in Slack", () => {
+  const openedAt = at(9, 10);
+  const savedItem: SavedItem = {
+    key: `acme:#ops:${ts(openedAt)}`,
+    source: "acme",
+    channel: "#ops",
+    channelId: "C1",
+    ts: ts(openedAt),
+  };
+  let ledger = F.syncSaved({}, [{ item: savedItem }], {
+    now: openedAt,
+    work,
+    first: settings.first,
+  });
+  const id = F.savedLoopId(savedItem.key);
+  ledger = { ...ledger, [id]: F.settle(ledger[id]!, openedAt) };
+
+  // Even 10 days later, dismissed saved loop is kept in ledger while still in Slack Later.
+  const tenDaysLater = at(19, 10);
+  const ev: Evidence = {
+    ran: new Set(["slack/acme"]),
+    signals: [],
+    now: tenDaysLater,
+    slack: new Map([
+      [
+        "acme",
+        {
+          mine: [],
+          reacted: new Map(),
+          saved: new Map([[`${savedItem.channel}:${savedItem.ts}`, savedItem]]),
+          maxChannels: 30,
+          maxMessages: 10,
+        },
+      ],
+    ]),
+    prs: new Map(),
+  };
+  ledger = update(ledger, ev);
+  expect(ledger[id]!.closed?.reason).toBe("dismissed");
+  ledger = F.syncSaved(ledger, [{ item: savedItem }], {
+    now: tenDaysLater,
+    work,
+    first: settings.first,
+  });
+  expect(ledger[id]!.closed?.reason).toBe("dismissed");
 });
