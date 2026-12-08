@@ -108,6 +108,8 @@ const SlackSource = z
       .default([]),
     // Channel name (with or without #) → minimum priority for its messages
     priority_channels: floors(z.string().min(1), (k) => k.replace(/^#/, "")),
+    // Track Slack "Later" (saved) messages as explicit follow-ups (requires xoxc/xoxd tokens)
+    saved: z.boolean().default(false),
     ...Common,
   })
   .strict();

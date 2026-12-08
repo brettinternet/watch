@@ -5,6 +5,8 @@ import {
   myReactions,
   SLACK_CONCURRENCY,
   slackContext,
+  slackSaved,
+  slackSavedMessage,
   toSignals,
   whoAmI,
 } from "./slack";
@@ -228,4 +230,61 @@ test("Slack RPCs overlap in whoAmI, collectSlack, and slackContext, and myReacti
   expect(maxActive).toBeLessThanOrEqual(SLACK_CONCURRENCY);
   expect(reacted.size).toBe(9);
   expect(reacted.has("#ops:103.0")).toBe(false);
+});
+
+test("slackSaved parses saved_list CSV and slackSavedMessage fetches message text", async () => {
+  const cfg = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {},
+    sources: { slack: { acme: { url: "https://acme.slack.com", saved: true } } },
+  });
+  const server = {
+    ...ws,
+    call: async (tool: string) => {
+      if (tool === "saved_list") {
+        return [
+          {
+            ItemID: "C1",
+            ChannelID: "C1",
+            ChannelName: "ops",
+            Ts: "1700000000.000100",
+            DateCreated: "2026-11-09 15:00",
+            DateDue: "2026-11-10 14:30",
+            State: "in_progress",
+          },
+        ];
+      }
+      return [
+        {
+          Channel: "C1",
+          MsgID: "1700000000.000100",
+          UserID: "U2",
+          Text: "please review <@U1>",
+          Time: "2026-11-09T15:00:00Z",
+        },
+      ];
+    },
+    callText: async () => "",
+    close: async () => {},
+  };
+  const items = await slackSaved("acme", cfg.sources.slack.acme!, server);
+  expect(items).toEqual([
+    {
+      key: "acme:#ops:1700000000.000100",
+      source: "acme",
+      channel: "#ops",
+      channelId: "C1",
+      ts: "1700000000.000100",
+      created: "2026-11-09T15:00:00.000Z",
+      due: "2026-11-10T14:30:00.000Z",
+      url: "https://acme.slack.com/archives/C1/p1700000000000100",
+    },
+  ]);
+
+  const signal = await slackSavedMessage("acme", cfg.sources.slack.acme!, server, items[0]!);
+  expect(signal?.author).toBe("Sam");
+  expect(signal?.channel).toBe("#ops");
+  expect(signal?.text).toBe("please review @Me");
 });
