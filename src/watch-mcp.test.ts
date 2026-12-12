@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { AgendaResult, FetchAgendaOptions } from "./agenda";
 import { type Followups, ledgerPath } from "./followups";
 import { type Inbox, inboxPath, writeInbox } from "./inbox";
 import { readState, writeState } from "./signal";
@@ -26,6 +27,7 @@ async function connectWatch(opts: {
   env?: Record<string, string | undefined>;
   now?: () => number;
   connectSlack?: SlackConnector;
+  fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
 }) {
   const server = createWatchServer({ env: {}, ...opts });
   const client = new Client({ name: "watch-test", version: "1" });
@@ -780,6 +782,84 @@ test("slack_thread resolves inbox item_key, signal_key (inbox/skipped/followups)
     expect(textOf(nonSlack)).toContain("has no Slack signals");
   } finally {
     await conn.close();
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+test("calendar_agenda is registered only when direct Slack web API is allowed and forwards date/source", async () => {
+  const primary = seedPrimary();
+  try {
+    // Disabled when SLACK_ACME_DIRECT_WEB_API=false
+    const blocked = await connectWatch({
+      primary,
+      env: {
+        SLACK_ACME_XOXC_TOKEN: "xoxc-test",
+        SLACK_ACME_XOXD_TOKEN: "xoxd-test",
+        SLACK_ACME_DIRECT_WEB_API: "false",
+      },
+      now: () => NOW,
+    });
+    try {
+      const { tools } = await blocked.client.listTools();
+      expect(tools.some((t) => t.name === "calendar_agenda")).toBe(false);
+    } finally {
+      await blocked.close();
+    }
+
+    // Enabled when xoxc/xoxd direct web API is allowed
+    const seen: FetchAgendaOptions[] = [];
+    const enabled = await connectWatch({
+      primary,
+      env: {
+        SLACK_ACME_XOXC_TOKEN: "xoxc-test",
+        SLACK_ACME_XOXD_TOKEN: "xoxd-test",
+      },
+      now: () => NOW,
+      fetchAgenda: async (opts) => {
+        seen.push(opts);
+        return {
+          date: opts.date ?? "2026-06-10",
+          sources: [opts.source ?? "acme"],
+          meetings: [
+            {
+              title: "Architecture review",
+              start: new Date("2026-06-15T16:00:00Z"),
+              end: new Date("2026-06-15T17:00:00Z"),
+              calendar: "me@example.com",
+              response: "Yes",
+              source: opts.source ?? "acme",
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const { tools } = await enabled.client.listTools();
+      expect(tools.some((t) => t.name === "calendar_agenda")).toBe(true);
+      const res = JSON.parse(
+        textOf(
+          await enabled.client.callTool({
+            name: "calendar_agenda",
+            arguments: { date: "2026-06-15", source: "acme" },
+          }),
+        ),
+      );
+      expect(res).toMatchObject({
+        date: "2026-06-15",
+        sources: ["acme"],
+        count: 1,
+      });
+      expect(res.meetings[0]).toMatchObject({
+        title: "Architecture review",
+        calendar: "me@example.com",
+        response: "Yes",
+      });
+      expect(seen[0]?.date).toBe("2026-06-15");
+      expect(seen[0]?.source).toBe("acme");
+    } finally {
+      await enabled.close();
+    }
+  } finally {
     rmSync(primary, { recursive: true, force: true });
   }
 });

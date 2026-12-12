@@ -12,6 +12,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { channelIds } from "./actions";
+import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
 import { loadConfig, Priority, sourceIds } from "./config";
 import {
   dismissFollowup,
@@ -24,7 +25,14 @@ import { DEFAULT_INBOX_DAYS, inboxPath, queryInbox, readInbox } from "./inbox";
 import type { Owners } from "./owners";
 import { readPause } from "./pause";
 import { type Collected, readState, type SourceFailures } from "./signal";
-import { agentCacheDir, callText, connectServer, hasSlackTokens, serverEnv } from "./sources/slack";
+import {
+  agentCacheDir,
+  callText,
+  connectServer,
+  directWebApiAllowed,
+  hasSlackTokens,
+  serverEnv,
+} from "./sources/slack";
 import { DEFAULT_STATS_DAYS, parseRunLogs, type RunLog, summarizeRuns } from "./stats";
 
 export type SlackConnector = (source: string, env: Record<string, string>) => Promise<Client>;
@@ -47,6 +55,7 @@ export type WatchMcpContext = {
   env: Record<string, string | undefined>;
   now: () => number;
   connectSlack: SlackConnector;
+  fetchAgenda: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
 };
 
 type ToolResult = {
@@ -667,6 +676,47 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
         return callSlack(source, "users_search", { query: args.query });
       }),
   );
+
+  const agendaSources = active.filter((name) => directWebApiAllowed(name, ctx.env));
+  if (agendaSources.length > 0) {
+    server.registerTool(
+      "calendar_agenda",
+      {
+        description:
+          "Read Outlook Calendar events for a target date (default: today) from Slack's Outlook Calendar Home tab. Returns title, start/end times, calendar account, RSVP status, Outlook link, and meeting join URL.",
+        inputSchema: {
+          date: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/)
+            .optional()
+            .describe("Target date in YYYY-MM-DD format (default: today)"),
+          source: z
+            .string()
+            .min(1)
+            .optional()
+            .describe(
+              `Slack workspace name (default: all installed among ${agendaSources.join(", ")})`,
+            ),
+        },
+      },
+      (args) =>
+        runAsync(async () => {
+          const result = await ctx.fetchAgenda({
+            root: ctx.primary,
+            date: args.date,
+            source: args.source,
+            now: new Date(ctx.now()),
+            env: ctx.env,
+          });
+          return ok({
+            date: result.date,
+            sources: result.sources,
+            count: result.meetings.length,
+            meetings: result.meetings,
+          });
+        }),
+    );
+  }
 }
 
 /** Creates the `watch` MCP server instance. */
@@ -677,6 +727,7 @@ export function createWatchServer(opts: {
   env?: Record<string, string | undefined>;
   now?: () => number;
   connectSlack?: SlackConnector;
+  fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
 }): McpServer {
   const ctx: WatchMcpContext = {
     primary: opts.primary,
@@ -686,6 +737,7 @@ export function createWatchServer(opts: {
     env: opts.env ?? process.env,
     now: opts.now ?? Date.now,
     connectSlack: opts.connectSlack ?? connectServer,
+    fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
   };
   const server = new McpServer({ name: "watch", version: "1" });
   registerStateTools(server, ctx);
