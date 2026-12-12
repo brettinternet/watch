@@ -229,6 +229,7 @@ export type SourceFailures = Record<string, number>;
 
 /** Public/ambient source kinds where a single isolated run failure warns instead of paging. */
 export const NON_CRITICAL_KINDS: ReadonlySet<string> = new Set([
+  "usps",
   "weather",
   "traffic",
   "earthquake",

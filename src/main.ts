@@ -100,6 +100,7 @@ import {
   slackSavedMessage,
 } from "./sources/slack";
 import { collectTraffic } from "./sources/traffic";
+import { collectUsps, trashUspsMessages, uspsMessageIds } from "./sources/usps";
 import { collectWeather } from "./sources/weather";
 import { appendRunLog, type RunLog } from "./stats";
 import { syncTodos } from "./todo";
@@ -217,7 +218,8 @@ function buildCollectors(
   servers: Map<string, SlackServer>,
   mailRead: Set<string>,
 ): Collector[] {
-  const { slack, github, linear, jira, mail, weather, traffic, hackernews, feed } = cfg.sources;
+  const { slack, github, linear, jira, mail, usps, weather, traffic, hackernews, feed } =
+    cfg.sources;
   const { earthquake, airquality, dependabot, kev, command } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
   return [
@@ -244,6 +246,10 @@ function buildCollectors(
     ...Object.entries(mail).map(([name, source]): Collector => [
       `mail/${name}`,
       (ctx) => collectMail(name, source, ctx, { onRead: () => mailRead.add(name) }),
+    ]),
+    ...Object.entries(usps).map(([name, source]): Collector => [
+      `usps/${name}`,
+      (ctx) => collectUsps(name, source, ctx),
     ]),
     ...Object.entries(weather).map(([name, source]): Collector => [
       `weather/${name}`,
@@ -878,6 +884,26 @@ export async function commitPhase(opts: {
       join(stateDir, plan.cursorsFile),
       prune(advance(plan.cursors, handledSignals), plan.minTs, plan.windows),
     );
+  const trashableSignals = !decision.triaged
+    ? []
+    : !plan.afterHours
+      ? fresh
+      : triageDelivered
+        ? decision.carried.flatMap((i) => i.signals)
+        : [];
+  const toTrash = uspsMessageIds(trashableSignals, cfg.sources.usps);
+  for (const [name, ids] of toTrash) {
+    if (dryRun) {
+      console.log(`would trash ${ids.length} USPS email(s) for usps/${name}`);
+      continue;
+    }
+    try {
+      const res = await trashUspsMessages(cfg.sources.usps[name]!, ids);
+      if (res.trashed.length) console.log(`usps/${name}: trashed ${res.trashed.length} email(s)`);
+    } catch (e) {
+      failures.push(`usps/${name} trash: ${message(e)}`);
+    }
+  }
   await closeSlack(servers);
   for (const c of changes(followups.ledgerBefore, ledger)) console.log(`follow-up ${c}`);
   const { todo } = cfg.followups;

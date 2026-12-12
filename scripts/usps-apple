@@ -1,0 +1,229 @@
+#!/usr/bin/osascript -l JavaScript
+// Reads USPS Informed Delivery Daily Digest emails from Mail.app (with optional local macOS
+// Vision OCR on inline mailpiece scan images) and optionally moves processed digests to Trash.
+//
+// Read mode (default):
+//   scripts/usps-apple [--mailbox <name>] [--unread-only] [--limit N] [--since <iso>] [--no-ocr]
+//   Prints JSON array of { id, subject, sender, date, unread, body, scans: [{ name, text }] }.
+//
+// Trash mode:
+//   scripts/usps-apple --trash <messageId> [--trash <messageId> ...] [--mailbox <name>]
+//   Moves matching messages from the configured mailbox to Trash (never permanently deletes from
+//   Trash). Prints JSON { trashed: string[], skipped: string[] }.
+ObjC.import("Foundation");
+ObjC.import("Vision");
+
+const SENDER_MATCH = "informeddelivery.usps.com";
+const SCAN_NAME_RE = /^\d+-\d+\.(?:jpe?g|png|gif|tiff?)$/i;
+const TRASH_NAME_RE = /trash|deleted/i;
+
+function getMailboxes(Mail, mailboxName) {
+  if (!mailboxName) return [Mail.inbox];
+  const needle = mailboxName.toLowerCase();
+  const out = [];
+  for (const acct of Mail.accounts()) {
+    let mbs;
+    try {
+      mbs = acct.mailboxes();
+    } catch (e) {
+      continue;
+    }
+    for (const mb of mbs) {
+      try {
+        if (String(mb.name()).toLowerCase() === needle) out.push(mb);
+      } catch (e) {}
+    }
+  }
+  return out;
+}
+
+function ocrBase64(b64) {
+  const data = $.NSData.alloc.initWithBase64EncodedStringOptions(
+    b64,
+    $.NSDataBase64DecodingIgnoreUnknownCharacters,
+  );
+  if (!data || data.length === 0) return "";
+  const handler = $.VNImageRequestHandler.alloc.initWithDataOptions(data, $({}));
+  const req = $.VNRecognizeTextRequest.alloc.init;
+  req.recognitionLevel = $.VNRequestTextRecognitionLevelAccurate;
+  req.usesLanguageCorrection = true;
+  const err = Ref();
+  const ok = handler.performRequestsError($([req]), err);
+  if (!ok) return "";
+  const results = req.results;
+  if (!results) return "";
+  const lines = [];
+  for (let i = 0; i < results.count; i++) {
+    const cands = results.objectAtIndex(i).topCandidates(1);
+    if (cands.count > 0) {
+      const s = ObjC.unwrap(cands.objectAtIndex(0).string);
+      if (s && s.trim()) lines.push(s.trim());
+    }
+  }
+  return lines.join(" | ");
+}
+
+function extractScans(rawSource) {
+  if (typeof rawSource !== "string" || !rawSource) return [];
+  const boundaries = [...rawSource.matchAll(/boundary="?([^"\r\n;]+)"?/gi)].map((m) => m[1]);
+  const seen = new Set();
+  const scans = [];
+  for (const boundary of boundaries) {
+    const parts = rawSource.split("--" + boundary);
+    for (const part of parts) {
+      const sepCrlf = part.indexOf("\r\n\r\n");
+      const sepLf = part.indexOf("\n\n");
+      const sep = sepCrlf >= 0 && (sepLf < 0 || sepCrlf < sepLf) ? sepCrlf : sepLf;
+      if (sep < 0) continue;
+      const headers = part.slice(0, sep);
+      if (!/Content-Type:\s*image\//i.test(headers)) continue;
+      const nameMatch = /(?:name|filename)="?([^"\r\n;]+)"?/i.exec(headers);
+      if (!nameMatch) continue;
+      const name = nameMatch[1].trim();
+      if (!SCAN_NAME_RE.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      const bodyStart = sep + (sep === sepCrlf ? 4 : 2);
+      const b64 = part.slice(bodyStart).trim();
+      if (!b64) continue;
+      let text = "";
+      try {
+        text = ocrBase64(b64);
+      } catch (e) {}
+      scans.push({ name, text });
+    }
+  }
+  return scans;
+}
+
+function trashMessages(Mail, mailboxes, targetIds) {
+  const trashed = [];
+  const skipped = [];
+  const remaining = new Set(targetIds);
+  for (const mb of mailboxes) {
+    let mbName = "";
+    try {
+      mbName = String(mb.name());
+    } catch (e) {}
+    if (TRASH_NAME_RE.test(mbName)) continue;
+    for (const id of [...remaining]) {
+      let matches;
+      try {
+        matches = mb.messages.whose({ messageId: id });
+        if (!matches || matches.length === 0) continue;
+      } catch (e) {
+        continue;
+      }
+      try {
+        Mail.delete(matches.at(0));
+        trashed.push(id);
+        remaining.delete(id);
+      } catch (e) {}
+    }
+  }
+  for (const id of remaining) skipped.push(id);
+  return JSON.stringify({ trashed, skipped });
+}
+
+function run(argv) {
+  let mailboxName = null;
+  let unreadOnly = false;
+  let limit = 5;
+  let sinceMs = 0;
+  let doOcr = true;
+  const trashIds = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--mailbox") mailboxName = argv[++i] || null;
+    else if (argv[i] === "--unread-only") unreadOnly = true;
+    else if (argv[i] === "--limit") limit = parseInt(argv[++i], 10) || limit;
+    else if (argv[i] === "--since") {
+      const parsed = Date.parse(argv[++i] || "");
+      if (!Number.isNaN(parsed)) sinceMs = parsed;
+    } else if (argv[i] === "--no-ocr") doOcr = false;
+    else if (argv[i] === "--trash") {
+      const id = argv[++i];
+      if (id) trashIds.push(id);
+    }
+  }
+
+  const Mail = Application("Mail");
+  const mailboxes = getMailboxes(Mail, mailboxName);
+  if (trashIds.length > 0) return trashMessages(Mail, mailboxes, trashIds);
+
+  const candidates = [];
+  for (const mb of mailboxes) {
+    let sel;
+    try {
+      sel = mb.messages.whose({ sender: { _contains: SENDER_MATCH } });
+    } catch (e) {
+      continue;
+    }
+    let ids, subjects, senders, dates, reads;
+    try {
+      ids = sel.messageId();
+      subjects = sel.subject();
+      senders = sel.sender();
+      dates = sel.dateReceived();
+      reads = sel.readStatus();
+    } catch (e) {
+      continue;
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const date = dates[i];
+      if (!date) continue;
+      const ms = date.getTime();
+      if (sinceMs && ms < sinceMs) continue;
+      const unread = !reads[i];
+      if (unreadOnly && !unread) continue;
+      candidates.push({
+        sel,
+        i,
+        id: String(ids[i]),
+        subject: subjects[i] || "",
+        sender: senders[i] || "",
+        date: date.toISOString(),
+        ms,
+        unread,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.ms - a.ms);
+  const seenIds = new Set();
+  const top = [];
+  for (const c of candidates) {
+    if (seenIds.has(c.id)) continue;
+    seenIds.add(c.id);
+    top.push(c);
+    if (top.length >= limit) break;
+  }
+
+  const rows = top.map((c) => {
+    let body = "";
+    let scans = [];
+    try {
+      const msg = c.sel.at(c.i);
+      if (String(msg.messageId()) === c.id) {
+        try {
+          body = msg.content() || "";
+        } catch (e) {}
+        if (doOcr) {
+          try {
+            scans = extractScans(msg.source());
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    return {
+      id: c.id,
+      subject: c.subject,
+      sender: c.sender,
+      date: c.date,
+      unread: c.unread,
+      body,
+      scans,
+    };
+  });
+
+  return JSON.stringify(rows);
+}
