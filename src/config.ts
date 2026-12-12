@@ -184,6 +184,20 @@ export type OutlookMailSource = z.infer<typeof OutlookMailSource>;
 const MailSource = z.discriminatedUnion("client", [AppleMailSource, OutlookMailSource]);
 export type MailSource = z.infer<typeof MailSource>;
 
+// USPS Informed Delivery Daily Digest emails in Apple Mail.app, with local Vision OCR on inline
+// mailpiece scan images and an optional post-triage move to Trash.
+const UspsSource = z
+  .object({
+    mailbox: z.string().min(1).optional(), // default: Mail.app unified inbox
+    unread_only: z.boolean().default(false),
+    max_messages: z.number().int().positive().default(5),
+    ocr: z.boolean().default(true),
+    trash: z.boolean().default(false),
+    ...Common,
+  })
+  .strict();
+export type UspsSource = z.infer<typeof UspsSource>;
+
 const TrafficSource = z
   .object({
     url: z.url(), // 511 site with the IBI developer API (/api/v2/get/event)
@@ -240,6 +254,7 @@ export const KINDS = [
   "linear",
   "jira",
   "mail",
+  "usps",
   "weather",
   "traffic",
   "earthquake",
@@ -457,6 +472,7 @@ export const Config = z
         linear: byName(LinearSource),
         jira: byName(JiraSource),
         mail: byName(MailSource),
+        usps: byName(UspsSource),
         weather: byName(WeatherSource),
         traffic: byName(TrafficSource),
         earthquake: byName(EarthquakeSource),
