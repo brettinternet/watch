@@ -554,10 +554,12 @@ task drafts -- discard <id>           # mark draft discarded
 
 ## Daily agenda
 
-Weekday mornings, one quiet notification of today's meetings, read from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) Slack app's Home tab in the first Slack source that has it. No LLM. Open the app's Home tab once in Slack first. Noops on no meetings or a non-work day.
+Weekday mornings, one quiet notification of today's meetings, read from the [Outlook Calendar](https://slack.com/apps/AFV5ECLBZ) Slack app's Home tab across configured Slack sources that have it installed. No LLM. Open the app's Home tab once in Slack first. Noops on no meetings or a non-work day (unless `--date` is specified).
 
 ```sh
-task agenda -- --dry-run          # add --json for Meeting[] on stdout
+task agenda -- --dry-run                                   # add --json for Meeting[] on stdout
+task agenda -- --dry-run --json --date 2026-12-14          # query any target date via Home tab datepicker
+task agenda -- --dry-run --json --source acme              # limit to one Slack source
 ```
 
 ## Daily standup
@@ -594,7 +596,7 @@ task standup -- --dry-run         # add --json for structured sections on stdout
 `.mcp.json` (and `.pi/mcp.json`) configures the unified `watch` stdio MCP server (`task mcp`), resolving the primary checkout's `.state/` and config so git worktrees work too:
 
 - Local state tools are always available without requiring secrets: `inbox_recent`, `inbox_get`, `followups_list`, `followups_dismiss`, `followups_snooze`, `stats_summary`, `owners_info` (source IDs, repos, and GitHub ownership without raw coordinates or secrets), and `status`.
-- When `.env.local` exists (and `--no-slack` is not passed), `task mcp` loads only `SLACK_*` via Varlock and exposes read-only multi-workspace Slack tools (`slack_thread`, `slack_history`, `slack_search`, `slack_unreads`, `slack_channels`, `slack_users`). Per-workspace `slack-mcp-server` processes start lazily on the first Slack tool call, `source` defaults to the first configured workspace with tokens, and `slack_thread` accepts either an inbox `item_key`/`signal_key` or explicit `channel_id` + `thread_ts`.
+- When `.env.local` exists (and `--no-slack` is not passed), `task mcp` loads only `SLACK_*` via Varlock and exposes read-only multi-workspace Slack tools (`slack_thread`, `slack_history`, `slack_search`, `slack_unreads`, `slack_channels`, `slack_users`, plus `calendar_agenda` when direct Slack web API is allowed for Outlook Calendar Home tab queries). Per-workspace `slack-mcp-server` processes start lazily on the first Slack tool call, `source` defaults to the first configured workspace with tokens, and `slack_thread` accepts either an inbox `item_key`/`signal_key` or explicit `channel_id` + `thread_ts`.
 - Flags: `-- --read-only` omits `followups_dismiss` and `followups_snooze`; `-- --no-slack` (or `WATCH_MCP_SLACK=false`) disables Slack tools and skips Varlock.
 - Zero-secret mode: `task mcp:readonly` runs `--read-only --no-slack` without Varlock for untrusted repos that only need local `.state/` access.
 
