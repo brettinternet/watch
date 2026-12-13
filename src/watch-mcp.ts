@@ -47,6 +47,17 @@ const WRITE_TOOL_GATES = [
   "SLACK_MCP_ATTACHMENT_TOOL",
 ] as const;
 
+export type ToolResult = {
+  content: [{ type: "text"; text: string }];
+  isError?: true;
+};
+
+export type ToolPostProcessor = (
+  tool: string,
+  result: ToolResult,
+  durationMs: number,
+) => ToolResult;
+
 export type WatchMcpContext = {
   primary: string;
   stateDir: string;
@@ -56,11 +67,8 @@ export type WatchMcpContext = {
   now: () => number;
   connectSlack: SlackConnector;
   fetchAgenda: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
-};
-
-type ToolResult = {
-  content: [{ type: "text"; text: string }];
-  isError?: true;
+  afterTool?: ToolPostProcessor;
+  onClose?: (fn: () => Promise<void>) => void;
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -77,20 +85,30 @@ function fail(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-function run(fn: () => ToolResult): ToolResult {
+function run(ctx: WatchMcpContext, tool: string, fn: () => ToolResult): ToolResult {
+  const start = Date.now();
+  let result: ToolResult;
   try {
-    return fn();
+    result = fn();
   } catch (e) {
-    return fail(message(e));
+    result = fail(message(e));
   }
+  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start) : result;
 }
 
-async function runAsync(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+async function runAsync(
+  ctx: WatchMcpContext,
+  tool: string,
+  fn: () => Promise<ToolResult>,
+): Promise<ToolResult> {
+  const start = Date.now();
+  let result: ToolResult;
   try {
-    return await fn();
+    result = await fn();
   } catch (e) {
-    return fail(message(e));
+    result = fail(message(e));
   }
+  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start) : result;
 }
 
 /** Builds a strictly read-only `slack-mcp-server` environment for one workspace. */
@@ -166,7 +184,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      run(() => {
+      run(ctx, "inbox_recent", () => {
         const inbox = readInbox(inboxPath(ctx.primary));
         const result = queryInbox(inbox, {
           days: args.days ?? DEFAULT_INBOX_DAYS,
@@ -193,7 +211,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     ({ key }) =>
-      run(() => {
+      run(ctx, "inbox_get", () => {
         const inbox = readInbox(inboxPath(ctx.primary));
         const item = inbox.items.find((i) => i.key === key);
         if (!item) return fail(`no inbox item found for key: ${key}`);
@@ -224,7 +242,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      run(() => {
+      run(ctx, "followups_list", () => {
         const statusFilter = args.status ?? "open";
         const ledger = readState<Followups>(ledgerPath(ctx.primary));
         const entries: FollowupEntry[] = Object.entries(ledger)
@@ -254,7 +272,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       ({ id }) =>
-        run(() => {
+        run(ctx, "followups_dismiss", () => {
           const result = dismissFollowup(ledgerPath(ctx.primary), id, ctx.now());
           if ("error" in result) return fail(result.error);
           return ok(result.entry);
@@ -272,7 +290,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       ({ id, for: duration }) =>
-        run(() => {
+        run(ctx, "followups_snooze", () => {
           const result = snoozeFollowup(ledgerPath(ctx.primary), id, duration, ctx.now());
           if ("error" in result) return fail(result.error);
           return ok(result.entry);
@@ -289,7 +307,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     ({ days }) =>
-      run(() => {
+      run(ctx, "stats_summary", () => {
         const logs = readRuns(ctx.stateDir);
         return ok(summarizeRuns(logs, { days: days ?? DEFAULT_STATS_DAYS, now: ctx.now() }));
       }),
@@ -303,7 +321,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       inputSchema: {},
     },
     () =>
-      run(() => {
+      run(ctx, "owners_info", () => {
         const owners = readState<Partial<Owners>>(join(ctx.stateDir, "owners.json"));
         const cfg = loadConfig(ctx.primary);
         const repos = [
@@ -328,7 +346,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       inputSchema: {},
     },
     () =>
-      run(() => {
+      run(ctx, "status", () => {
         const logs = readRuns(ctx.stateDir);
         const lastRun = logs.at(-1) ?? null;
         const ledger = readState<Followups>(ledgerPath(ctx.primary));
@@ -471,11 +489,16 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
     return c;
   };
 
+  const closeClients = async () => {
+    const activeClients = [...clients.values()];
+    clients.clear();
+    await Promise.allSettled(activeClients.map((c) => c.then((x) => x.close())));
+  };
+  ctx.onClose?.(closeClients);
   const prevOnClose = server.server.onclose;
   server.server.onclose = () => {
     prevOnClose?.();
-    for (const c of clients.values()) c.then((x) => x.close()).catch(() => {});
-    clients.clear();
+    void closeClients();
   };
 
   const callSlack = async (source: string, tool: string, args: Record<string, unknown>) =>
@@ -506,7 +529,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_thread", async () => {
         const hasLookup = args.item_key !== undefined || args.signal_key !== undefined;
         const hasExplicit = args.channel_id !== undefined || args.thread_ts !== undefined;
         if (hasLookup && hasExplicit) {
@@ -561,7 +584,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_history", async () => {
         const source = resolveSource(args.source);
         const channelId =
           resolveChannelId(ctx.stateDir, source, args.channel_id) ?? args.channel_id;
@@ -599,7 +622,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_search", async () => {
         const source = resolveSource(args.source);
         return callSlack(source, "conversations_search_messages", {
           search_query: args.search_query,
@@ -625,7 +648,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_unreads", async () => {
         const source = resolveSource(args.source);
         return callSlack(source, "conversations_unreads", {
           ...(args.channel_types ? { channel_types: args.channel_types } : {}),
@@ -651,7 +674,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_channels", async () => {
         const source = resolveSource(args.source);
         return callSlack(source, "channels_list", {
           channel_types: args.channel_types ?? "public_channel,private_channel",
@@ -671,7 +694,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(async () => {
+      runAsync(ctx, "slack_users", async () => {
         const source = resolveSource(args.source);
         return callSlack(source, "users_search", { query: args.query });
       }),
@@ -700,7 +723,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       (args) =>
-        runAsync(async () => {
+        runAsync(ctx, "calendar_agenda", async () => {
           const result = await ctx.fetchAgenda({
             root: ctx.primary,
             date: args.date,

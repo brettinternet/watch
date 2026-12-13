@@ -612,6 +612,51 @@ To expose `watch` in other repositories or user-scope agent configs (use `"mcp:r
 
 Pass `"--", "--read-only"` and/or `"--no-slack"` to `mcp` to restrict mutations or Slack access.
 
+### Host relay MCP gateway
+
+For multi-host setups where a hub agent connects over SSH (zero open ports, zero hub secrets on remote hosts), `task relay:mcp` — or directly `bun src/relay-mcp.ts <primary>` to avoid Taskfile banners so stdout stays strictly JSON-RPC — composes all `watch` MCP tools with lazily spawned, allowlisted local stdio MCP servers (`hum`, `noon`, `bl`, etc.) under deterministic `<proxy>_<tool>` names (`hum_status`, `noon_list`, `bl_show`):
+
+- **Fail-closed config**: `relay.mcp.proxies.<name>` requires an argv array `command` (never a shell string) and a non-empty exact `allow_tools` list (wildcards are rejected at config load).
+- **Secret isolation**: proxied children receive only a minimal safe base environment (`PATH`, `HOME`, `USER`, `TMPDIR`, `LC_*`, `XDG_*`, `HUM_RUNTIME_DIR`, `NOON_STATE_DIR`) plus explicit `env_passthrough`, and never inherit `SLACK_*`, `PUSHOVER_*`, `LINEAR_*`, `JIRA_*`, `GITHUB_TOKEN`, `WATCH_RELAY_TOKEN`, or `WATCH_HEARTBEAT_*`.
+- **Lifecycle, bounding, and audit**: each proxy spawns lazily on its first tool call (evicting failed startups so retries succeed), terminates cleanly on parent stdin EOF, `SIGTERM`, or `SIGINT`, caps tool text output to 16 KiB with a truncation notice, and appends `{ at, server, tool, ok, duration_ms, error? }` to mode-`0600` `.state/mcp-audit.jsonl` (auto-pruned like `runs.jsonl`, without logging secrets or payloads).
+
+Synthetic `home-server` `triage.local.yaml` combining `sources.command` service/disk checks with proxied `hum`, `noon`, and `bl` MCP tools:
+
+```yaml
+# triage.local.yaml on home-server
+sources:
+    command:
+        health:
+            command: [~/bin/check-disk-and-services, --json]
+            timeout: 15s
+            schedule: "*/15 * * * *"
+            instructions: Report disk usage over 85% or failed systemd/hum services as high.
+
+relay:
+    host: home-server
+    mcp:
+        proxies:
+            hum:
+                command: [hum, mcp]
+                allow_tools: [status, list, logs]
+                timeout: 20s
+            noon:
+                command: [noon, mcp]
+                allow_tools: [list, status]
+            bl:
+                command: [mise, exec, backlog, --, bl, mcp]
+                cwd: ~/dev/ops
+                allow_tools: [list, show]
+                env_passthrough: [BACKLOG_DIR]
+```
+
+Invoke over hub-initiated SSH without opening any ports on `home-server`:
+
+```sh
+ssh -o BatchMode=yes -o ConnectTimeout=8 -T -- home-server \
+  'cd ~/dev/watch && mise exec bun -- bun src/relay-mcp.ts . --no-slack'
+```
+
 ## Development
 
 ```sh
