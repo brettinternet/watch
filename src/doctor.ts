@@ -8,7 +8,9 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type Config, expand, loadConfig, sourceIds } from "./config";
+import { formatLease, readLease } from "./lease";
 import { formatPause, readPause } from "./pause";
+import { relayToken, relayTokenEnvName, safeRelayUrl } from "./relay";
 import { probe } from "./research";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
@@ -123,6 +125,46 @@ export function pauseCheck(
   return pause
     ? { status: "warn", detail: formatPause(pause, now) }
     : { status: "ok", detail: "not paused" };
+}
+
+export function relayCheck(
+  root: string,
+  relay: Config["relay"],
+  env: Record<string, string | undefined>,
+  now = Date.now(),
+): { status: "ok" | "warn"; detail: string } {
+  const lease = readLease(root, now, { cleanup: false });
+  const leasePart = lease ? formatLease(lease, now) : undefined;
+
+  if (relay?.enabled && relay.url) {
+    const target = safeRelayUrl(relay.url);
+    const tokenEnv = relayTokenEnvName(relay);
+    const hasToken = Boolean(relayToken(relay, env));
+    const suffix = leasePart ? `; ${leasePart}` : "";
+    if (!hasToken) {
+      return {
+        status: "warn",
+        detail: `push ${target} · ${tokenEnv} not set (fails open to local tell)${suffix}`,
+      };
+    }
+    return {
+      status: "ok",
+      detail: `push ${target} · ${tokenEnv} set (redacted), passthrough >= ${relay.passthrough_priority}, mode ${relay.triage_mode}${suffix}`,
+    };
+  }
+
+  if (leasePart) {
+    return { status: "ok", detail: leasePart };
+  }
+
+  if (relay?.enabled) {
+    return {
+      status: "ok",
+      detail: `enabled (no push url, no active lease; passthrough >= ${relay.passthrough_priority}, min >= ${relay.min_priority})`,
+    };
+  }
+
+  return { status: "ok", detail: "standalone (no relay config, no active lease)" };
 }
 
 async function main() {
@@ -321,6 +363,8 @@ async function main() {
 
   const pauseStatus = pauseCheck(root);
   report(pauseStatus.status, "pause", pauseStatus.detail);
+  const relayStatus = relayCheck(root, cfg?.relay, process.env);
+  report(relayStatus.status, "relay", relayStatus.detail);
   const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
   report(hbStatus.status, "heartbeat", hbStatus.detail);
 

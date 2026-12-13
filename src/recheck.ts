@@ -86,7 +86,13 @@ export async function recheck(
     `## Output\n\nRespond with only a JSON object matching this JSON Schema:\n\n${JSON.stringify(jsonSchema)}`,
   ].join("\n\n");
   const out = Output.parse(
-    agentJson(cfg.llm.agent, await run(cfg.llm, prompt, jsonSchema, { fast: true })),
+    agentJson(
+      cfg.llm.agent,
+      await run(cfg.llm, prompt, jsonSchema, {
+        fast: true,
+        ...(cfg.relay ? { relay: cfg.relay } : {}),
+      }),
+    ),
   );
 
   const next = { ...ledger };

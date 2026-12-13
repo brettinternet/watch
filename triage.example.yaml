@@ -95,3 +95,13 @@ sources:
 # standup:
 #   sources: [github/acme, linear/acme]
 #   include: [opened, merged, reviewed, issues, open, in_progress]
+# Optional upstream personal-agent relay (LAN push or lease defaults; bearer token stays in .env.local).
+# relay:
+#   enabled: true
+#   url: http://192.0.2.10:8765/v1/watch/snapshot
+#   token_env: WATCH_RELAY_TOKEN
+#   # host: work-laptop
+#   # timeout: 8s
+#   # passthrough_priority: emergency
+#   # min_priority: low
+#   # triage_mode: full # full | deterministic_only
