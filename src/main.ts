@@ -22,6 +22,7 @@ import {
   sourceIds,
 } from "./config";
 import { deterministicTriage } from "./deterministic";
+import { mergeRedactions, type RedactionCounts, totalRedactions } from "./egress";
 import {
   changes,
   digest,
@@ -60,13 +61,14 @@ import { refreshOwners } from "./owners";
 import { formatPause, type PauseState, readPause } from "./pause";
 import { recheck } from "./recheck";
 import {
-  buildRelaySnapshot,
+  buildRelaySnapshotWithEgress,
   effectivePassthroughPriority,
   partitionPlansByPassthrough,
   passthroughTriage,
   pushRelaySnapshot,
   relayHost,
   relayMode,
+  type RelaySnapshotPayload,
   safeRelayUrl,
   writeRelayExport,
 } from "./relay";
@@ -979,7 +981,7 @@ export async function commitPhase(opts: {
     );
     if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
-  const relayExportActive = Boolean(lease || cfg.relay?.enabled);
+  const relayExportActive = Boolean(lease || cfg.relay?.enabled || cfg.relay?.egress);
   const relayMinPriority = cfg.relay?.min_priority ?? "low";
   if (!dryRun && relayExportActive && decision.triaged) {
     for (const item of decision.items) {
@@ -1010,13 +1012,20 @@ export async function commitPhase(opts: {
     relayExportActive &&
     (decision.triaged || dropped.length > 0 || Object.keys(ledger).length > 0)
   ) {
-    writeRelayExport(root, {
+    const exported = writeRelayExport(root, {
       host: relayHost(cfg.relay),
       now: plan.now,
       minPriority: relayMinPriority,
       inbox: updatedInbox ?? readInbox(inboxPath(root)),
       ledger,
+      ...(cfg.relay?.egress ? { egress: cfg.relay.egress } : {}),
     });
+    if (exported.totalRedactions > 0) {
+      const merged: RedactionCounts = { ...(log.egress_redactions_by_type ?? {}) };
+      mergeRedactions(merged, exported.redactions);
+      log.egress_redactions_by_type = merged;
+      log.egress_redactions = totalRedactions(merged);
+    }
   }
   if (!dryRun && !plan.afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
     writeState(httpCachePath, httpCache);
@@ -1069,16 +1078,21 @@ export function buildTriageJson(opts: {
 
 export function parseMainArgs(
   args: string[],
-): { dryRun: boolean; json: boolean } | { error: string } {
-  if (args.some((a) => a !== "--dry-run" && a !== "--json")) {
-    return { error: "usage: bun src/main.ts [--dry-run] [--json]" };
+): { dryRun: boolean; json: boolean; egressPreview?: boolean } | { error: string } {
+  if (args.some((a) => a !== "--dry-run" && a !== "--json" && a !== "--egress-preview")) {
+    return { error: "usage: bun src/main.ts [--dry-run] [--json] [--egress-preview]" };
   }
-  return { dryRun: args.includes("--dry-run"), json: args.includes("--json") };
+  return {
+    dryRun: args.includes("--dry-run"),
+    json: args.includes("--json"),
+    ...(args.includes("--egress-preview") ? { egressPreview: true } : {}),
+  };
 }
 
 export async function runMain(opts: {
   dryRun: boolean;
   json?: boolean;
+  egressPreview?: boolean;
   root?: string;
   now?: number;
   collectors?: readonly Collector[];
@@ -1086,16 +1100,18 @@ export async function runMain(opts: {
   pushFn?: typeof pushRelaySnapshot;
   env?: Record<string, string | undefined>;
 }): Promise<number> {
-  const { dryRun, json = false } = opts;
+  const { dryRun, json = false, egressPreview = false } = opts;
   const root = opts.root ?? resolve(import.meta.dir, "..");
   const now = opts.now ?? Date.now();
   const log: RunLog = { at: new Date(now).toISOString() };
   const servers = new Map<string, SlackServer>();
-  const jsonOut: { value?: TriageJson } = {};
+  const jsonOut: { value?: TriageJson | RelaySnapshotPayload } = {};
   const origLog = console.log;
   if (json) console.log = console.error;
   try {
     log.exit = await run(root, dryRun, log, servers, now, jsonOut, {
+      egressPreview,
+      json,
       ...(opts.collectors ? { collectorsOverride: opts.collectors } : {}),
       ...(opts.notifyFn ? { notifyFn: opts.notifyFn } : {}),
       ...(opts.pushFn ? { pushFn: opts.pushFn } : {}),
@@ -1139,8 +1155,10 @@ async function run(
   log: RunLog,
   servers: Map<string, SlackServer>,
   now = Date.now(),
-  jsonOut?: { value?: TriageJson },
+  jsonOut?: { value?: TriageJson | RelaySnapshotPayload },
   hooks?: {
+    egressPreview?: boolean;
+    json?: boolean;
     collectorsOverride?: readonly Collector[];
     notifyFn?: typeof notify;
     pushFn?: typeof pushRelaySnapshot;
@@ -1319,57 +1337,72 @@ async function run(
   const shouldPush =
     Boolean(cfg.relay?.enabled && cfg.relay.url) &&
     (decision.plans.length > 0 || hasRelayItems || followups.still.length > 0);
+  const buildCurrentSnapshot = () =>
+    buildRelaySnapshotWithEgress({
+      relay: cfg.relay,
+      now: plan.now,
+      ...(plan.afterHours ? { afterHours: plan.afterHours } : {}),
+      priority: decision.priority,
+      title: decision.triaged?.title ?? "",
+      summary: decision.triaged?.summary ?? "",
+      items: decision.items,
+      newsSet: new Set(decision.news),
+      minPriority: relayMinPriority,
+      listed: followups.listed,
+      still: followups.still,
+      ledger: followups.ledger,
+    });
   if (shouldPush) {
     if (dryRun) {
       console.log(`\nwould push relay snapshot to ${safeRelayUrl(cfg.relay!.url!)}`);
     } else {
-      const payload = buildRelaySnapshot({
-        relay: cfg.relay,
-        now: plan.now,
-        ...(plan.afterHours ? { afterHours: plan.afterHours } : {}),
-        priority: decision.priority,
-        title: decision.triaged?.title ?? "",
-        summary: decision.triaged?.summary ?? "",
-        items: decision.items,
-        newsSet: new Set(decision.news),
-        minPriority: relayMinPriority,
-        listed: followups.listed,
-        still: followups.still,
-        ledger: followups.ledger,
-      });
-      const pushFn = hooks?.pushFn ?? pushRelaySnapshot;
-      const pushRes = await pushFn(cfg.relay!, payload, runEnv);
-      if (pushRes.ok) {
-        relayPushed = true;
-        log.relay_pushed = true;
-        console.log(`\nrelay: pushed snapshot (HTTP ${pushRes.status})`);
+      const snapshot = buildCurrentSnapshot();
+      if (snapshot.totalRedactions > 0) {
+        log.egress_redactions = snapshot.totalRedactions;
+        log.egress_redactions_by_type = snapshot.redactions;
+      }
+      const blockedAll =
+        snapshot.blockedItems > 0 &&
+        snapshot.payload.items.length === 0 &&
+        snapshot.payload.still.length === 0 &&
+        Object.keys(snapshot.payload.followups).length === 0;
+      if (blockedAll) {
+        console.log("\nrelay: all outbound items blocked by host egress policy; skipping push");
       } else {
-        console.warn(`\n${pushRes.error}; falling back to local delivery`);
-        log.warnings = [...(log.warnings ?? []), pushRes.error];
-        // If we skipped the local LLM only because push mode was configured (and no lease is
-        // active), fall back to full local LLM triage before local Tell delivery.
-        if (triaged.usedDeterministicRelayFallback && !lease) {
-          const fallback = await evaluateTriage({
-            root,
-            cfg,
-            servers,
-            fresh,
-            afterHours: plan.afterHours,
-            sent,
-            now: plan.now,
-            deterministicOnly: false,
-          });
-          failures.push(...fallback.failures);
-          if (fallback.research.length)
-            log.research = [...(log.research ?? []), ...fallback.research];
-          if (!fallback.result) {
-            for (const f of failures) console.error(f);
-            console.error("triage failed; signals stay unhandled for the next run");
-            if (jsonOut) jsonOut.value = buildTriageJson({ failures });
-            return 1;
+        const pushFn = hooks?.pushFn ?? pushRelaySnapshot;
+        const pushRes = await pushFn(cfg.relay!, snapshot.payload, runEnv);
+        if (pushRes.ok) {
+          relayPushed = true;
+          log.relay_pushed = true;
+          console.log(`\nrelay: pushed snapshot (HTTP ${pushRes.status})`);
+        } else {
+          console.warn(`\n${pushRes.error}; falling back to local delivery`);
+          log.warnings = [...(log.warnings ?? []), pushRes.error];
+          // If we skipped the local LLM only because push mode was configured (and no lease is
+          // active), fall back to full local LLM triage before local Tell delivery.
+          if (triaged.usedDeterministicRelayFallback && !lease) {
+            const fallback = await evaluateTriage({
+              root,
+              cfg,
+              servers,
+              fresh,
+              afterHours: plan.afterHours,
+              sent,
+              now: plan.now,
+              deterministicOnly: false,
+            });
+            failures.push(...fallback.failures);
+            if (fallback.research.length)
+              log.research = [...(log.research ?? []), ...fallback.research];
+            if (!fallback.result) {
+              for (const f of failures) console.error(f);
+              console.error("triage failed; signals stay unhandled for the next run");
+              if (jsonOut) jsonOut.value = buildTriageJson({ failures });
+              return 1;
+            }
+            triaged = fallback;
+            decision = makeDecision(triaged.result);
           }
-          triaged = fallback;
-          decision = makeDecision(triaged.result);
         }
       }
     }
@@ -1416,7 +1449,19 @@ async function run(
     relayPushed,
     ...(hooks?.notifyFn ? { notifyFn: hooks.notifyFn } : {}),
   });
-  if (jsonOut) jsonOut.value = buildTriageJson({ decision, still: followups.still, failures });
+  if (hooks?.egressPreview) {
+    const preview = buildCurrentSnapshot();
+    if (hooks.json && jsonOut) {
+      jsonOut.value = preview.payload;
+    } else {
+      const defaultMode = cfg.relay?.egress?.default_mode ?? "allow";
+      console.log(
+        `\n# egress preview (default_mode: ${defaultMode}, ${preview.totalRedactions} redaction(s))\n${JSON.stringify(preview.payload, null, 2)}`,
+      );
+    }
+  } else if (jsonOut) {
+    jsonOut.value = buildTriageJson({ decision, still: followups.still, failures });
+  }
   return code;
 }
 

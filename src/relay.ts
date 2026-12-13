@@ -6,7 +6,15 @@
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { type Item, itemKey } from "./actions";
-import { type Config, type Priority, rank, type Relay } from "./config";
+import { type Config, type Priority, rank, type Relay, type RelayEgress } from "./config";
+import {
+  applyEgressToFollowups,
+  applyEgressToInboxItem,
+  applyEgressToSnapshot,
+  mergeRedactions,
+  type RedactionCounts,
+  totalRedactions,
+} from "./egress";
 import type { Followups, Loop } from "./followups";
 import { type Inbox, type InboxItem, type InboxSignal, toInboxSignal } from "./inbox";
 import type { ConsumerLease } from "./lease";
@@ -16,12 +24,23 @@ import { type Signal, writeState } from "./signal";
 
 export type RelayMode = "none" | "lease" | "push" | "push+lease";
 
+export type RelayInboxSignal = Omit<InboxSignal, "author"> & {
+  author?: string;
+};
+
+export type RelayInboxItem = Omit<InboxItem, "signals"> & {
+  source?: string;
+  channel?: string;
+  url?: string;
+  signals: RelayInboxSignal[];
+};
+
 export type RelayInbox = {
   version: 1;
   host: string;
   at: string;
   min_priority: Priority;
-  items: InboxItem[];
+  items: RelayInboxItem[];
 };
 
 export type RelayFollowups = {
@@ -35,9 +54,12 @@ export type RelaySnapshotItem = {
   key: string;
   priority: Priority;
   category: string;
+  source?: string;
+  channel?: string;
+  url?: string;
   reason: string;
   repeat?: true;
-  signals: InboxSignal[];
+  signals: RelayInboxSignal[];
 };
 
 export type RelaySnapshotStill = {
@@ -164,28 +186,41 @@ export function writeRelayExport(
     minPriority: Priority;
     inbox: Inbox;
     ledger: Followups;
+    egress?: RelayEgress;
   },
-): void {
+): { redactions: RedactionCounts; totalRedactions: number } {
   const at = new Date(opts.now).toISOString();
   const minRank = rank(opts.minPriority);
+  const redactions: RedactionCounts = {};
+  const items: RelayInboxItem[] = [];
+  for (const rawItem of opts.inbox.items) {
+    if (rank(rawItem.priority) < minRank) continue;
+    const res = applyEgressToInboxItem(rawItem, opts.egress);
+    mergeRedactions(redactions, res.redactions);
+    if (res.item) items.push(res.item);
+  }
+  const followupsRes = applyEgressToFollowups(openFollowupsMap(opts.ledger), opts.egress);
+  mergeRedactions(redactions, followupsRes.redactions);
+
   const relayInbox: RelayInbox = {
     version: 1,
     host: opts.host,
     at,
     min_priority: opts.minPriority,
-    items: opts.inbox.items.filter((item) => rank(item.priority) >= minRank),
+    items,
   };
   const relayFollowups: RelayFollowups = {
     version: 1,
     host: opts.host,
     at,
-    open: openFollowupsMap(opts.ledger),
+    open: followupsRes.open,
   };
   writeState(relayInboxPath(root), relayInbox);
   writeState(relayFollowupsPath(root), relayFollowups);
+  return { redactions, totalRedactions: totalRedactions(redactions) };
 }
 
-export function buildRelaySnapshot(opts: {
+export type BuildRelaySnapshotOpts = {
   relay?: Relay;
   now: number;
   afterHours?: Priority;
@@ -198,9 +233,17 @@ export function buildRelaySnapshot(opts: {
   listed: readonly [string, Loop][];
   still: readonly string[];
   ledger: Followups;
-}): RelaySnapshotPayload {
+};
+
+export function buildRelaySnapshotWithEgress(opts: BuildRelaySnapshotOpts): {
+  payload: RelaySnapshotPayload;
+  redactions: RedactionCounts;
+  totalRedactions: number;
+  blockedItems: number;
+  metadataOnlyItems: number;
+} {
   const minRank = rank(opts.minPriority);
-  return {
+  const raw: RelaySnapshotPayload = {
     version: 1,
     host: relayHost(opts.relay),
     at: new Date(opts.now).toISOString(),
@@ -226,6 +269,15 @@ export function buildRelaySnapshot(opts: {
     })),
     followups: openFollowupsMap(opts.ledger),
   };
+  const applied = applyEgressToSnapshot(raw, opts.relay?.egress);
+  return {
+    ...applied,
+    totalRedactions: totalRedactions(applied.redactions),
+  };
+}
+
+export function buildRelaySnapshot(opts: BuildRelaySnapshotOpts): RelaySnapshotPayload {
+  return buildRelaySnapshotWithEgress(opts).payload;
 }
 
 export async function pushRelaySnapshot(
