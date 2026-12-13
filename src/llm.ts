@@ -2,9 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { type Config, Priority, rank, sourceEntries } from "./config";
+import { type Config, Priority, rank, type Relay, sourceEntries } from "./config";
 import type { Notified } from "./items";
 import { aboutMe } from "./owners";
+import { stripRelayEnv } from "./relay";
 import { compareTs, type Signal, sourceId } from "./signal";
 
 export const PROMPT_FILES = ["prompts/triage.md", "triage.local.md"];
@@ -254,7 +255,14 @@ export async function triage(
   const jsonSchema = toJsonSchema(schema);
   const prompt = buildPrompt(root, cfg, signals, jsonSchema, context, afterHours, opts?.sent);
   const fast = opts?.fast ?? context.length === 0;
-  return parseOutput(cfg.llm.agent, await runAgent(cfg.llm, prompt, jsonSchema, { fast }), schema);
+  return parseOutput(
+    cfg.llm.agent,
+    await runAgent(cfg.llm, prompt, jsonSchema, {
+      fast,
+      ...(cfg.relay ? { relay: cfg.relay } : {}),
+    }),
+    schema,
+  );
 }
 
 export const toJsonSchema = (schema: z.ZodType) => z.toJSONSchema(schema, { target: "draft-7" }); // claude rejects 2020-12
@@ -264,11 +272,12 @@ export async function runAgent(
   llm: Config["llm"],
   prompt: string,
   jsonSchema: object,
-  opts?: { fast?: boolean },
+  opts?: { fast?: boolean; relay?: Relay },
 ): Promise<string> {
   const cmd = agentArgv(llm, jsonSchema, opts?.fast);
   const proc = Bun.spawn(cmd, {
     cwd: tmpdir(), // keep repository context files out of the model's view
+    env: stripRelayEnv(process.env, opts?.relay),
     stdin: new Blob([prompt]),
     stdout: "pipe",
     stderr: "pipe",
