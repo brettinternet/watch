@@ -105,3 +105,16 @@ sources:
 #   # passthrough_priority: emergency
 #   # min_priority: low
 #   # triage_mode: full # full | deterministic_only
+#   # mcp:
+#   #   proxies:
+#   #     hum:
+#   #       command: [hum, mcp]
+#   #       allow_tools: [status, list, logs]
+#   #       timeout: 20s
+#   #     noon:
+#   #       command: [noon, mcp]
+#   #       allow_tools: [list, status]
+#   #     bl:
+#   #       command: [mise, exec, backlog, --, bl, mcp]
+#   #       cwd: ~/dev/ops
+#   #       allow_tools: [list, show]
