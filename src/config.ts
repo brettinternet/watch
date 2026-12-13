@@ -429,6 +429,91 @@ const EnvVarName = z
   .string()
   .regex(/^[A-Z_][A-Z0-9_]*$/, "use an environment variable name like WATCH_RELAY_TOKEN");
 
+const BLOCKED_RELAY_ENV_PREFIXES = [
+  "SLACK_",
+  "PUSHOVER_",
+  "LINEAR_",
+  "JIRA_",
+  "WATCH_HEARTBEAT_",
+  "ANTHROPIC_",
+  "CLAUDE_CODE_",
+] as const;
+
+const BLOCKED_RELAY_ENV_NAMES = new Set(["GITHUB_TOKEN", "GH_TOKEN", "WATCH_RELAY_TOKEN"]);
+
+/** Whether an environment variable name is a watch credential that proxied MCP children must never inherit. */
+export function isBlockedRelayEnv(name: string, extraBlocked?: ReadonlySet<string>): boolean {
+  if (BLOCKED_RELAY_ENV_NAMES.has(name) || extraBlocked?.has(name)) return true;
+  return BLOCKED_RELAY_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+const ExactToolName = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
+    "use an exact tool name without wildcards or whitespace",
+  );
+
+const RelayMcpProxy = z
+  .object({
+    command: Argv,
+    cwd: z.string().min(1).transform(expand).optional(),
+    allow_tools: z
+      .array(ExactToolName)
+      .min(1, "allow_tools must list at least one exact tool name"),
+    env_passthrough: z.array(EnvVarName).default([]),
+    timeout: Duration.prefault("20s"),
+  })
+  .strict()
+  .superRefine((proxy, ctx) => {
+    const seen = new Set<string>();
+    proxy.allow_tools.forEach((tool, i) => {
+      if (seen.has(tool)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["allow_tools", i],
+          message: `duplicate tool "${tool}"`,
+        });
+      }
+      seen.add(tool);
+    });
+    proxy.env_passthrough.forEach((name, i) => {
+      if (isBlockedRelayEnv(name)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["env_passthrough", i],
+          message: `${name} is a blocked secret environment variable and cannot be passed to proxied MCP children`,
+        });
+      }
+    });
+  });
+export type RelayMcpProxy = z.infer<typeof RelayMcpProxy>;
+
+const RelayMcp = z
+  .object({
+    proxies: z.record(Name, RelayMcpProxy).default({}),
+  })
+  .strict()
+  .superRefine((mcp, ctx) => {
+    const namespaced = new Map<string, string>();
+    for (const [proxyName, proxy] of Object.entries(mcp.proxies)) {
+      proxy.allow_tools.forEach((tool, i) => {
+        const key = `${proxyName}_${tool}`;
+        const prev = namespaced.get(key);
+        if (prev) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["proxies", proxyName, "allow_tools", i],
+            message: `namespaced tool "${key}" collides with ${prev}`,
+          });
+        } else {
+          namespaced.set(key, `${proxyName}.${tool}`);
+        }
+      });
+    }
+  });
+export type RelayMcp = z.infer<typeof RelayMcp>;
+
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
@@ -442,8 +527,22 @@ const Relay = z
     passthrough_priority: Priority.default("emergency"),
     min_priority: Priority.default("low"),
     triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
+    mcp: RelayMcp.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((relay, ctx) => {
+    for (const [proxyName, proxy] of Object.entries(relay.mcp?.proxies ?? {})) {
+      proxy.env_passthrough.forEach((name, i) => {
+        if (name === relay.token_env) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["mcp", "proxies", proxyName, "env_passthrough", i],
+            message: `${name} matches relay.token_env and cannot be passed to proxied MCP children`,
+          });
+        }
+      });
+    }
+  });
 export type Relay = z.infer<typeof Relay>;
 
 export const Config = z

@@ -56,6 +56,28 @@ tasks:
     desc: Manage upstream agent consumer lease (`-- renew --ttl 15m --passthrough emergency [--consumer agent] | status | clear`)
     cmd: mise exec bun -- bun src/lease.ts {{.CLI_ARGS}}
 
+  relay:mcp:
+    desc: Serve unified host relay MCP over stdio (watch tools + allowlisted local proxies); `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      case " {{.CLI_ARGS}} " in
+        *" --no-slack "*)
+          mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          ;;
+        *)
+          if [ "${WATCH_MCP_SLACK:-}" != "false" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
+            mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
+              -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+              -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          else
+            mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          fi
+          ;;
+      esac
+
   mcp:
     desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
     silent: true
