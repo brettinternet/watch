@@ -509,16 +509,16 @@ export function parseArgs(argv: string[]): ParsedInboxArgs | { error: string } {
     } else if (arg === "--days" || arg.startsWith("--days=")) {
       const { value, next } = readValue(arg, i);
       i = next;
-      const n = Number(value);
-      if (!value || !Number.isFinite(n) || n <= 0) {
+      const n = value && /^\d+$/.test(value) ? Number(value) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) {
         return { error: `invalid --days value: ${value ?? "(missing)"}` };
       }
       parsed.days = n;
     } else if (arg === "--limit" || arg.startsWith("--limit=")) {
       const { value, next } = readValue(arg, i);
       i = next;
-      const n = Number(value);
-      if (!value || !Number.isInteger(n) || n <= 0) {
+      const n = value && /^\d+$/.test(value) ? Number(value) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) {
         return { error: `invalid --limit value: ${value ?? "(missing)"}` };
       }
       parsed.limit = n;

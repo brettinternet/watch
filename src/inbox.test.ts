@@ -7,6 +7,7 @@ import {
   cli,
   formatInbox,
   type Inbox,
+  parseArgs,
   INBOX_TEXT_MAX_CHARS,
   inboxPath,
   queryInbox,
@@ -377,6 +378,28 @@ test("queryInbox filters by days, minPriority, source, category, query, notified
   expect(skippedOnly.skipped).toHaveLength(1);
   // limit
   expect(queryInbox(inbox, { days: 5, now: NOW, limit: 1 }).items).toHaveLength(1);
+});
+
+test("parseArgs validates positive safe-integer day and limit values", () => {
+  expect(parseArgs(["--days", "14"])).toEqual({
+    days: 14,
+    notifiedOnly: false,
+    skippedOnly: false,
+    includeSkipped: false,
+    json: false,
+  });
+  expect(parseArgs(["--days=30", "--limit=25"])).toMatchObject({ days: 30, limit: 25 });
+  for (const argv of [
+    ["--days", "0"],
+    ["--days", "1.5"],
+    ["--days", "1e3"],
+    ["--days", "9007199254740992"],
+    ["--limit", "0"],
+    ["--limit", "1.5"],
+    ["--limit", "1e3"],
+  ]) {
+    expect("error" in parseArgs(argv)).toBe(true);
+  }
 });
 
 test("formatInbox prints unclipped reasons with all URLs and cli handles flags, --json, and missing state", () => {
