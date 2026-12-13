@@ -17,14 +17,8 @@ import { formatDraftTarget, isDraftOnly, stageDraft } from "./drafts";
 import { type Followups, ledgerPath, settleKeys } from "./followups";
 import type { notify } from "./notify";
 import { readState, writeState } from "./signal";
-import {
-  agentCacheDir,
-  callText,
-  connectServer,
-  lastRead,
-  serverEnv,
-  webApi,
-} from "./sources/slack";
+import { agentCacheDir, callText, connectServer, serverEnv, webApi } from "./sources/slack";
+import { addSlackReaction, markSlackRead, postSlackReply } from "./target-actions";
 
 async function run(act: () => Promise<string>) {
   try {
@@ -102,34 +96,12 @@ export function createSlackReplyServer(opts: SlackReplyServerOpts): McpServer {
   const onMessage = (message: string | undefined, act: (t: ReplyTarget) => Promise<string>) =>
     run(() => act(replyTarget(targets, message)));
 
-  /**
-   * Marks a channel message read, with everything before it in its channel, only while it's still
-   * unread: marking an earlier ts moves the read marker back and makes newer messages unread
-   * again. Unreads are read with triage's own filters, so a channel it could see but this can't is
-   * left alone. A thread reply instead marks its whole thread read, up to the latest reply, which
-   * can't move the marker back either.
-   */
   async function markRead(t: ReplyTarget): Promise<string> {
-    if (t.ts !== t.thread) {
-      const api = webApi(t.source, env);
-      const { messages } = await api("conversations.replies", {
-        channel: t.channel,
-        ts: t.thread,
-        limit: "1",
-      });
-      const latest: string = messages?.[0]?.latest_reply ?? t.ts;
-      await api("subscriptions.thread.mark", {
-        channel: t.channel,
-        thread_ts: t.thread,
-        ts: latest,
-        read: "1",
-      });
-      return "Marked the thread read.";
-    }
-    const read = await lastRead(await client(t.source), getConfig(primary).sources.slack[t.source]);
-    const last = read.get(t.channel);
-    if (last === undefined || last >= t.ts) return "Already read; left as is.";
-    return mcp(t, "conversations_mark", { ts: t.ts });
+    return markSlackRead(t, {
+      getClient: client,
+      env,
+      slackSource: getConfig(primary).sources.slack[t.source],
+    });
   }
 
   async function save(t: ReplyTarget, remindIn?: string): Promise<string> {
@@ -178,9 +150,7 @@ export function createSlackReplyServer(opts: SlackReplyServerOpts): McpServer {
           inputSchema: { text: z.string().min(1).describe("Message text (Markdown)"), message },
         },
         ({ text, message }) =>
-          onMessage(message, (t) =>
-            mcp(t, "conversations_add_message", { thread_ts: t.thread, text }),
-          ),
+          onMessage(message, async (t) => postSlackReply(await client(t.source), t, text)),
       );
       server.registerTool(
         "react",
@@ -194,8 +164,8 @@ export function createSlackReplyServer(opts: SlackReplyServerOpts): McpServer {
           },
         },
         ({ emoji, message, thread }) =>
-          onMessage(message, (t) =>
-            mcp(t, "reactions_add", { timestamp: thread ? t.thread : t.ts, emoji }),
+          onMessage(message, async (t) =>
+            addSlackReaction(await client(t.source), t, emoji, Boolean(thread)),
           ),
       );
       server.registerTool(

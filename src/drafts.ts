@@ -6,31 +6,22 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { ghEnv } from "./actions";
 import { type Config, loadConfig } from "./config";
 import { type Followups, ledgerPath, settleKeys } from "./followups";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { readState, writeState } from "./signal";
-import { gh } from "./sources/github";
-import { jiraAuth, jiraGet } from "./sources/jira";
-import { linearKey, linearQuery } from "./sources/linear";
-import { agentCacheDir, callText, connectServer, serverEnv } from "./sources/slack";
+import { agentCacheDir, connectServer, serverEnv } from "./sources/slack";
+import {
+  postGithubComment,
+  postJiraComment,
+  postLinearComment,
+  postSlackReply,
+} from "./target-actions";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const DRAFTS_TTL_MS = 7 * DAY_MS;
-
-const LINEAR_ID_QUERY = `query ($id: String!) {
-  issue(id: $id) { id identifier }
-}`;
-
-const LINEAR_COMMENT_MUTATION = `mutation ($issueId: String!, $body: String!) {
-  commentCreate(input: { issueId: $issueId, body: $body }) {
-    success
-    comment { id url }
-  }
-}`;
 
 export type DraftKind = "slack" | "github" | "linear" | "jira";
 export type DraftStatus = "pending" | "sent" | "discarded";
@@ -248,6 +239,7 @@ export type ApproveDraftOpts = {
   dismissFollowups?: boolean;
   loadConfig?: (root: string) => Config;
   senders?: ApproveSenders;
+  validateDraft?: (draft: Draft) => void;
 };
 
 async function defaultSendSlack(
@@ -262,11 +254,7 @@ async function defaultSendSlack(
     SLACK_MCP_ADD_MESSAGE_TOOL: draft.target.channel,
   });
   try {
-    await callText(client, "conversations_add_message", {
-      channel_id: draft.target.channel,
-      thread_ts: draft.target.thread,
-      text: draft.text,
-    });
+    await postSlackReply(client, draft.target, draft.text);
   } finally {
     await client.close().catch(() => {});
   }
@@ -277,36 +265,20 @@ async function defaultSendGithub(
   env: Record<string, string | undefined>,
   draft: Extract<Draft, { kind: "github" }>,
 ): Promise<string | undefined> {
-  const raw = await gh(
-    [
-      "api",
-      `repos/${draft.target.repo}/issues/${draft.target.number}/comments`,
-      "-X",
-      "POST",
-      "--input",
-      "-",
-    ],
-    ghEnv(env),
-    { stdin: JSON.stringify({ body: draft.text }) },
-  );
-  const res = JSON.parse(raw) as { html_url?: string };
-  return res.html_url ?? draft.url;
+  const res = await postGithubComment(draft.target, draft.text, env);
+  return res.url ?? draft.url;
 }
 
 async function defaultSendLinear(
   env: Record<string, string | undefined>,
   draft: Extract<Draft, { kind: "linear" }>,
 ): Promise<string | undefined> {
-  const apiKey = linearKey(draft.source, env);
-  const { issue } = await linearQuery<{ issue: { id: string } | null }>(apiKey, LINEAR_ID_QUERY, {
-    id: draft.target.id,
-  });
-  if (!issue) throw new Error(`Linear issue ${draft.target.id} not found`);
-  const { commentCreate } = await linearQuery<{
-    commentCreate: { success: boolean; comment?: { id?: string; url?: string } };
-  }>(apiKey, LINEAR_COMMENT_MUTATION, { issueId: issue.id, body: draft.text });
-  if (!commentCreate.success) throw new Error(`failed to post comment on ${draft.target.id}`);
-  return commentCreate.comment?.url ?? draft.url;
+  const res = await postLinearComment(
+    { id: draft.target.id, source: draft.source },
+    draft.text,
+    env,
+  );
+  return res.url ?? draft.url;
 }
 
 async function defaultSendJira(
@@ -317,14 +289,13 @@ async function defaultSendJira(
 ): Promise<string | undefined> {
   const source = getConfig(primary).sources.jira[draft.source];
   if (!source) throw new Error(`Jira source ${draft.source} is not configured`);
-  const res = await jiraGet<{ id?: string }>(
+  const res = await postJiraComment(
+    { key: draft.target.key, source: draft.source },
+    draft.text,
     source,
-    jiraAuth(draft.source, env),
-    `/rest/api/2/issue/${encodeURIComponent(draft.target.key)}/comment`,
-    { method: "POST", body: JSON.stringify({ body: draft.text }) },
+    env,
   );
-  const base = source.url.replace(/\/$/, "");
-  return `${base}/browse/${draft.target.key}${res.id ? `?focusedCommentId=${res.id}` : ""}`;
+  return res.url;
 }
 
 export async function approveDraft(opts: ApproveDraftOpts): Promise<{
@@ -336,57 +307,81 @@ export async function approveDraft(opts: ApproveDraftOpts): Promise<{
   const env = opts.env ?? process.env;
   const getConfig = opts.loadConfig ?? loadConfig;
   const path = draftsPath(opts.primary);
-  const ledger = pruneDrafts(readDrafts(path), now);
-  const draft = findDraft(ledger, opts.prefix, { status: "pending" });
+  const initialLedger = pruneDrafts(readDrafts(path), now);
+  const initialDraft = findDraft(initialLedger, opts.prefix, { status: "pending" });
 
-  let postedUrl: string | undefined;
-  switch (draft.kind) {
-    case "slack":
-      postedUrl = opts.senders?.slack
-        ? await opts.senders.slack(draft)
-        : await defaultSendSlack(opts.primary, env, draft);
-      break;
-    case "github":
-      postedUrl = opts.senders?.github
-        ? await opts.senders.github(draft)
-        : await defaultSendGithub(env, draft);
-      break;
-    case "linear":
-      postedUrl = opts.senders?.linear
-        ? await opts.senders.linear(draft)
-        : await defaultSendLinear(env, draft);
-      break;
-    case "jira":
-      postedUrl = opts.senders?.jira
-        ? await opts.senders.jira(draft)
-        : await defaultSendJira(opts.primary, env, getConfig, draft);
-      break;
+  if (!/^[A-Za-z0-9_-]+$/.test(initialDraft.id)) {
+    throw new Error(`invalid draft id "${initialDraft.id}"`);
   }
-
-  const updated: Draft = {
-    ...draft,
-    status: "sent",
-    sentAt: new Date(now).toISOString(),
-    ...(postedUrl ? { url: postedUrl } : {}),
-  };
-  ledger[draft.id] = updated;
-  writeDrafts(path, ledger);
-
-  let dismissedAsks: string[] = [];
-  if (opts.dismissFollowups && draft.keys?.length) {
-    const fPath = ledgerPath(opts.primary);
-    const { ledger: nextFollowups, asks } = settleKeys(
-      readState<Followups>(fPath),
-      new Set(draft.keys),
-      now,
-    );
-    if (asks.length) {
-      writeState(fPath, nextFollowups);
-      dismissedAsks = asks;
+  mkdirSync(dirname(path), { recursive: true });
+  const lockPath = join(dirname(path), `.draft-${initialDraft.id}.lock`);
+  try {
+    writeFileSync(lockPath, `${process.pid}:${now}\n`, { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(`draft ${initialDraft.id} is already being sent`);
     }
+    throw e;
   }
 
-  return { draft: updated, ...(postedUrl ? { postedUrl } : {}), dismissedAsks };
+  try {
+    // Re-read under lock so concurrent senders cannot double-send.
+    const lockedLedger = pruneDrafts(readDrafts(path), now);
+    const draft = findDraft(lockedLedger, initialDraft.id, { status: "pending" });
+    opts.validateDraft?.(draft);
+
+    let postedUrl: string | undefined;
+    switch (draft.kind) {
+      case "slack":
+        postedUrl = opts.senders?.slack
+          ? await opts.senders.slack(draft)
+          : await defaultSendSlack(opts.primary, env, draft);
+        break;
+      case "github":
+        postedUrl = opts.senders?.github
+          ? await opts.senders.github(draft)
+          : await defaultSendGithub(env, draft);
+        break;
+      case "linear":
+        postedUrl = opts.senders?.linear
+          ? await opts.senders.linear(draft)
+          : await defaultSendLinear(env, draft);
+        break;
+      case "jira":
+        postedUrl = opts.senders?.jira
+          ? await opts.senders.jira(draft)
+          : await defaultSendJira(opts.primary, env, getConfig, draft);
+        break;
+    }
+
+    const updated: Draft = {
+      ...draft,
+      status: "sent",
+      sentAt: new Date(now).toISOString(),
+      ...(postedUrl ? { url: postedUrl } : {}),
+    };
+    const latestLedger = pruneDrafts(readDrafts(path), now);
+    latestLedger[draft.id] = updated;
+    writeDrafts(path, latestLedger);
+
+    let dismissedAsks: string[] = [];
+    if (opts.dismissFollowups && draft.keys?.length) {
+      const fPath = ledgerPath(opts.primary);
+      const { ledger: nextFollowups, asks } = settleKeys(
+        readState<Followups>(fPath),
+        new Set(draft.keys),
+        now,
+      );
+      if (asks.length) {
+        writeState(fPath, nextFollowups);
+        dismissedAsks = asks;
+      }
+    }
+
+    return { draft: updated, ...(postedUrl ? { postedUrl } : {}), dismissedAsks };
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
 }
 
 export function discardDraft(primary: string, prefix: string, now = Date.now()): Draft {
