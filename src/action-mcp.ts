@@ -26,6 +26,12 @@ import { readState, writeState } from "./signal";
 import { gh } from "./sources/github";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
+import {
+  createGithubPendingReview,
+  postGithubComment,
+  postJiraComment,
+  postLinearComment,
+} from "./target-actions";
 
 export { ghEnv };
 
@@ -43,17 +49,6 @@ const LINEAR_READ_QUERY = `query ($id: String!) {
     comments(first: ${MAX_COMMENTS}, orderBy: createdAt) {
       nodes { id body createdAt url user { name } }
     }
-  }
-}`;
-
-const LINEAR_ID_QUERY = `query ($id: String!) {
-  issue(id: $id) { id identifier }
-}`;
-
-const LINEAR_COMMENT_MUTATION = `mutation ($issueId: String!, $body: String!) {
-  commentCreate(input: { issueId: $issueId, body: $body }) {
-    success
-    comment { id url }
   }
 }`;
 
@@ -223,13 +218,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
         ({ body, repo, number }) =>
           run(async () => {
             const t = githubTarget(githubTargets, { repo, number });
-            const raw = await runGh(
-              ["api", `repos/${t.repo}/issues/${t.number}/comments`, "-X", "POST", "--input", "-"],
-              ghEnv(env),
-              { stdin: JSON.stringify({ body }) },
-            );
-            const res = JSON.parse(raw) as { html_url?: string };
-            return `Posted comment on ${t.repo}#${t.number}${res.html_url ? `: ${res.html_url}` : "."}`;
+            return (await postGithubComment(t, body, env, runGh)).message;
           }),
       );
 
@@ -258,21 +247,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
         ({ body, comments, repo, number }) =>
           run(async () => {
             const t = githubTarget(githubTargets, { repo, number });
-            if (!body?.trim() && (!comments || comments.length === 0)) {
-              throw new Error("provide body or at least one inline comment");
-            }
-            // Intentionally omit `event` so GitHub always creates a PENDING draft review.
-            const payload = {
-              ...(body ? { body } : {}),
-              ...(comments?.length ? { comments } : {}),
-            };
-            const raw = await runGh(
-              ["api", `repos/${t.repo}/pulls/${t.number}/reviews`, "-X", "POST", "--input", "-"],
-              ghEnv(env),
-              { stdin: JSON.stringify(payload) },
-            );
-            const res = JSON.parse(raw) as { id?: number; state?: string; html_url?: string };
-            return `Created pending draft review on ${t.repo}#${t.number} (${res.state ?? "PENDING"})${res.html_url ? `: ${res.html_url}` : "."}`;
+            return (await createGithubPendingReview(t, { body, comments }, env, runGh)).message;
           }),
       );
     }
@@ -316,19 +291,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
         ({ body, id }) =>
           run(async () => {
             const t = linearTarget(linearTargets, id);
-            const apiKey = linearKey(t.source, env);
-            const { issue } = await runLinear<{ issue: { id: string } | null }>(
-              apiKey,
-              LINEAR_ID_QUERY,
-              { id: t.id },
-            );
-            if (!issue) throw new Error(`Linear issue ${t.id} not found`);
-            const { commentCreate } = await runLinear<{
-              commentCreate: { success: boolean; comment?: { id?: string; url?: string } };
-            }>(apiKey, LINEAR_COMMENT_MUTATION, { issueId: issue.id, body });
-            if (!commentCreate.success) throw new Error(`failed to post comment on ${t.id}`);
-            const url = commentCreate.comment?.url;
-            return `Posted comment on ${t.id}${url ? `: ${url}` : "."}`;
+            return (await postLinearComment(t, body, env, runLinear)).message;
           }),
       );
     }
@@ -398,15 +361,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
           run(async () => {
             const t = jiraTarget(jiraTargets, key);
             const source = jiraSource(t.source);
-            const res = await runJira<{ id?: string }>(
-              source,
-              jiraAuth(t.source, env),
-              `/rest/api/2/issue/${encodeURIComponent(t.key)}/comment`,
-              { method: "POST", body: JSON.stringify({ body }) },
-            );
-            const base = source.url.replace(/\/$/, "");
-            const url = `${base}/browse/${t.key}${res.id ? `?focusedCommentId=${res.id}` : ""}`;
-            return `Posted comment on ${t.key}: ${url}`;
+            return (await postJiraComment(t, body, source, env, runJira)).message;
           }),
       );
     }

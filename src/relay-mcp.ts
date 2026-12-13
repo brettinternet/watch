@@ -23,7 +23,11 @@ import { z } from "zod";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
 import { isBlockedRelayEnv, loadConfig, type Relay, type RelayMcpProxy } from "./config";
 import { redactSecret, relayTokenEnvName } from "./relay";
-import { connectServer } from "./sources/slack";
+import { type RelayActionAuditMeta, registerRelayActionTools } from "./relay-actions";
+import type { gh } from "./sources/github";
+import type { jiraGet } from "./sources/jira";
+import type { linearQuery } from "./sources/linear";
+import { connectServer, type webApi } from "./sources/slack";
 import {
   registerSlackTools,
   registerStateTools,
@@ -59,6 +63,10 @@ export type McpAuditEntry = {
   tool: string;
   ok: boolean;
   duration_ms: number;
+  item_key?: string;
+  draft_id?: string;
+  kind?: string;
+  source?: string;
   error?: string;
 };
 
@@ -298,8 +306,14 @@ export function createRelayServer(opts: {
   maxOutputBytes?: number;
   auditMaxBytes?: number;
   connectSlack?: SlackConnector;
+  connectSlackActions?: SlackConnector;
   connectProxy?: ProxyConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  webApi?: typeof webApi;
+  runGh?: typeof gh;
+  runLinear?: typeof linearQuery;
+  runJira?: typeof jiraGet;
+  sendNotify?: (argv: string[]) => Promise<{ delivered: boolean; detail: string }>;
 }): RelayServerHandle {
   const env = opts.env ?? process.env;
   const now = opts.now ?? Date.now;
@@ -316,6 +330,7 @@ export function createRelayServer(opts: {
     ok: boolean,
     durationMs: number,
     error?: string,
+    meta?: RelayActionAuditMeta,
   ) => {
     const entry: McpAuditEntry = {
       at: new Date(now()).toISOString(),
@@ -323,6 +338,10 @@ export function createRelayServer(opts: {
       tool,
       ok,
       duration_ms: Math.max(0, Math.round(durationMs)),
+      ...(meta?.item_key ? { item_key: meta.item_key } : {}),
+      ...(meta?.draft_id ? { draft_id: meta.draft_id } : {}),
+      ...(meta?.kind ? { kind: meta.kind } : {}),
+      ...(meta?.source ? { source: meta.source } : {}),
       ...(error ? { error: redactSecrets(error, secrets).slice(0, 200) } : {}),
     };
     try {
@@ -368,6 +387,28 @@ export function createRelayServer(opts: {
   const server = new McpServer({ name: "watch-relay", version: "1" });
   registerStateTools(server, ctx);
   registerSlackTools(server, ctx);
+  registerRelayActionTools(server, {
+    primary: opts.primary,
+    stateDir,
+    cfg,
+    readOnly: opts.readOnly ?? false,
+    noSlack: opts.noSlack ?? false,
+    env,
+    now,
+    boundResult: (result) => boundToolResult(result, maxOutputBytes),
+    connectSlack: opts.connectSlackActions ?? opts.connectSlack ?? connectServer,
+    ...(opts.webApi ? { webApiFn: opts.webApi } : {}),
+    ...(opts.runGh ? { runGh: opts.runGh } : {}),
+    ...(opts.runLinear ? { runLinear: opts.runLinear } : {}),
+    ...(opts.runJira ? { runJira: opts.runJira } : {}),
+    ...(opts.sendNotify ? { sendNotify: opts.sendNotify } : {}),
+    recordAudit: (tool, ok, durationMs, meta, error) =>
+      recordAudit("watch", tool, ok, durationMs, error, meta),
+    redactError: (text) => redactSecrets(text, secrets),
+    onClose: (fn) => {
+      closeHandlers.push(fn);
+    },
+  });
 
   const proxyClients = new Map<string, Promise<Client>>();
   const closeProxyClients = async () => {
