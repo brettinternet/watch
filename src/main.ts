@@ -6,6 +6,7 @@ import {
   itemKey,
   loudPriority,
   loudRuns,
+  recordReplies,
   type Run,
   runAction,
 } from "./actions";
@@ -41,7 +42,7 @@ import {
   watchedSlackReactions,
 } from "./followups";
 import type { HttpCache } from "./http";
-import { inboxPath, readInbox, recordInbox, writeInbox } from "./inbox";
+import { type Inbox, inboxPath, readInbox, recordInbox, writeInbox } from "./inbox";
 import {
   floorOf,
   itemLine,
@@ -52,11 +53,23 @@ import {
   toItems,
   type Triaged,
 } from "./items";
+import { type ConsumerLease, formatLease, readLease } from "./lease";
 import { capSignals, joinSummary, triage, type Triage } from "./llm";
 import { assembleNotifications, type NotificationPlan, notify, tellArgv } from "./notify";
 import { refreshOwners } from "./owners";
 import { formatPause, type PauseState, readPause } from "./pause";
 import { recheck } from "./recheck";
+import {
+  buildRelaySnapshot,
+  effectivePassthroughPriority,
+  partitionPlansByPassthrough,
+  passthroughTriage,
+  pushRelaySnapshot,
+  relayHost,
+  relayMode,
+  safeRelayUrl,
+  writeRelayExport,
+} from "./relay";
 import type { ResearchBrief, ResearchLog } from "./research";
 import {
   advance,
@@ -367,6 +380,7 @@ type TriageEvaluation = {
   briefs: Map<string, ResearchBrief>;
   research: ResearchLog[];
   failures: string[];
+  usedDeterministicRelayFallback?: boolean;
 };
 
 /** Phase 3a: refresh owners, run triage, and verify/research context. */
@@ -378,18 +392,24 @@ async function evaluateTriage(opts: {
   afterHours: Priority | undefined;
   sent: Notified;
   now: number;
+  deterministicOnly?: boolean;
 }): Promise<TriageEvaluation> {
-  const { root, cfg, servers, fresh, afterHours, sent, now } = opts;
+  const { root, cfg, servers, fresh, afterHours, sent, now, deterministicOnly = false } = opts;
   let result: Triage | undefined;
   let checked = new Map<string, string[]>();
   let briefs = new Map<string, ResearchBrief>();
   const research: ResearchLog[] = [];
   const failures: string[] = [];
+  let usedDeterministicRelayFallback = false;
   if (fresh.length === 0) return { checked, briefs, research, failures };
   try {
     result = deterministicTriage(cfg, fresh, afterHours, { now, sent });
     if (result) {
       console.log("triage: deterministic (skipped LLM)");
+    } else if (deterministicOnly) {
+      result = passthroughTriage(cfg, fresh);
+      usedDeterministicRelayFallback = true;
+      console.log("triage: deterministic_only relay mode (skipped LLM)");
     } else {
       // Stale ownership only costs context, so a failed refresh keeps the last one.
       await refreshOwners(root, cfg, process.env, now).catch((e: unknown) =>
@@ -414,7 +434,14 @@ async function evaluateTriage(opts: {
   } catch (e) {
     failures.push(`llm: ${message(e)}`);
   }
-  return { result, checked, briefs, research, failures };
+  return {
+    result,
+    checked,
+    briefs,
+    research,
+    failures,
+    ...(usedDeterministicRelayFallback ? { usedDeterministicRelayFallback } : {}),
+  };
 }
 
 type FollowupsEvaluation = {
@@ -769,6 +796,9 @@ export async function commitPhase(opts: {
   servers: Map<string, SlackServer>;
   failures: string[];
   log: RunLog;
+  lease?: ConsumerLease;
+  relayPushed?: boolean;
+  notifyFn?: typeof notify;
 }): Promise<number> {
   const {
     root,
@@ -793,6 +823,9 @@ export async function commitPhase(opts: {
     servers,
     failures,
     log,
+    lease,
+    relayPushed = false,
+    notifyFn = notify,
   } = opts;
   let { ledger } = followups;
   let notified = false;
@@ -801,13 +834,26 @@ export async function commitPhase(opts: {
   const remindableIds = new Set(followups.reminders.map(([id]) => id));
   const deliveredStillIds: string[] = [];
 
-  for (const notif of decision.plans) {
+  const passthrough = effectivePassthroughPriority(cfg.relay, lease, relayPushed);
+  const { deliverable, suppressed } = partitionPlansByPassthrough(decision.plans, passthrough);
+  const suppressedByRelay = suppressed.length > 0;
+  if (suppressedByRelay) {
+    log.suppressed_by_relay = true;
+    const label = lease ? `lease (${lease.consumer})` : "relay push";
+    console.log(
+      `\nrelay: suppressed ${suppressed.length} local tell notification(s) below ${passthrough} (${label})`,
+    );
+  }
+
+  for (const notif of deliverable) {
     const argv = tellArgv(root, cfg.notify, notif.priority, notif.title, notif.body, notif.url);
     if (dryRun) {
       console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
       continue;
     }
-    const { delivered, detail } = await notify(argv);
+    const { delivered, detail } = await notifyFn(argv, {
+      ...(cfg.relay ? { relay: cfg.relay } : {}),
+    });
     console.log(`\ntell: ${detail}`);
     if (!delivered) {
       if (!notified) {
@@ -827,6 +873,10 @@ export async function commitPhase(opts: {
       }
     }
     deliveredStillIds.push(...notif.includedStillIds);
+  }
+  const triageSuppressed = suppressed.some((p) => p.carriesTriage);
+  if (!dryRun && triageSuppressed && !triageDelivered && decision.carried.length > 0) {
+    writeState(notifiedPath, record(sent, decision.carried, plan.now, plan.notifiedFrom));
   }
   if (!dryRun && deliveredStillIds.length) {
     // Only reminders delivered in full advance `reminded`; clipped or failed ones stay due.
@@ -929,23 +979,44 @@ export async function commitPhase(opts: {
     );
     if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
+  const relayExportActive = Boolean(lease || cfg.relay?.enabled);
+  const relayMinPriority = cfg.relay?.min_priority ?? "low";
+  if (!dryRun && relayExportActive && decision.triaged) {
+    for (const item of decision.items) {
+      if (rank(item.priority) >= rank(relayMinPriority)) {
+        recordReplies(stateDir, item, plan.now, { cfg, checked });
+      }
+    }
+  }
+  let updatedInbox: Inbox | undefined;
   if (!dryRun && (decision.triaged || dropped.length > 0)) {
     const path = inboxPath(root);
     const newsSet = new Set(decision.news);
-    writeInbox(
-      path,
-      recordInbox(readInbox(path), {
-        now: plan.now,
-        items: decision.items,
-        fresh: decision.triaged ? fresh : [],
-        dropped,
-        notifiedItems: triageDelivered ? new Set(decision.carried) : new Set(),
-        repeatItems: new Set(decision.items.filter((i) => !newsSet.has(i))),
-        runs: decision.runs,
-        minPriority: plan.minPriority,
-        researchBriefs: briefs,
-      }),
-    );
+    updatedInbox = recordInbox(readInbox(path), {
+      now: plan.now,
+      items: decision.items,
+      fresh: decision.triaged ? fresh : [],
+      dropped,
+      notifiedItems: triageDelivered ? new Set(decision.carried) : new Set(),
+      repeatItems: new Set(decision.items.filter((i) => !newsSet.has(i))),
+      runs: decision.runs,
+      minPriority: plan.minPriority,
+      researchBriefs: briefs,
+    });
+    writeInbox(path, updatedInbox);
+  }
+  if (
+    !dryRun &&
+    relayExportActive &&
+    (decision.triaged || dropped.length > 0 || Object.keys(ledger).length > 0)
+  ) {
+    writeRelayExport(root, {
+      host: relayHost(cfg.relay),
+      now: plan.now,
+      minPriority: relayMinPriority,
+      inbox: updatedInbox ?? readInbox(inboxPath(root)),
+      ledger,
+    });
   }
   if (!dryRun && !plan.afterHours && JSON.stringify(httpCache) !== httpCacheBefore)
     writeState(httpCachePath, httpCache);
@@ -1011,6 +1082,9 @@ export async function runMain(opts: {
   root?: string;
   now?: number;
   collectors?: readonly Collector[];
+  notifyFn?: typeof notify;
+  pushFn?: typeof pushRelaySnapshot;
+  env?: Record<string, string | undefined>;
 }): Promise<number> {
   const { dryRun, json = false } = opts;
   const root = opts.root ?? resolve(import.meta.dir, "..");
@@ -1021,7 +1095,12 @@ export async function runMain(opts: {
   const origLog = console.log;
   if (json) console.log = console.error;
   try {
-    log.exit = await run(root, dryRun, log, servers, now, jsonOut, opts.collectors);
+    log.exit = await run(root, dryRun, log, servers, now, jsonOut, {
+      ...(opts.collectors ? { collectorsOverride: opts.collectors } : {}),
+      ...(opts.notifyFn ? { notifyFn: opts.notifyFn } : {}),
+      ...(opts.pushFn ? { pushFn: opts.pushFn } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+    });
     return log.exit;
   } catch (e) {
     log.exit = 1;
@@ -1061,12 +1140,18 @@ async function run(
   servers: Map<string, SlackServer>,
   now = Date.now(),
   jsonOut?: { value?: TriageJson },
-  collectorsOverride?: readonly Collector[],
+  hooks?: {
+    collectorsOverride?: readonly Collector[];
+    notifyFn?: typeof notify;
+    pushFn?: typeof pushRelaySnapshot;
+    env?: Record<string, string | undefined>;
+  },
 ): Promise<number> {
   const cfg: Config = loadConfig(root);
   if (sourceIds(cfg).length === 0)
     throw new Error("no sources configured; add one to triage.local.yaml");
 
+  const runEnv = hooks?.env ?? process.env;
   const stateDir = join(root, ".state");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const failures: string[] = [];
@@ -1082,6 +1167,13 @@ async function run(
       return NOOP;
     }
   }
+
+  // Upstream agent consumer lease and relay mode.
+  const lease = readLease(root, now, { cleanup: !dryRun });
+  log.relay_mode = relayMode(cfg.relay, lease);
+  log.relay_pushed = false;
+  log.suppressed_by_relay = false;
+  if (lease) console.log(formatLease(lease, now));
 
   // Phase 1: Plan / Window
   const lastWorkPath = join(stateDir, "last-work-run");
@@ -1120,7 +1212,7 @@ async function run(
     cfg,
     plan,
     ctx,
-    collectors: collectorsOverride ?? buildCollectors(cfg, servers, mailRead),
+    collectors: hooks?.collectorsOverride ?? buildCollectors(cfg, servers, mailRead),
     prevSourceFailures,
   });
   failures.push(...collected.hardFailures);
@@ -1165,7 +1257,12 @@ async function run(
   // Phase 3: Evaluate (triage + verify/research, then follow-up evidence & recheck)
   const notifiedPath = join(stateDir, "notified.json");
   const sent = readState<Notified>(notifiedPath);
-  const triaged = await evaluateTriage({
+  const deterministicOnly = Boolean(
+    cfg.relay?.enabled &&
+    cfg.relay.triage_mode === "deterministic_only" &&
+    (lease || cfg.relay.url),
+  );
+  let triaged = await evaluateTriage({
     root,
     cfg,
     servers,
@@ -1173,6 +1270,7 @@ async function run(
     afterHours: plan.afterHours,
     sent,
     now: plan.now,
+    deterministicOnly,
   });
   failures.push(...triaged.failures);
   if (triaged.research.length) log.research = triaged.research;
@@ -1198,19 +1296,85 @@ async function run(
   failures.push(...followups.failures);
 
   // Phase 4: Decide Delivery
-  const decision = decideDelivery({
-    cfg,
-    result: triaged.result,
-    fresh,
-    sent,
-    afterHours: plan.afterHours,
-    minPriority: plan.minPriority,
-    now: plan.now,
-    reminders: followups.reminders,
-    listed: followups.listed,
-    still: followups.still,
-    loudTriggers: triggerOutcome.loud,
-  });
+  const makeDecision = (result: Triage | undefined) =>
+    decideDelivery({
+      cfg,
+      result,
+      fresh,
+      sent,
+      afterHours: plan.afterHours,
+      minPriority: plan.minPriority,
+      now: plan.now,
+      reminders: followups.reminders,
+      listed: followups.listed,
+      still: followups.still,
+      loudTriggers: triggerOutcome.loud,
+    });
+  let decision = makeDecision(triaged.result);
+
+  // Optional direct LAN push to upstream personal agent (fails open to local Tell on error/timeout).
+  let relayPushed = false;
+  const relayMinPriority = cfg.relay?.min_priority ?? "low";
+  const hasRelayItems = decision.items.some((i) => rank(i.priority) >= rank(relayMinPriority));
+  const shouldPush =
+    Boolean(cfg.relay?.enabled && cfg.relay.url) &&
+    (decision.plans.length > 0 || hasRelayItems || followups.still.length > 0);
+  if (shouldPush) {
+    if (dryRun) {
+      console.log(`\nwould push relay snapshot to ${safeRelayUrl(cfg.relay!.url!)}`);
+    } else {
+      const payload = buildRelaySnapshot({
+        relay: cfg.relay,
+        now: plan.now,
+        ...(plan.afterHours ? { afterHours: plan.afterHours } : {}),
+        priority: decision.priority,
+        title: decision.triaged?.title ?? "",
+        summary: decision.triaged?.summary ?? "",
+        items: decision.items,
+        newsSet: new Set(decision.news),
+        minPriority: relayMinPriority,
+        listed: followups.listed,
+        still: followups.still,
+        ledger: followups.ledger,
+      });
+      const pushFn = hooks?.pushFn ?? pushRelaySnapshot;
+      const pushRes = await pushFn(cfg.relay!, payload, runEnv);
+      if (pushRes.ok) {
+        relayPushed = true;
+        log.relay_pushed = true;
+        console.log(`\nrelay: pushed snapshot (HTTP ${pushRes.status})`);
+      } else {
+        console.warn(`\n${pushRes.error}; falling back to local delivery`);
+        log.warnings = [...(log.warnings ?? []), pushRes.error];
+        // If we skipped the local LLM only because push mode was configured (and no lease is
+        // active), fall back to full local LLM triage before local Tell delivery.
+        if (triaged.usedDeterministicRelayFallback && !lease) {
+          const fallback = await evaluateTriage({
+            root,
+            cfg,
+            servers,
+            fresh,
+            afterHours: plan.afterHours,
+            sent,
+            now: plan.now,
+            deterministicOnly: false,
+          });
+          failures.push(...fallback.failures);
+          if (fallback.research.length)
+            log.research = [...(log.research ?? []), ...fallback.research];
+          if (!fallback.result) {
+            for (const f of failures) console.error(f);
+            console.error("triage failed; signals stay unhandled for the next run");
+            if (jsonOut) jsonOut.value = buildTriageJson({ failures });
+            return 1;
+          }
+          triaged = fallback;
+          decision = makeDecision(triaged.result);
+        }
+      }
+    }
+  }
+
   if (decision.triaged) {
     log.priority = decision.priority;
     log.items = decision.logItems;
@@ -1248,6 +1412,9 @@ async function run(
     servers,
     failures,
     log,
+    ...(lease ? { lease } : {}),
+    relayPushed,
+    ...(hooks?.notifyFn ? { notifyFn: hooks.notifyFn } : {}),
   });
   if (jsonOut) jsonOut.value = buildTriageJson({ decision, still: followups.still, failures });
   return code;

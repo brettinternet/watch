@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
-import { type Config, type Priority, rank } from "./config";
+import { type Config, type Priority, rank, type Relay } from "./config";
 import { clip } from "./llm";
+import { stripRelayEnv } from "./relay";
 
 const HOST = hostname().split(".")[0];
 
@@ -201,8 +202,15 @@ export function tellArgv(
  * Tell exit 0 is accepted and 5 is uncertain (it may have arrived), so neither is resent.
  * Anything else leaves the signals unhandled for the next run.
  */
-export async function notify(argv: string[]): Promise<{ delivered: boolean; detail: string }> {
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+export async function notify(
+  argv: string[],
+  opts?: { relay?: Relay },
+): Promise<{ delivered: boolean; detail: string }> {
+  const proc = Bun.spawn(argv, {
+    env: stripRelayEnv(process.env, opts?.relay),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

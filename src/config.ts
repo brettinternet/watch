@@ -425,6 +425,27 @@ const Research = z
   });
 export type Research = z.infer<typeof Research>;
 
+const EnvVarName = z
+  .string()
+  .regex(/^[A-Z_][A-Z0-9_]*$/, "use an environment variable name like WATCH_RELAY_TOKEN");
+
+const Relay = z
+  .object({
+    enabled: z.boolean().default(false),
+    url: z
+      .url()
+      .refine((u) => /^https?:\/\//i.test(u), "relay.url must use http:// or https://")
+      .optional(),
+    token_env: EnvVarName.default("WATCH_RELAY_TOKEN"),
+    host: z.string().min(1).optional(),
+    timeout: Duration.prefault("8s"),
+    passthrough_priority: Priority.default("emergency"),
+    min_priority: Priority.default("low"),
+    triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
+  })
+  .strict();
+export type Relay = z.infer<typeof Relay>;
+
 export const Config = z
   .object({
     version: z.literal(1),
@@ -533,6 +554,8 @@ export const Config = z
       })
       .strict()
       .prefault({}),
+    // Optional upstream agent relay config (LAN push & suppression defaults; secrets stay in env).
+    relay: Relay.optional(),
   })
   .strict();
 export type Config = z.infer<typeof Config>;

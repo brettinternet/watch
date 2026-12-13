@@ -52,6 +52,10 @@ tasks:
     desc: Clear an active local pause
     cmd: mise exec bun -- bun src/pause.ts --resume {{.CLI_ARGS}}
 
+  relay:lease:
+    desc: Manage upstream agent consumer lease (`-- renew --ttl 15m --passthrough emergency [--consumer agent] | status | clear`)
+    cmd: mise exec bun -- bun src/lease.ts {{.CLI_ARGS}}
+
   mcp:
     desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
     silent: true
