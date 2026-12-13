@@ -546,6 +546,56 @@ const RelayActions = z
   });
 export type RelayActions = z.infer<typeof RelayActions>;
 
+export const EGRESS_MODES = ["allow", "scrub_local", "metadata_only", "block"] as const;
+export const EgressMode = z.enum(EGRESS_MODES);
+export type EgressMode = z.infer<typeof EgressMode>;
+
+const RelayEgressCustomPattern = z.union([
+  Regex.transform((pattern) => ({ pattern, placeholder: "[REDACTED_CUSTOM]" })),
+  z
+    .object({
+      name: z.string().min(1).optional(),
+      pattern: Regex,
+      placeholder: z.string().min(1).optional(),
+    })
+    .strict()
+    .transform((p) => ({
+      pattern: p.pattern,
+      placeholder:
+        p.placeholder ??
+        (p.name
+          ? `[REDACTED_${p.name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}]`
+          : "[REDACTED_CUSTOM]"),
+    })),
+]);
+export type RelayEgressCustomPattern = z.infer<typeof RelayEgressCustomPattern>;
+
+/**
+ * Ordered first-match egress rule. Every specified matcher field (`sources`, `channels`,
+ * `mcp_tools`) must match for the rule to apply.
+ */
+const RelayEgressRule = z
+  .object({
+    sources: z.array(z.string().min(1)).min(1).optional(),
+    channels: Channels.optional(),
+    mcp_tools: z.array(z.string().min(1)).min(1).optional(),
+    mode: EgressMode,
+  })
+  .strict()
+  .refine((r) => r.sources !== undefined || r.channels !== undefined || r.mcp_tools !== undefined, {
+    message: "set at least one matcher (sources, channels, or mcp_tools) in egress rule",
+  });
+export type RelayEgressRule = z.infer<typeof RelayEgressRule>;
+
+const RelayEgress = z
+  .object({
+    default_mode: EgressMode.default("allow"),
+    rules: z.array(RelayEgressRule).default([]),
+    custom_patterns: z.array(RelayEgressCustomPattern).default([]),
+  })
+  .strict();
+export type RelayEgress = z.infer<typeof RelayEgress>;
+
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
@@ -561,6 +611,7 @@ const Relay = z
     triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
     mcp: RelayMcp.optional(),
     actions: RelayActions.optional(),
+    egress: RelayEgress.optional(),
   })
   .strict()
   .superRefine((relay, ctx) => {

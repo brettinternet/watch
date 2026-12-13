@@ -13,7 +13,23 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { channelIds } from "./actions";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
-import { loadConfig, Priority, sourceIds } from "./config";
+import { type EgressMode, loadConfig, Priority, type RelayEgress, sourceIds } from "./config";
+import {
+  applyEgressToInboxItem,
+  applyEgressToLoop,
+  applyEgressToSkippedSignal,
+  egressBlockedError,
+  hasActiveEgress,
+  loopEgressMode,
+  mergeRedactions,
+  type RedactionCounts,
+  resolveEgressMode,
+  resolveExplicitMcpToolMode,
+  resolveSlackSearchMode,
+  scrubToolResult,
+  strictestMode,
+  totalRedactions,
+} from "./egress";
 import {
   dismissFollowup,
   type FollowupEntry,
@@ -31,6 +47,7 @@ import {
   connectServer,
   directWebApiAllowed,
   hasSlackTokens,
+  readChannels,
   serverEnv,
 } from "./sources/slack";
 import { DEFAULT_STATS_DAYS, parseRunLogs, type RunLog, summarizeRuns } from "./stats";
@@ -52,10 +69,16 @@ export type ToolResult = {
   isError?: true;
 };
 
+export type ToolAuditMeta = {
+  egressMode?: EgressMode;
+  redactions?: number;
+};
+
 export type ToolPostProcessor = (
   tool: string,
   result: ToolResult,
   durationMs: number,
+  meta?: ToolAuditMeta,
 ) => ToolResult;
 
 export type WatchMcpContext = {
@@ -67,6 +90,7 @@ export type WatchMcpContext = {
   now: () => number;
   connectSlack: SlackConnector;
   fetchAgenda: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  egress?: RelayEgress;
   afterTool?: ToolPostProcessor;
   onClose?: (fn: () => Promise<void>) => void;
 };
@@ -85,30 +109,46 @@ function fail(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-function run(ctx: WatchMcpContext, tool: string, fn: () => ToolResult): ToolResult {
+function run(
+  ctx: WatchMcpContext,
+  tool: string,
+  fn: (meta: ToolAuditMeta) => ToolResult,
+): ToolResult {
   const start = Date.now();
+  const meta: ToolAuditMeta = {};
   let result: ToolResult;
-  try {
-    result = fn();
-  } catch (e) {
-    result = fail(message(e));
+  if (resolveExplicitMcpToolMode(ctx.egress, tool) === "block") {
+    meta.egressMode = "block";
+    result = fail(egressBlockedError(`tool "${tool}" is blocked by host egress policy`));
+  } else {
+    try {
+      result = fn(meta);
+    } catch (e) {
+      result = fail(message(e));
+    }
   }
-  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start) : result;
+  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start, meta) : result;
 }
 
 async function runAsync(
   ctx: WatchMcpContext,
   tool: string,
-  fn: () => Promise<ToolResult>,
+  fn: (meta: ToolAuditMeta) => Promise<ToolResult>,
 ): Promise<ToolResult> {
   const start = Date.now();
+  const meta: ToolAuditMeta = {};
   let result: ToolResult;
-  try {
-    result = await fn();
-  } catch (e) {
-    result = fail(message(e));
+  if (resolveExplicitMcpToolMode(ctx.egress, tool) === "block") {
+    meta.egressMode = "block";
+    result = fail(egressBlockedError(`tool "${tool}" is blocked by host egress policy`));
+  } else {
+    try {
+      result = await fn(meta);
+    } catch (e) {
+      result = fail(message(e));
+    }
   }
-  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start) : result;
+  return ctx.afterTool ? ctx.afterTool(tool, result, Date.now() - start, meta) : result;
 }
 
 /** Builds a strictly read-only `slack-mcp-server` environment for one workspace. */
@@ -184,7 +224,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      run(ctx, "inbox_recent", () => {
+      run(ctx, "inbox_recent", (meta) => {
         const inbox = readInbox(inboxPath(ctx.primary));
         const result = queryInbox(inbox, {
           days: args.days ?? DEFAULT_INBOX_DAYS,
@@ -197,7 +237,24 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
           ...(args.include_skipped !== undefined ? { includeSkipped: args.include_skipped } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
         });
-        return ok(result);
+        if (!ctx.egress) return ok(result);
+        const redactions: RedactionCounts = {};
+        const items = [];
+        for (const item of result.items) {
+          const applied = applyEgressToInboxItem(item, ctx.egress);
+          mergeRedactions(redactions, applied.redactions);
+          if (applied.item) items.push(applied.item);
+        }
+        const skipped = [];
+        for (const entry of result.skipped) {
+          const applied = applyEgressToSkippedSignal(entry, ctx.egress);
+          mergeRedactions(redactions, applied.redactions);
+          if (applied.entry) skipped.push(applied.entry);
+        }
+        meta.egressMode = ctx.egress.default_mode;
+        const count = totalRedactions(redactions);
+        if (count > 0) meta.redactions = count;
+        return ok({ ...result, items, skipped });
       }),
   );
 
@@ -211,11 +268,19 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     ({ key }) =>
-      run(ctx, "inbox_get", () => {
+      run(ctx, "inbox_get", (meta) => {
         const inbox = readInbox(inboxPath(ctx.primary));
         const item = inbox.items.find((i) => i.key === key);
         if (!item) return fail(`no inbox item found for key: ${key}`);
-        return ok(item);
+        if (!ctx.egress) return ok(item);
+        const applied = applyEgressToInboxItem(item, ctx.egress);
+        meta.egressMode = applied.mode;
+        if (applied.mode === "block" || !applied.item) {
+          return fail(egressBlockedError(`inbox item "${key}" is blocked by host egress policy`));
+        }
+        const count = totalRedactions(applied.redactions);
+        if (count > 0) meta.redactions = count;
+        return ok(applied.item);
       }),
   );
 
@@ -242,7 +307,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      run(ctx, "followups_list", () => {
+      run(ctx, "followups_list", (meta) => {
         const statusFilter = args.status ?? "open";
         const ledger = readState<Followups>(ledgerPath(ctx.primary));
         const entries: FollowupEntry[] = Object.entries(ledger)
@@ -258,7 +323,19 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
             return true;
           })
           .sort((a, b) => a.next.localeCompare(b.next));
-        return ok({ count: entries.length, followups: entries });
+        if (!ctx.egress) return ok({ count: entries.length, followups: entries });
+        const redactions: RedactionCounts = {};
+        const filtered: FollowupEntry[] = [];
+        for (const entry of entries) {
+          const { id, ...loop } = entry;
+          const applied = applyEgressToLoop(loop, ctx.egress);
+          mergeRedactions(redactions, applied.redactions);
+          if (applied.loop) filtered.push({ id, ...applied.loop });
+        }
+        meta.egressMode = ctx.egress.default_mode;
+        const count = totalRedactions(redactions);
+        if (count > 0) meta.redactions = count;
+        return ok({ count: filtered.length, followups: filtered });
       }),
   );
 
@@ -272,10 +349,31 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       ({ id }) =>
-        run(ctx, "followups_dismiss", () => {
+        run(ctx, "followups_dismiss", (meta) => {
+          if (ctx.egress) {
+            const ledger = readState<Followups>(ledgerPath(ctx.primary));
+            const openMatches = Object.entries(ledger).filter(
+              ([loopId, loop]) => !loop.closed && loopId.startsWith(id),
+            );
+            if (openMatches.length === 1) {
+              const mode = loopEgressMode(ctx.egress, openMatches[0]![1]);
+              if (mode === "block") {
+                meta.egressMode = "block";
+                return fail(
+                  egressBlockedError(`follow-up "${id}" is blocked by host egress policy`),
+                );
+              }
+            }
+          }
           const result = dismissFollowup(ledgerPath(ctx.primary), id, ctx.now());
           if ("error" in result) return fail(result.error);
-          return ok(result.entry);
+          if (!ctx.egress) return ok(result.entry);
+          const { id: entryId, ...loop } = result.entry;
+          const applied = applyEgressToLoop(loop, ctx.egress);
+          meta.egressMode = applied.mode;
+          const count = totalRedactions(applied.redactions);
+          if (count > 0) meta.redactions = count;
+          return ok({ id: entryId, ...(applied.loop ?? loop) });
         }),
     );
 
@@ -290,10 +388,31 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       ({ id, for: duration }) =>
-        run(ctx, "followups_snooze", () => {
+        run(ctx, "followups_snooze", (meta) => {
+          if (ctx.egress) {
+            const ledger = readState<Followups>(ledgerPath(ctx.primary));
+            const openMatches = Object.entries(ledger).filter(
+              ([loopId, loop]) => !loop.closed && loopId.startsWith(id),
+            );
+            if (openMatches.length === 1) {
+              const mode = loopEgressMode(ctx.egress, openMatches[0]![1]);
+              if (mode === "block") {
+                meta.egressMode = "block";
+                return fail(
+                  egressBlockedError(`follow-up "${id}" is blocked by host egress policy`),
+                );
+              }
+            }
+          }
           const result = snoozeFollowup(ledgerPath(ctx.primary), id, duration, ctx.now());
           if ("error" in result) return fail(result.error);
-          return ok(result.entry);
+          if (!ctx.egress) return ok(result.entry);
+          const { id: entryId, ...loop } = result.entry;
+          const applied = applyEgressToLoop(loop, ctx.egress);
+          meta.egressMode = applied.mode;
+          const count = totalRedactions(applied.redactions);
+          if (count > 0) meta.redactions = count;
+          return ok({ id: entryId, ...(applied.loop ?? loop) });
         }),
     );
   }
@@ -307,9 +426,14 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     ({ days }) =>
-      run(ctx, "stats_summary", () => {
+      run(ctx, "stats_summary", (meta) => {
         const logs = readRuns(ctx.stateDir);
-        return ok(summarizeRuns(logs, { days: days ?? DEFAULT_STATS_DAYS, now: ctx.now() }));
+        const res = ok(summarizeRuns(logs, { days: days ?? DEFAULT_STATS_DAYS, now: ctx.now() }));
+        if (!ctx.egress || !hasActiveEgress(ctx.egress)) return res;
+        const scrubbed = scrubToolResult(res, ctx.egress);
+        meta.egressMode = ctx.egress.default_mode;
+        if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+        return scrubbed.result;
       }),
   );
 
@@ -321,13 +445,13 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       inputSchema: {},
     },
     () =>
-      run(ctx, "owners_info", () => {
+      run(ctx, "owners_info", (meta) => {
         const owners = readState<Partial<Owners>>(join(ctx.stateDir, "owners.json"));
         const cfg = loadConfig(ctx.primary);
         const repos = [
           ...new Set(Object.values(cfg.sources.github).flatMap((g) => g.repos)),
         ].sort();
-        return ok({
+        const res = ok({
           login: owners.login ?? null,
           teams: owners.teams ?? [],
           owned: owners.owned ?? {},
@@ -335,6 +459,11 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
           sources: sourceIds(cfg),
           repos,
         });
+        if (!ctx.egress || !hasActiveEgress(ctx.egress)) return res;
+        const scrubbed = scrubToolResult(res, ctx.egress);
+        meta.egressMode = ctx.egress.default_mode;
+        if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+        return scrubbed.result;
       }),
   );
 
@@ -346,9 +475,17 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       inputSchema: {},
     },
     () =>
-      run(ctx, "status", () => {
+      run(ctx, "status", (meta) => {
         const logs = readRuns(ctx.stateDir);
-        const lastRun = logs.at(-1) ?? null;
+        const rawLastRun = logs.at(-1) ?? null;
+        const lastRun =
+          rawLastRun && ctx.egress && hasActiveEgress(ctx.egress)
+            ? {
+                ...rawLastRun,
+                ...(rawLastRun.items ? { items: undefined } : {}),
+                ...(rawLastRun.followups ? { followups: undefined } : {}),
+              }
+            : rawLastRun;
         const ledger = readState<Followups>(ledgerPath(ctx.primary));
         const openFollowups = Object.values(ledger).filter((l) => !l.closed).length;
         const collected = readState<Collected>(join(ctx.stateDir, "collected.json"));
@@ -356,13 +493,18 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
           join(ctx.stateDir, "source-failures.json"),
         );
         const pause = readPause(ctx.primary, ctx.now(), { cleanup: false }) ?? null;
-        return ok({
+        const res = ok({
           lastRun,
           openFollowups,
           collected,
           sourceFailures,
           pause,
         });
+        if (!ctx.egress || !hasActiveEgress(ctx.egress)) return res;
+        const scrubbed = scrubToolResult(res, ctx.egress);
+        meta.egressMode = ctx.egress.default_mode;
+        if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+        return scrubbed.result;
       }),
   );
 }
@@ -380,6 +522,23 @@ function resolveChannelId(stateDir: string, source: string, channel: string): st
   if (direct) return direct;
   const alt = channel.startsWith("#") ? channel.slice(1) : `#${channel}`;
   return lookup(alt);
+}
+
+/**
+ * Resolves a Slack channel ID back to its human name from the local channel cache for egress rule
+ * matching. Returns `{ name, resolved }` so callers can fail closed on uncached raw channel IDs
+ * when channel-scoped block/metadata_only rules exist.
+ */
+function resolveChannelName(
+  stateDir: string,
+  source: string,
+  channelOrId: string,
+): { name: string; uncachedId: boolean } {
+  const channels = readChannels(join(stateDir, "slack", source));
+  const byId = channels.find((c) => c.id === channelOrId);
+  if (byId) return { name: byId.name, uncachedId: false };
+  const looksLikeId = /^[CDG][A-Z0-9_]{4,}$/.test(channelOrId);
+  return { name: channelOrId, uncachedId: looksLikeId };
 }
 
 function findSlackSignalRef(primary: string, signalKey: string): SlackRef | undefined {
@@ -504,6 +663,18 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
   const callSlack = async (source: string, tool: string, args: Record<string, unknown>) =>
     textResult(await callText(await getClient(source), tool, args));
 
+  const applySlackOutputEgress = (
+    mode: EgressMode,
+    result: ToolResult,
+    meta: ToolAuditMeta,
+  ): ToolResult => {
+    if (ctx.egress) meta.egressMode = mode;
+    if (!ctx.egress || mode === "allow") return result;
+    const scrubbed = scrubToolResult(result, ctx.egress);
+    if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+    return scrubbed.result;
+  };
+
   server.registerTool(
     "slack_thread",
     {
@@ -529,7 +700,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_thread", async () => {
+      runAsync(ctx, "slack_thread", async (meta) => {
         const hasLookup = args.item_key !== undefined || args.signal_key !== undefined;
         const hasExplicit = args.channel_id !== undefined || args.thread_ts !== undefined;
         if (hasLookup && hasExplicit) {
@@ -537,6 +708,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
         }
         let source: string;
         let channelId: string;
+        let channelInfo: { name: string; uncachedId: boolean };
         let threadTs: string;
         if (hasLookup) {
           const ref =
@@ -547,6 +719,7 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
             throw new Error(`no Slack signal found for signal_key: ${args.signal_key}`);
           }
           source = resolveSource(ref.source);
+          channelInfo = resolveChannelName(ctx.stateDir, source, ref.channel);
           const resolved = resolveChannelId(ctx.stateDir, source, ref.channel);
           if (!resolved) {
             throw new Error(
@@ -560,15 +733,33 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
             throw new Error("pass either item_key/signal_key or both channel_id and thread_ts");
           }
           source = resolveSource(args.source);
+          channelInfo = resolveChannelName(ctx.stateDir, source, args.channel_id);
           channelId = resolveChannelId(ctx.stateDir, source, args.channel_id) ?? args.channel_id;
           threadTs = args.thread_ts;
         }
-        return callSlack(source, "conversations_replies", {
+        const mode = channelInfo.uncachedId
+          ? resolveSlackSearchMode(ctx.egress, source)
+          : resolveEgressMode(ctx.egress, {
+              kind: "slack",
+              source,
+              channel: channelInfo.name,
+              mcpTool: "slack_thread",
+            });
+        if (mode === "block" || mode === "metadata_only") {
+          meta.egressMode = mode;
+          return fail(
+            egressBlockedError(
+              `slack_thread targeting slack/${source} ${channelInfo.name} is refused under "${mode}" egress policy`,
+            ),
+          );
+        }
+        const res = await callSlack(source, "conversations_replies", {
           channel_id: channelId,
           thread_ts: threadTs,
           limit: String(args.limit ?? 100),
           ...(args.cursor ? { cursor: args.cursor } : {}),
         });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -584,15 +775,33 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_history", async () => {
+      runAsync(ctx, "slack_history", async (meta) => {
         const source = resolveSource(args.source);
+        const channelInfo = resolveChannelName(ctx.stateDir, source, args.channel_id);
+        const mode = channelInfo.uncachedId
+          ? resolveSlackSearchMode(ctx.egress, source)
+          : resolveEgressMode(ctx.egress, {
+              kind: "slack",
+              source,
+              channel: channelInfo.name,
+              mcpTool: "slack_history",
+            });
+        if (mode === "block" || mode === "metadata_only") {
+          meta.egressMode = mode;
+          return fail(
+            egressBlockedError(
+              `slack_history targeting slack/${source} ${channelInfo.name} is refused under "${mode}" egress policy`,
+            ),
+          );
+        }
         const channelId =
           resolveChannelId(ctx.stateDir, source, args.channel_id) ?? args.channel_id;
-        return callSlack(source, "conversations_history", {
+        const res = await callSlack(source, "conversations_history", {
           channel_id: channelId,
           ...(args.limit !== undefined ? { limit: String(args.limit) } : {}),
           ...(args.cursor ? { cursor: args.cursor } : {}),
         });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -622,15 +831,35 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_search", async () => {
+      runAsync(ctx, "slack_search", async (meta) => {
         const source = resolveSource(args.source);
-        return callSlack(source, "conversations_search_messages", {
+        const channelInfo = args.filter_in_channel
+          ? resolveChannelName(ctx.stateDir, source, args.filter_in_channel)
+          : undefined;
+        const mode = resolveSlackSearchMode(
+          ctx.egress,
+          source,
+          channelInfo && !channelInfo.uncachedId ? channelInfo.name : undefined,
+        );
+        if (mode === "block" || mode === "metadata_only") {
+          meta.egressMode = mode;
+          const scope = channelInfo
+            ? `slack/${source} ${channelInfo.name}`
+            : `slack/${source} (pass filter_in_channel for an allowed channel)`;
+          return fail(
+            egressBlockedError(
+              `slack_search targeting ${scope} is refused under "${mode}" egress policy`,
+            ),
+          );
+        }
+        const res = await callSlack(source, "conversations_search_messages", {
           search_query: args.search_query,
           ...(args.filter_in_channel ? { filter_in_channel: args.filter_in_channel } : {}),
           ...(args.filter_users_from ? { filter_users_from: args.filter_users_from } : {}),
           ...(args.filter_date_after ? { filter_date_after: args.filter_date_after } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
         });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -648,11 +877,25 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_unreads", async () => {
+      runAsync(ctx, "slack_unreads", async (meta) => {
         const source = resolveSource(args.source);
-        return callSlack(source, "conversations_unreads", {
+        const mode = resolveEgressMode(ctx.egress, {
+          kind: "slack",
+          source,
+          mcpTool: "slack_unreads",
+        });
+        if (mode === "block" || mode === "metadata_only") {
+          meta.egressMode = mode;
+          return fail(
+            egressBlockedError(
+              `slack_unreads targeting slack/${source} is refused under "${mode}" egress policy`,
+            ),
+          );
+        }
+        const res = await callSlack(source, "conversations_unreads", {
           ...(args.channel_types ? { channel_types: args.channel_types } : {}),
         });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -674,13 +917,27 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_channels", async () => {
+      runAsync(ctx, "slack_channels", async (meta) => {
         const source = resolveSource(args.source);
-        return callSlack(source, "channels_list", {
+        const mode = resolveEgressMode(ctx.egress, {
+          kind: "slack",
+          source,
+          mcpTool: "slack_channels",
+        });
+        if (mode === "block") {
+          meta.egressMode = mode;
+          return fail(
+            egressBlockedError(
+              `slack_channels targeting slack/${source} is blocked by egress policy`,
+            ),
+          );
+        }
+        const res = await callSlack(source, "channels_list", {
           channel_types: args.channel_types ?? "public_channel,private_channel",
           ...(args.cursor ? { cursor: args.cursor } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
         });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -694,9 +951,21 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
       },
     },
     (args) =>
-      runAsync(ctx, "slack_users", async () => {
+      runAsync(ctx, "slack_users", async (meta) => {
         const source = resolveSource(args.source);
-        return callSlack(source, "users_search", { query: args.query });
+        const mode = resolveEgressMode(ctx.egress, {
+          kind: "slack",
+          source,
+          mcpTool: "slack_users",
+        });
+        if (mode === "block") {
+          meta.egressMode = mode;
+          return fail(
+            egressBlockedError(`slack_users targeting slack/${source} is blocked by egress policy`),
+          );
+        }
+        const res = await callSlack(source, "users_search", { query: args.query });
+        return applySlackOutputEgress(mode, res, meta);
       }),
   );
 
@@ -723,7 +992,26 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
         },
       },
       (args) =>
-        runAsync(ctx, "calendar_agenda", async () => {
+        runAsync(ctx, "calendar_agenda", async (meta) => {
+          const targets = args.source ? [args.source] : agendaSources;
+          const mode = ctx.egress
+            ? strictestMode(
+                targets.map((s) =>
+                  resolveEgressMode(ctx.egress, {
+                    kind: "slack",
+                    source: s,
+                    mcpTool: "calendar_agenda",
+                  }),
+                ),
+                ctx.egress.default_mode,
+              )
+            : "allow";
+          if (mode === "block" || mode === "metadata_only") {
+            meta.egressMode = mode;
+            return fail(
+              egressBlockedError(`calendar_agenda is refused under "${mode}" egress policy`),
+            );
+          }
           const result = await ctx.fetchAgenda({
             root: ctx.primary,
             date: args.date,
@@ -731,12 +1019,13 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
             now: new Date(ctx.now()),
             env: ctx.env,
           });
-          return ok({
+          const res = ok({
             date: result.date,
             sources: result.sources,
             count: result.meetings.length,
             meetings: result.meetings,
           });
+          return applySlackOutputEgress(mode, res, meta);
         }),
     );
   }

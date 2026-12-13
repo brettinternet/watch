@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { type Config, Priority, rank, type Relay, sourceEntries } from "./config";
+import { DEIDENTIFICATION_PROMPT, hasScrubLocal } from "./egress";
 import type { Notified } from "./items";
 import { aboutMe } from "./owners";
 import { stripRelayEnv } from "./relay";
@@ -204,6 +205,7 @@ export function buildPrompt(
         ]
       : []),
     // Trusted instructions come last, so nothing in the data has the final word.
+    ...(hasScrubLocal(cfg.relay?.egress) ? [DEIDENTIFICATION_PROMPT] : []),
     `## Output\n\nRespond with only a JSON object matching this JSON Schema:\n\n${JSON.stringify(jsonSchema)}`,
   ].join("\n\n");
 }

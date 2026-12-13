@@ -21,7 +21,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
-import { isBlockedRelayEnv, loadConfig, type Relay, type RelayMcpProxy } from "./config";
+import {
+  type EgressMode,
+  isBlockedRelayEnv,
+  loadConfig,
+  type Relay,
+  type RelayMcpProxy,
+} from "./config";
+import { egressBlockedError, resolveEgressMode, scrubText, scrubToolResult } from "./egress";
 import { redactSecret, relayTokenEnvName } from "./relay";
 import { type RelayActionAuditMeta, registerRelayActionTools } from "./relay-actions";
 import type { gh } from "./sources/github";
@@ -67,6 +74,8 @@ export type McpAuditEntry = {
   draft_id?: string;
   kind?: string;
   source?: string;
+  egress_mode?: EgressMode;
+  redactions?: number;
   error?: string;
 };
 
@@ -342,6 +351,8 @@ export function createRelayServer(opts: {
       ...(meta?.draft_id ? { draft_id: meta.draft_id } : {}),
       ...(meta?.kind ? { kind: meta.kind } : {}),
       ...(meta?.source ? { source: meta.source } : {}),
+      ...(meta?.egress_mode ? { egress_mode: meta.egress_mode } : {}),
+      ...(meta?.redactions ? { redactions: meta.redactions } : {}),
       ...(error ? { error: redactSecrets(error, secrets).slice(0, 200) } : {}),
     };
     try {
@@ -357,6 +368,7 @@ export function createRelayServer(opts: {
 
   const closeHandlers: Array<() => Promise<void>> = [];
   let closed = false;
+  const egress = cfg.relay?.egress;
 
   const ctx: WatchMcpContext = {
     primary: opts.primary,
@@ -367,7 +379,8 @@ export function createRelayServer(opts: {
     now,
     connectSlack: opts.connectSlack ?? connectServer,
     fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
-    afterTool: (tool, result, durationMs): ToolResult => {
+    ...(egress ? { egress } : {}),
+    afterTool: (tool, result, durationMs, meta): ToolResult => {
       const bounded = boundToolResult(result, maxOutputBytes);
       const isErr = Boolean(bounded.isError);
       recordAudit(
@@ -376,6 +389,12 @@ export function createRelayServer(opts: {
         !isErr,
         durationMs,
         isErr ? summarizeError(bounded, secrets) : undefined,
+        meta
+          ? {
+              ...(meta.egressMode ? { egress_mode: meta.egressMode } : {}),
+              ...(meta.redactions ? { redactions: meta.redactions } : {}),
+            }
+          : undefined,
       );
       return bounded;
     },
@@ -463,6 +482,16 @@ export function createRelayServer(opts: {
             recordAudit(proxyName, toolName, false, Date.now() - start, err);
             return { content: [{ type: "text" as const, text: err }], isError: true };
           }
+          const mode = resolveEgressMode(egress, { mcpTool: namespaced });
+          if (mode === "block" || mode === "metadata_only") {
+            const err = egressBlockedError(
+              `proxied tool "${namespaced}" is refused under "${mode}" egress policy`,
+            );
+            recordAudit(proxyName, toolName, false, Date.now() - start, err, {
+              egress_mode: mode,
+            });
+            return { content: [{ type: "text" as const, text: err }], isError: true };
+          }
           try {
             const client = await getClient();
             const raw = await client.callTool(
@@ -473,10 +502,16 @@ export function createRelayServer(opts: {
             const rawContent = Array.isArray(raw.content)
               ? (raw.content as ContentBlock[])
               : [{ type: "text", text: JSON.stringify(raw) }];
-            const normalized: AnyToolResult = {
+            let normalized: AnyToolResult = {
               content: rawContent.length ? rawContent : [{ type: "text", text: "" }],
               ...(raw.isError ? { isError: true } : {}),
             };
+            let redactions = 0;
+            if (egress && mode === "scrub_local") {
+              const scrubbed = scrubToolResult(normalized, egress);
+              normalized = scrubbed.result;
+              redactions = scrubbed.redactions;
+            }
             const bounded = boundToolResult(normalized, maxOutputBytes);
             const isErr = Boolean(bounded.isError);
             recordAudit(
@@ -485,12 +520,35 @@ export function createRelayServer(opts: {
               !isErr,
               Date.now() - start,
               isErr ? summarizeError(bounded, secrets) : undefined,
+              egress
+                ? {
+                    egress_mode: mode,
+                    ...(redactions > 0 ? { redactions } : {}),
+                  }
+                : undefined,
             );
             return bounded as ToolResult;
           } catch (e) {
             const rawMsg = e instanceof Error ? e.message : String(e);
-            const safeMsg = redactSecrets(rawMsg, secrets);
-            recordAudit(proxyName, toolName, false, Date.now() - start, safeMsg);
+            const secretRedacted = redactSecrets(rawMsg, secrets);
+            const scrubbedErr =
+              egress && mode === "scrub_local" ? scrubText(secretRedacted, egress) : undefined;
+            const safeMsg = scrubbedErr ? scrubbedErr.text : secretRedacted;
+            recordAudit(
+              proxyName,
+              toolName,
+              false,
+              Date.now() - start,
+              safeMsg,
+              egress
+                ? {
+                    egress_mode: mode,
+                    ...(scrubbedErr && scrubbedErr.redactions > 0
+                      ? { redactions: scrubbedErr.redactions }
+                      : {}),
+                  }
+                : undefined,
+            );
             return boundToolResult(
               { content: [{ type: "text" as const, text: safeMsg }], isError: true },
               maxOutputBytes,
