@@ -143,9 +143,10 @@ export type Replies = Record<string, ReplyRecord>;
 export type RecordRepliesOpts = {
   cfg?: Config;
   checked?: Map<string, string[]>;
+  ttlMs?: number;
 };
 
-const REPLIES_TTL_MS = 7 * 864e5;
+export const REPLIES_TTL_MS = 7 * 864e5;
 const ISSUE_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
 
@@ -284,8 +285,9 @@ export function recordReplyTargets(
   const jira = [...jiraMap.values()];
 
   const path = join(stateDir, "replies.json");
+  const ttlMs = opts?.ttlMs ?? cfg?.relay?.actions?.reply_ttl ?? REPLIES_TTL_MS;
   const replies = Object.fromEntries(
-    Object.entries(readState<Replies>(path)).filter(([, r]) => now - r.at < REPLIES_TTL_MS),
+    Object.entries(readState<Replies>(path)).filter(([, r]) => now - r.at < ttlMs),
   );
   replies[key] = {
     at: now,
@@ -385,6 +387,159 @@ export function jiraTarget(targets: JiraTarget[], key?: string): JiraTarget {
       `ambiguous Jira issue ${key} across sources: ${matches.map((t) => t.source).join(", ")}`,
     );
   throw new Error(`Jira issue must be one of: ${list}`);
+}
+
+/**
+ * Loads a recorded `ReplyRecord` for `itemKey` from `.state/replies.json`, rejecting unknown
+ * or expired keys (outside `ttlMs`, default `REPLIES_TTL_MS`).
+ */
+export function loadReplyRecord(
+  stateDir: string,
+  itemKey: string,
+  opts?: { now?: number; ttlMs?: number },
+): ReplyRecord {
+  const now = opts?.now ?? Date.now();
+  const ttlMs = opts?.ttlMs ?? REPLIES_TTL_MS;
+  const replies = readState<Replies>(join(stateDir, "replies.json"));
+  const record = replies[itemKey];
+  if (!record) {
+    throw new Error(`unknown item_key "${itemKey}": no recorded targets in replies.json`);
+  }
+  if (!Number.isFinite(record.at) || now - record.at >= ttlMs) {
+    throw new Error(`item_key "${itemKey}" has expired`);
+  }
+  return record;
+}
+
+export type SlackTargetSelector =
+  | string
+  | {
+      message?: string;
+      source?: string;
+      channel?: string;
+      thread?: string;
+      ts?: string;
+    };
+
+export type GithubTargetSelector =
+  | string
+  | {
+      repo?: string;
+      number?: number;
+      source?: string;
+    };
+
+export type LinearTargetSelector =
+  | string
+  | {
+      id?: string;
+      source?: string;
+    };
+
+export type JiraTargetSelector =
+  | string
+  | {
+      key?: string;
+      source?: string;
+    };
+
+/**
+ * Resolves a Slack target strictly against the item's recorded `targets`. Every supplied field
+ * must match a recorded target; unknown channels, threads, timestamps, or sources are rejected.
+ */
+export function resolveSlackTarget(
+  targets: ReplyTarget[],
+  selector?: SlackTargetSelector,
+): ReplyTarget {
+  if (selector === undefined) return replyTarget(targets);
+  if (typeof selector === "string") return replyTarget(targets, selector);
+  if (!targets.length) throw new Error("the item has no Slack messages");
+  const { message, source, channel, thread, ts } = selector;
+  if (
+    message === undefined &&
+    source === undefined &&
+    channel === undefined &&
+    thread === undefined &&
+    ts === undefined
+  ) {
+    return replyTarget(targets);
+  }
+  const matches = targets.filter(
+    (t) =>
+      (message === undefined || t.message === message) &&
+      (source === undefined || t.source === source) &&
+      (channel === undefined || t.channel === channel) &&
+      (thread === undefined || t.thread === thread) &&
+      (ts === undefined || t.ts === ts),
+  );
+  if (!matches.length) {
+    const allowed = targets.map((t) => `${t.source}:${t.channel}:${t.thread} (${t.message})`);
+    throw new Error(`Slack target is out of scope; recorded targets: ${allowed.join(", ")}`);
+  }
+  if (matches.length === 1) return matches[0]!;
+  const threads = new Set(matches.map((t) => `${t.source}:${t.channel}:${t.thread}`));
+  if (threads.size === 1) return matches.at(-1)!;
+  throw new Error(
+    `ambiguous Slack target; pass message, one of: ${matches.map((t) => t.message).join(", ")}`,
+  );
+}
+
+/**
+ * Resolves a GitHub PR target strictly against the item's recorded `github` targets.
+ */
+export function resolveGithubTarget(
+  targets: GithubTarget[],
+  selector?: GithubTargetSelector,
+): GithubTarget {
+  if (selector === undefined) return githubTarget(targets);
+  if (typeof selector === "string") {
+    const trimmed = selector.trim();
+    const full = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(trimmed);
+    if (full) return githubTarget(targets, { repo: full[1]!, number: Number(full[2]) });
+    const numOnly = /^#?(\d+)$/.exec(trimmed);
+    if (numOnly) return githubTarget(targets, { number: Number(numOnly[1]) });
+    throw new Error(`invalid GitHub target "${selector}"; expected owner/repo#number or #number`);
+  }
+  const scoped =
+    selector.source !== undefined ? targets.filter((t) => t.source === selector.source) : targets;
+  if (selector.source !== undefined && !scoped.length) {
+    throw new Error(`GitHub source "${selector.source}" is not in the item's recorded targets`);
+  }
+  return githubTarget(scoped, { repo: selector.repo, number: selector.number });
+}
+
+/**
+ * Resolves a Linear issue target strictly against the item's recorded `linear` targets.
+ */
+export function resolveLinearTarget(
+  targets: LinearTarget[],
+  selector?: LinearTargetSelector,
+): LinearTarget {
+  if (selector === undefined) return linearTarget(targets);
+  if (typeof selector === "string") return linearTarget(targets, selector);
+  const scoped =
+    selector.source !== undefined ? targets.filter((t) => t.source === selector.source) : targets;
+  if (selector.source !== undefined && !scoped.length) {
+    throw new Error(`Linear source "${selector.source}" is not in the item's recorded targets`);
+  }
+  return linearTarget(scoped, selector.id);
+}
+
+/**
+ * Resolves a Jira issue target strictly against the item's recorded `jira` targets.
+ */
+export function resolveJiraTarget(
+  targets: JiraTarget[],
+  selector?: JiraTargetSelector,
+): JiraTarget {
+  if (selector === undefined) return jiraTarget(targets);
+  if (typeof selector === "string") return jiraTarget(targets, selector);
+  const scoped =
+    selector.source !== undefined ? targets.filter((t) => t.source === selector.source) : targets;
+  if (selector.source !== undefined && !scoped.length) {
+    throw new Error(`Jira source "${selector.source}" is not in the item's recorded targets`);
+  }
+  return jiraTarget(scoped, selector.key);
 }
 
 /** Runs one action with the item as JSON on stdin. Returns an error message, or undefined on success. */

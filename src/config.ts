@@ -514,6 +514,38 @@ const RelayMcp = z
   });
 export type RelayMcp = z.infer<typeof RelayMcp>;
 
+export const ACTION_KINDS = ["slack", "github", "linear", "jira"] as const;
+export const ActionKind = z.enum(ACTION_KINDS);
+export type ActionKind = z.infer<typeof ActionKind>;
+
+export const RELAY_ACTION_MODES = ["disabled", "draft_only", "scoped_write"] as const;
+export const RelayActionMode = z.enum(RELAY_ACTION_MODES);
+export type RelayActionMode = z.infer<typeof RelayActionMode>;
+
+const RelayActions = z
+  .object({
+    mode: RelayActionMode.default("disabled"),
+    allow_kinds: z.array(ActionKind).min(1).optional(),
+    allow_mark_read: z.boolean().default(true),
+    reply_ttl: Duration.prefault("7d"),
+  })
+  .strict()
+  .superRefine((actions, ctx) => {
+    if (!actions.allow_kinds) return;
+    const seen = new Set<string>();
+    actions.allow_kinds.forEach((kind, i) => {
+      if (seen.has(kind)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["allow_kinds", i],
+          message: `duplicate action kind "${kind}"`,
+        });
+      }
+      seen.add(kind);
+    });
+  });
+export type RelayActions = z.infer<typeof RelayActions>;
+
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
@@ -528,6 +560,7 @@ const Relay = z
     min_priority: Priority.default("low"),
     triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
     mcp: RelayMcp.optional(),
+    actions: RelayActions.optional(),
   })
   .strict()
   .superRefine((relay, ctx) => {
