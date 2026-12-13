@@ -63,20 +63,35 @@ tasks:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
     cmd: |
-      case " {{.CLI_ARGS}} " in
-        *" --no-slack "*)
-          mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-          ;;
-        *)
-          if [ "${WATCH_MCP_SLACK:-}" != "false" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
-            mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
-              -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-              -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-          else
-            mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-          fi
-          ;;
-      esac
+      read_only=0
+      no_slack=0
+      case " {{.CLI_ARGS}} " in *" --read-only "*) read_only=1 ;; esac
+      case " {{.CLI_ARGS}} " in *" --no-slack "*) no_slack=1 ;; esac
+      [ "${WATCH_MCP_SLACK:-}" = "false" ] && no_slack=1
+      filter=""
+      if [ "$no_slack" -eq 0 ]; then
+        filter="SLACK_*"
+      fi
+      if [ "$read_only" -eq 0 ]; then
+        filter="${filter:+${filter},}LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*"
+      fi
+      if [ -n "$filter" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- varlock run --no-redact-stdout --filter "$filter" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        else
+          exec varlock run --no-redact-stdout --filter "$filter" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        fi
+      else
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        else
+          exec bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        fi
+      fi
 
   mcp:
     desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
