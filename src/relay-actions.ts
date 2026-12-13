@@ -17,7 +17,22 @@ import {
   resolveLinearTarget,
   resolveSlackTarget,
 } from "./actions";
-import { ACTION_KINDS, ActionKind, type Config, Duration, type RelayActionMode } from "./config";
+import {
+  ACTION_KINDS,
+  ActionKind,
+  type Config,
+  Duration,
+  type EgressMode,
+  type RelayActionMode,
+} from "./config";
+import {
+  egressBlockedError,
+  hasActiveEgress,
+  itemEgressMode,
+  resolveExplicitMcpToolMode,
+  scrubToolResult,
+} from "./egress";
+import { inboxPath, readInbox } from "./inbox";
 import {
   approveDraft,
   type Draft,
@@ -51,6 +66,8 @@ export type RelayActionAuditMeta = {
   draft_id?: string;
   kind?: string;
   source?: string;
+  egress_mode?: EgressMode;
+  redactions?: number;
 };
 
 export type RelayActionsContext = {
@@ -357,9 +374,31 @@ export function registerRelayActionTools(server: McpServer, ctx: RelayActionsCon
   ): Promise<ToolResult> => {
     const start = Date.now();
     const meta: RelayActionAuditMeta = { ...initialMeta };
+    const egress = ctx.cfg.relay?.egress;
     try {
+      if (resolveExplicitMcpToolMode(egress, tool) === "block") {
+        meta.egress_mode = "block";
+        throw new Error(egressBlockedError(`tool "${tool}" is blocked by host egress policy`));
+      }
+      if (egress && meta.item_key) {
+        const inbox = readInbox(inboxPath(ctx.primary));
+        const item = inbox.items.find((i) => i.key === meta.item_key);
+        if (item && itemEgressMode(egress, item.signals) === "block") {
+          meta.egress_mode = "block";
+          throw new Error(
+            egressBlockedError(`item "${meta.item_key}" is blocked by host egress policy`),
+          );
+        }
+      }
       const data = await fn(meta);
-      const bounded = ctx.boundResult(okJson(data));
+      let res = okJson(data);
+      if (egress && hasActiveEgress(egress)) {
+        const scrubbed = scrubToolResult(res, egress);
+        res = scrubbed.result;
+        meta.egress_mode = meta.egress_mode ?? egress.default_mode;
+        if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+      }
+      const bounded = ctx.boundResult(res);
       ctx.recordAudit(tool, true, Date.now() - start, meta);
       return bounded;
     } catch (e) {

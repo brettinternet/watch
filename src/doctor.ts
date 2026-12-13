@@ -127,6 +127,21 @@ export function pauseCheck(
     : { status: "ok", detail: "not paused" };
 }
 
+export function egressCheck(relay: Config["relay"]): { status: "ok" | "warn"; detail: string } {
+  const egress = relay?.egress;
+  if (!egress) {
+    return { status: "ok", detail: "default_mode allow · 0 rules (not configured)" };
+  }
+  const rulesLabel = `${egress.rules.length} ${egress.rules.length === 1 ? "rule" : "rules"}`;
+  const customPart = egress.custom_patterns.length
+    ? `, ${egress.custom_patterns.length} custom ${egress.custom_patterns.length === 1 ? "pattern" : "patterns"}`
+    : "";
+  return {
+    status: "ok",
+    detail: `default_mode ${egress.default_mode} · ${rulesLabel}${customPart}`,
+  };
+}
+
 export function relayCheck(
   root: string,
   relay: Config["relay"],
@@ -365,6 +380,8 @@ async function main() {
   report(pauseStatus.status, "pause", pauseStatus.detail);
   const relayStatus = relayCheck(root, cfg?.relay, process.env);
   report(relayStatus.status, "relay", relayStatus.detail);
+  const egressStatus = egressCheck(cfg?.relay);
+  report(egressStatus.status, "relay egress", egressStatus.detail);
   const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
   report(hbStatus.status, "heartbeat", hbStatus.detail);
 

@@ -46,6 +46,8 @@ export type RunLog = {
   relay_mode?: RelayMode;
   relay_pushed?: boolean;
   suppressed_by_relay?: boolean;
+  egress_redactions?: number;
+  egress_redactions_by_type?: Record<string, number>;
   actions?: string[];
   triggers?: string[];
   followups?: string[];
