@@ -12,6 +12,7 @@ import {
 import { join, resolve } from "node:path";
 import type { Priority } from "./config";
 import type { PauseMode } from "./pause";
+import type { RelayMode } from "./relay";
 import type { ResearchLog } from "./research";
 
 const DAY_MS = 86_400_000;
@@ -42,6 +43,9 @@ export type RunLog = {
     repeat?: true;
   }[];
   notified?: boolean;
+  relay_mode?: RelayMode;
+  relay_pushed?: boolean;
+  suppressed_by_relay?: boolean;
   actions?: string[];
   triggers?: string[];
   followups?: string[];
