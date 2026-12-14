@@ -12,8 +12,15 @@ import { formatLease, readLease } from "./lease";
 import { formatPause, readPause } from "./pause";
 import { relayToken, relayTokenEnvName, safeRelayUrl } from "./relay";
 import { probe } from "./research";
+import {
+  BETTERSTACK_API,
+  betterstackGet,
+  type BetterstackPage,
+  betterstackToken,
+} from "./sources/betterstack";
 import { jiraAuth, jiraGet } from "./sources/jira";
 import { linearKey, linearQuery } from "./sources/linear";
+import { ROOTLY_API, rootlyGet, rootlyKey, type RootlyPage } from "./sources/rootly";
 import { directWebApiAllowed, readChannels, readUsers, serverEnv, webApi } from "./sources/slack";
 import { trafficEvents } from "./sources/traffic";
 
@@ -248,6 +255,34 @@ async function main() {
         const auth = jiraAuth(name, process.env);
         const me = await jiraGet<{ displayName: string }>(s, auth, "/rest/api/2/myself");
         return `${me.displayName} @ ${s.url}`;
+      }),
+    ),
+    ...Object.entries(sources?.betterstack ?? {}).map(([name, s]) =>
+      whoami(`betterstack/${name}`, async () => {
+        const token = betterstackToken(name, process.env);
+        const query = new URLSearchParams({ per_page: "1" });
+        if (s.teams?.length === 1 && /^t[1-9]\d*$/.test(s.teams[0]!))
+          query.set("team_id", s.teams[0]!);
+        const page = await betterstackGet<BetterstackPage>(`${BETTERSTACK_API}?${query}`, token);
+        const count = page.pagination?.total_count ?? page.data.length;
+        return `authenticated (${count} incidents)`;
+      }),
+    ),
+    ...Object.keys(sources?.rootly ?? {}).map((name) =>
+      whoami(`rootly/${name}`, async () => {
+        const key = rootlyKey(name, process.env);
+        try {
+          const me = await rootlyGet<{
+            data?: { attributes?: { full_name?: string; email?: string } };
+          }>("https://api.rootly.com/v1/users/me", key);
+          const who = me.data?.attributes?.full_name || me.data?.attributes?.email;
+          if (who) return who;
+        } catch (e) {
+          // Team/org API keys may not have a user identity on /v1/users/me; fall back to incidents.
+          if (!(e instanceof Error) || !/HTTP (403|404)\b/.test(e.message)) throw e;
+        }
+        const page = await rootlyGet<RootlyPage>(`${ROOTLY_API}?page%5Bsize%5D=1`, key);
+        return `authenticated (${page.data.length} recent incident sample)`;
       }),
     ),
     ...Object.entries(sources?.traffic ?? {}).map(([name, s]) =>

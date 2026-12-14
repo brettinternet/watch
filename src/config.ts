@@ -138,6 +138,29 @@ const JiraSource = z
   .strict();
 export type JiraSource = z.infer<typeof JiraSource>;
 
+// Better Stack Uptime/Incidents; filter by team names/IDs and/or app/monitor names, URLs, IDs, or metadata.
+const BetterstackSource = z
+  .object({
+    teams: z.array(z.string().min(1)).min(1).optional(),
+    apps: z.array(z.string().min(1)).min(1).optional(),
+    include_resolved: z.boolean().default(false),
+    ...Common,
+  })
+  .strict();
+export type BetterstackSource = z.infer<typeof BetterstackSource>;
+
+// Rootly incidents; filter by team, service (app), and/or environment names, slugs, or IDs.
+const RootlySource = z
+  .object({
+    teams: z.array(z.string().min(1)).min(1).optional(),
+    services: z.array(z.string().min(1)).min(1).optional(),
+    environments: z.array(z.string().min(1)).min(1).optional(),
+    include_resolved: z.boolean().default(false),
+    ...Common,
+  })
+  .strict();
+export type RootlySource = z.infer<typeof RootlySource>;
+
 const Point = { lat: z.number().min(-90).max(90), lon: z.number().min(-180).max(180) };
 
 // National Weather Service alerts at a point (US only)
@@ -253,6 +276,8 @@ export const KINDS = [
   "github",
   "linear",
   "jira",
+  "betterstack",
+  "rootly",
   "mail",
   "usps",
   "weather",
@@ -434,6 +459,8 @@ const BLOCKED_RELAY_ENV_PREFIXES = [
   "PUSHOVER_",
   "LINEAR_",
   "JIRA_",
+  "BETTERSTACK_",
+  "ROOTLY_",
   "WATCH_HEARTBEAT_",
   "ANTHROPIC_",
   "CLAUDE_CODE_",
@@ -675,6 +702,8 @@ export const Config = z
         github: byName(GithubSource),
         linear: byName(LinearSource),
         jira: byName(JiraSource),
+        betterstack: byName(BetterstackSource),
+        rootly: byName(RootlySource),
         mail: byName(MailSource),
         usps: byName(UspsSource),
         weather: byName(WeatherSource),

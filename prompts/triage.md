@@ -50,6 +50,8 @@ Rate by who it's for: dm, me, my_thread, and after_me are someone talking to me;
 Signals other than slack, github, linear, jira, and mail are not messages to me. Code already limits them to severe or nearby events, vulnerabilities in what I use, and stories past a high vote count. Rate them:
 
 - weather: high for a warning of danger to life or property; emergency only for an imminent life-threatening event, such as a tornado warning or flash flood emergency.
+- betterstack: an uptime or on-call incident for a monitored team or app; high when ongoing (`Started`), normal when `Acknowledged` (or high if customer-facing/critical), low when `Resolved`, emergency only for a widespread critical outage. Start its summary line with "BetterStack:" or "BetterStack · <team>:".
+- rootly: an incident from Rootly for a tracked team or service; emergency for active SEV0/critical production outages, high for active SEV1/high/started incidents, normal for lower-severity or mitigated incidents, low when resolved. Start its summary line with "Rootly:" or "Rootly · <service>:".
 - traffic: normal for a full closure or major crash; low when it is clearing or was reported hours ago.
 - earthquake: normal; high for magnitude 5.5 or more, or a PAGER alert.
 - airquality: normal; high when very unhealthy or hazardous.

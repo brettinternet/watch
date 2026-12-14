@@ -2,7 +2,14 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterWork, Config, loadConfig, nextWorkStart, unsafeTool } from "./config";
+import {
+  afterWork,
+  Config,
+  isBlockedRelayEnv,
+  loadConfig,
+  nextWorkStart,
+  unsafeTool,
+} from "./config";
 
 test("research allows only named read tools from listed servers", () => {
   const servers = ["linear", "notion", "sentry", "chrome-devtools", "tell", "hum"];
@@ -303,4 +310,57 @@ test("followups.sources accepts configured trackable sources and rejects unknown
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("betterstack and rootly sources validate filters and block credential passthrough", () => {
+  const parsed = Config.parse({
+    version: 1,
+    llm: {},
+    categories: { incident: "Outage" },
+    notify: {},
+    sources: {
+      betterstack: {
+        acme: { teams: ["Platform", "t10"], apps: ["checkout"] },
+      },
+      rootly: {
+        acme: {
+          teams: ["core-platform"],
+          services: ["payments-api"],
+          environments: ["production"],
+          include_resolved: true,
+        },
+      },
+    },
+  });
+  expect(parsed.sources.betterstack.acme).toEqual({
+    teams: ["Platform", "t10"],
+    apps: ["checkout"],
+    include_resolved: false,
+  });
+  expect(parsed.sources.rootly.acme).toEqual({
+    teams: ["core-platform"],
+    services: ["payments-api"],
+    environments: ["production"],
+    include_resolved: true,
+  });
+  expect(() =>
+    Config.parse({
+      version: 1,
+      llm: {},
+      categories: { incident: "Outage" },
+      notify: {},
+      sources: { betterstack: { acme: { teams: [] } } },
+    }),
+  ).toThrow();
+  expect(() =>
+    Config.parse({
+      version: 1,
+      llm: {},
+      categories: { incident: "Outage" },
+      notify: {},
+      sources: { rootly: { acme: { services: [] } } },
+    }),
+  ).toThrow();
+  expect(isBlockedRelayEnv("BETTERSTACK_ACME_API_TOKEN")).toBe(true);
+  expect(isBlockedRelayEnv("ROOTLY_ACME_API_KEY")).toBe(true);
 });

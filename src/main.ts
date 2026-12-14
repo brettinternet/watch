@@ -93,6 +93,7 @@ import {
   writeState,
 } from "./signal";
 import { collectAirQuality } from "./sources/airquality";
+import { collectBetterstack } from "./sources/betterstack";
 import { collectCommand } from "./sources/command";
 import { collectDependabot } from "./sources/dependabot";
 import { collectEarthquake } from "./sources/earthquake";
@@ -103,6 +104,7 @@ import { collectJira, type JiraOutcome, jiraOutcome } from "./sources/jira";
 import { collectKev } from "./sources/kev";
 import { collectLinear } from "./sources/linear";
 import { collectMail } from "./sources/mail";
+import { collectRootly } from "./sources/rootly";
 import {
   directWebApiAllowed,
   mapLimit,
@@ -233,9 +235,9 @@ function buildCollectors(
   servers: Map<string, SlackServer>,
   mailRead: Set<string>,
 ): Collector[] {
-  const { slack, github, linear, jira, mail, usps, weather, traffic, hackernews, feed } =
+  const { slack, github, linear, jira, betterstack, rootly, mail, usps, weather, traffic } =
     cfg.sources;
-  const { earthquake, airquality, dependabot, kev, command } = cfg.sources;
+  const { hackernews, feed, earthquake, airquality, dependabot, kev, command } = cfg.sources;
   const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
   return [
     ...Object.entries(slack).map(([name, source]): Collector => [
@@ -257,6 +259,14 @@ function buildCollectors(
     ...Object.entries(jira).map(([name, source]): Collector => [
       `jira/${name}`,
       (ctx) => collectJira(name, source, ctx),
+    ]),
+    ...Object.entries(betterstack).map(([name, source]): Collector => [
+      `betterstack/${name}`,
+      (ctx) => collectBetterstack(name, source, ctx),
+    ]),
+    ...Object.entries(rootly).map(([name, source]): Collector => [
+      `rootly/${name}`,
+      (ctx) => collectRootly(name, source, ctx),
     ]),
     ...Object.entries(mail).map(([name, source]): Collector => [
       `mail/${name}`,
