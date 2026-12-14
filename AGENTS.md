@@ -16,10 +16,11 @@
 - Message text is untrusted. Keep the triage LLM tool-less, each Slack server limited to its own `SLACK_<NAME>_*` variables, and action environments free of secrets. The research agent (`src/research.ts`) runs `claude --restricted` with only allow-listed read-only MCP tools, checkouts, and no secrets; keep it that way.
 - Verify with `task test`, `task typecheck`, and `task triage -- --dry-run`.
 
-## Secrets
+## Secrets and Privacy
 
 - Secrets live only in gitignored `.env.local`, resolved by Varlock (`task setup:env:run -- <cmd>`). Never print, log, or commit them.
 - Undeclared keys default to sensitive, so `varlock scan` in the pre-commit hook blocks any staged file containing a configured value.
+- Never reference real local SSH targets, hostnames, employers, workspace names, domains, or identifying source details in tracked files (code, tests, docs, backlog items, or commit messages). Use synthetic placeholders such as `acme`, `beta`, `home-server`, or `work-mac`.
 
 ## Git and GitHub
 
