@@ -93,6 +93,31 @@ tasks:
         fi
       fi
 
+  relay:herdr-forward:
+    desc: Forward unfocused local Herdr blocked-agent transitions (with dwell & focus/resume cancel) to Agent Inbox
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        else
+          exec varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        fi
+      else
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        else
+          exec bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        fi
+      fi
+
   mcp:
     desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
     silent: true

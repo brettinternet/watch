@@ -626,6 +626,25 @@ export type RelayEgress = z.infer<typeof RelayEgress>;
 export const HERDR_AGENT_KINDS = ["pi", "claude", "codex"] as const;
 export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
 
+/** Opt-in Agent Inbox event forwarding for unfocused local blocked Herdr agents. */
+const RelayHerdrForward = z
+  .object({
+    enabled: z.boolean().default(false),
+    inbox_url: z
+      .url()
+      .refine(
+        (u) => /^https?:\/\//i.test(u),
+        "relay.herdr.forward.inbox_url must use http:// or https://",
+      )
+      .optional(),
+    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
+    dwell: Duration.prefault("60s"),
+    timeout: Duration.prefault("10s"),
+    read_lines: z.number().int().min(1).max(200).default(40),
+  })
+  .strict();
+export type RelayHerdrForward = z.infer<typeof RelayHerdrForward>;
+
 /** Opt-in, fail-closed native local Herdr supervision tools for the host relay MCP server. */
 const RelayHerdr = z
   .object({
@@ -643,6 +662,7 @@ const RelayHerdr = z
     default_worktree: z.boolean().default(true),
     ignore_focused: z.boolean().default(true),
     allow_mutations: z.boolean().default(false),
+    forward: RelayHerdrForward.optional(),
   })
   .strict()
   .superRefine((herdr, ctx) => {
@@ -651,6 +671,13 @@ const RelayHerdr = z
         code: "custom",
         path: ["default_kind"],
         message: "default_kind must be listed in allowed_kinds",
+      });
+    }
+    if (herdr.forward?.enabled && !herdr.forward.inbox_url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["forward", "inbox_url"],
+        message: "inbox_url is required when relay.herdr.forward.enabled is true",
       });
     }
   });

@@ -152,12 +152,16 @@ export async function assertAllowedCwd(
   return canonical;
 }
 
-/** Child env for `herdr`: no relay token, no watch credentials, no ambient `HERDR_*` pane context. */
+/** Child env for `herdr`: no relay/inbox tokens, no watch credentials, no ambient `HERDR_*` pane context. */
 export function herdrEnv(
   env: Record<string, string | undefined>,
   relay?: Config["relay"],
 ): Record<string, string> {
-  const extra = new Set([relayTokenEnvName(relay)]);
+  const extra = new Set([
+    relayTokenEnvName(relay),
+    "AGENT_INBOX_TOKEN",
+    ...(relay?.herdr?.forward?.token_env ? [relay.herdr.forward.token_env] : []),
+  ]);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(stripRelayEnv(env, relay))) {
     if (k.startsWith("HERDR_") || isBlockedRelayEnv(k, extra)) continue;
