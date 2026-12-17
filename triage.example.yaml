@@ -129,3 +129,14 @@ sources:
 #   #       command: [mise, exec, backlog, --, bl, mcp]
 #   #       cwd: ~/dev/ops
 #   #       allow_tools: [list, show]
+#   # Native local Herdr supervision (fail-closed; read-only unless allow_mutations: true).
+#   # Output passes through relay.egress; with active egress, herdr_read also needs allowed_roots.
+#   # herdr:
+#   #   enabled: true
+#   #   session: default
+#   #   allowed_roots: [/Users/example/dev]
+#   #   allowed_kinds: [pi, claude, codex]
+#   #   default_kind: pi
+#   #   default_worktree: true
+#   #   ignore_focused: true
+#   #   allow_mutations: false

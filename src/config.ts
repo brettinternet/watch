@@ -623,6 +623,39 @@ const RelayEgress = z
   .strict();
 export type RelayEgress = z.infer<typeof RelayEgress>;
 
+export const HERDR_AGENT_KINDS = ["pi", "claude", "codex"] as const;
+export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
+
+/** Opt-in, fail-closed native local Herdr supervision tools for the host relay MCP server. */
+const RelayHerdr = z
+  .object({
+    enabled: z.boolean().default(false),
+    session: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, ., - or _")
+      .default("default"),
+    allowed_roots: z.array(z.string().min(1).transform(expand)).default([]),
+    allowed_kinds: z
+      .array(z.enum(HERDR_AGENT_KINDS))
+      .min(1)
+      .default([...HERDR_AGENT_KINDS]),
+    default_kind: z.enum(HERDR_AGENT_KINDS).default("pi"),
+    default_worktree: z.boolean().default(true),
+    ignore_focused: z.boolean().default(true),
+    allow_mutations: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((herdr, ctx) => {
+    if (!herdr.allowed_kinds.includes(herdr.default_kind)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["default_kind"],
+        message: "default_kind must be listed in allowed_kinds",
+      });
+    }
+  });
+export type RelayHerdr = z.infer<typeof RelayHerdr>;
+
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
@@ -639,6 +672,7 @@ const Relay = z
     mcp: RelayMcp.optional(),
     actions: RelayActions.optional(),
     egress: RelayEgress.optional(),
+    herdr: RelayHerdr.optional(),
   })
   .strict()
   .superRefine((relay, ctx) => {
