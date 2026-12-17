@@ -558,3 +558,47 @@ test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, and rejects
   });
   expect("error" in parseRelayMcpArgs(["--bogus"])).toBe(true);
 });
+
+test("relay standup_report honors mcp_tools block rules and scrubs results under egress", async () => {
+  const report = {
+    status: "ok" as const,
+    title: "Standup: Tue, Jun 9",
+    done: ["Merged api#1 Fix login for jane.doe@example.com"],
+    now: [],
+    failed: [],
+  };
+  const connect = async (local: object) => {
+    const dir = seedPrimary(JSON.stringify(local));
+    const handle = createRelayServer({
+      primary: dir,
+      noSlack: true,
+      env: {},
+      fetchStandup: async () => report,
+    });
+    const client = new Client({ name: "relay-test", version: "1" });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    await Promise.all([handle.server.connect(s), client.connect(c)]);
+    return { dir, client, close: () => Promise.all([client.close(), handle.close()]) };
+  };
+
+  const scrubbed = await connect({ relay: { egress: { default_mode: "scrub_local" } } });
+  const blocked = await connect({
+    relay: { egress: { rules: [{ mcp_tools: ["standup_report"], mode: "block" }] } },
+  });
+  try {
+    const names = (await scrubbed.client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("standup_report");
+    const ok = textOf(await scrubbed.client.callTool({ name: "standup_report", arguments: {} }));
+    expect(ok).toContain("Merged api#1");
+    expect(ok).not.toContain("jane.doe@example.com");
+
+    const refused = await blocked.client.callTool({ name: "standup_report", arguments: {} });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).not.toContain("Merged api#1");
+  } finally {
+    await scrubbed.close();
+    await blocked.close();
+    rmSync(scrubbed.dir, { recursive: true, force: true });
+    rmSync(blocked.dir, { recursive: true, force: true });
+  }
+});

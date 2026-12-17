@@ -5,7 +5,9 @@
  * 1 failure.
  */
 import { resolve } from "node:path";
-import { loadConfig, workDay } from "./config";
+import { type EgressMode, loadConfig, type RelayEgress, workDay } from "./config";
+import { hasActiveEgress, resolveEgressMode, scrubText } from "./egress";
+import { readLease } from "./lease";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { directWebApiAllowed, type WebApi, webApi } from "./sources/slack";
@@ -286,6 +288,22 @@ export type FetchAgendaOptions = {
   fetchBlocks?: (source: string, targetDate: Date) => Promise<Block[] | undefined>;
 };
 
+function applyAgendaEgress(
+  m: Meeting,
+  mode: EgressMode | undefined,
+  egress?: RelayEgress,
+): Meeting {
+  if (mode === "metadata_only") {
+    const { calendar: _c, url: _u, joinUrl: _j, ...rest } = m;
+    return { ...rest, title: "Meeting" };
+  }
+  if (mode !== "scrub_local") return m;
+  const out: Meeting = { ...m, title: scrubText(m.title, egress).text };
+  if (m.calendar) out.calendar = scrubText(m.calendar, egress).text;
+  if (m.response) out.response = scrubText(m.response, egress).text;
+  return out;
+}
+
 /**
  * Fetches Outlook Calendar meetings for `opts.date` (default: today) from one or all configured
  * Slack sources with direct web API enabled. Used by both CLI (`runAgenda`) and `watch-mcp.ts`.
@@ -321,6 +339,16 @@ export async function fetchAgenda(opts: FetchAgendaOptions = {}): Promise<Agenda
     targetSources = allowed;
   }
 
+  const egress = cfg.relay?.egress;
+  const modes = new Map<string, EgressMode>();
+  if (hasActiveEgress(egress)) {
+    targetSources = targetSources.filter((name) => {
+      const mode = resolveEgressMode(egress, { kind: "slack", source: name });
+      modes.set(name, mode);
+      return mode !== "block";
+    });
+  }
+
   if (targetSources.length === 0) {
     return { date: dateStr, sources: [], meetings: [] };
   }
@@ -334,7 +362,9 @@ export async function fetchAgenda(opts: FetchAgendaOptions = {}): Promise<Agenda
     const blocks = await readBlocks(name, targetDate);
     if (!blocks) continue;
     installedSources.push(name);
-    allMeetings.push(...meetings(blocks, name));
+    allMeetings.push(
+      ...meetings(blocks, name).map((m) => applyAgendaEgress(m, modes.get(name), egress)),
+    );
   }
   if (installedSources.length === 0) {
     throw new Error(`Outlook Calendar isn't installed in slack/${targetSources.join(", ")}`);
@@ -353,6 +383,7 @@ export async function runAgenda(opts: {
   now?: Date;
   env?: Record<string, string | undefined>;
   fetchBlocks?: (source: string, targetDate: Date) => Promise<Block[] | undefined>;
+  notifyFn?: typeof notify;
 }): Promise<number> {
   const { dryRun, json = false } = opts;
   const root = opts.root ?? resolve(import.meta.dir, "..");
@@ -408,7 +439,11 @@ export async function runAgenda(opts: {
     if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
     return 0;
   }
-  const { delivered, detail } = await notify(argv);
+  if (!json && readLease(root, now.getTime())) {
+    console.log("agenda: suppressed by active consumer lease");
+    return 0;
+  }
+  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv);
   if (json) console.error(`tell: ${detail}`);
   else console.log(`tell: ${detail}`);
   return delivered ? 0 : 1;

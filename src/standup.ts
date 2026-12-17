@@ -5,7 +5,16 @@
  * 1 failure, including a source that couldn't be read after notifying the rest.
  */
 import { resolve } from "node:path";
-import { type Config, loadConfig, STANDUP_KINDS, workDay } from "./config";
+import {
+  type Config,
+  type EgressMode,
+  loadConfig,
+  type RelayEgress,
+  STANDUP_KINDS,
+  workDay,
+} from "./config";
+import { hasActiveEgress, resolveEgressMode, scrubText } from "./egress";
+import { readLease } from "./lease";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { gh, repoBatches } from "./sources/github";
@@ -321,30 +330,66 @@ async function jiraIssues(
   return issues;
 }
 
+/** Applies an egress mode to a source's report: metadata_only keeps only counts, scrub_local
+ * redacts each line. */
+export function applyReportEgress(
+  report: Report,
+  mode: EgressMode,
+  label: string,
+  egress?: RelayEgress,
+): Report {
+  if (mode === "metadata_only") {
+    const count = (n: number, what: string) => (n ? [{ text: `${label}: ${n} ${what}` }] : []);
+    return { done: count(report.done.length, "done"), now: count(report.now.length, "open") };
+  }
+  if (mode !== "scrub_local") return report;
+  const scrub = (l: Line): Line => ({
+    ...l,
+    text: scrubText(l.text, egress).text,
+    ...(l.tag ? { tag: scrubText(l.tag, egress).text } : {}),
+  });
+  return { done: report.done.map(scrub), now: report.now.map(scrub) };
+}
+
 /** Reports per source, and the sources that couldn't be read. */
 async function collect(cfg: Config, from: Date, to: Date, env: Env) {
+  const egress = cfg.relay?.egress;
+  const active = hasActiveEgress(egress);
+  const modeOf = (kind: string, source: string): EgressMode =>
+    active ? resolveEgressMode(egress, { kind, source }) : "allow";
   const picked = (cfg.standup.sources ?? STANDUP_KINDS.flatMap((k) => Object.keys(cfg.sources[k]).map((n) => `${k}/${n}`)))
-    .map((id) => id.split("/") as [(typeof STANDUP_KINDS)[number], string]); // prettier-ignore
+    .map((id) => id.split("/") as [(typeof STANDUP_KINDS)[number], string])
+    .filter(([k, n]) => modeOf(k, n) !== "block"); // prettier-ignore
   const { include } = cfg.standup;
   const tasks: [string, () => Promise<Report>][] = [];
-  const repos = [
-    ...new Set(picked.flatMap(([k, n]) => (k === "github" ? cfg.sources.github[n]!.repos : []))),
-  ];
   const prActivity: Activity[] = ["opened", "merged", "reviewed", "open"];
-  if (repos.length && include.some((a) => prActivity.includes(a)))
-    tasks.push([
-      "github",
-      async () => {
-        const { me, prs } = await githubPrs(repos, from, include, env);
-        return prLines(me, prs, from, to, include);
-      },
-    ]);
+  const scoped = (kind: string, name: string, task: () => Promise<Report>) => async () =>
+    applyReportEgress(await task(), modeOf(kind, name), `${kind}/${name}`, egress);
+  // GitHub sources are fetched together per egress mode so repos shared by sources stay deduped.
+  const githubModes = new Map<EgressMode, string[]>();
+  for (const [k, n] of picked) {
+    if (k !== "github") continue;
+    const mode = modeOf(k, n);
+    githubModes.set(mode, [...(githubModes.get(mode) ?? []), n]);
+  }
+  if (include.some((a) => prActivity.includes(a)))
+    for (const [mode, names] of githubModes) {
+      const repos = [...new Set(names.flatMap((n) => cfg.sources.github[n]!.repos))];
+      if (!repos.length) continue;
+      tasks.push([
+        "github",
+        async () => {
+          const { me, prs } = await githubPrs(repos, from, include, env);
+          return applyReportEgress(prLines(me, prs, from, to, include), mode, "github", egress);
+        },
+      ]);
+    }
   if (include.includes("issues") || include.includes("in_progress"))
     for (const [kind, name] of picked) {
       if (kind === "linear")
         tasks.push([
           `linear/${name}`,
-          async () => {
+          scoped("linear", name, async () => {
             const { moved, started } = await linearQuery<{
               moved: { nodes: LinearIssue[] };
               started: { nodes: { identifier: string; title: string; state: { name: string } }[] };
@@ -354,12 +399,12 @@ async function collect(cfg: Config, from: Date, to: Date, env: Env) {
               started.nodes.map((i) => ({ id: i.identifier, title: i.title, state: i.state.name })),
               include,
             );
-          },
+          }),
         ]);
       if (kind === "jira")
         tasks.push([
           `jira/${name}`,
-          async () => {
+          scoped("jira", name, async () => {
             // Relative JQL dates avoid the profile time zone that absolute ones are read in.
             const minutes = Math.ceil((Date.now() - from.getTime()) / 60_000) + 1;
             const [moved, started] = await Promise.all([
@@ -377,7 +422,7 @@ async function collect(cfg: Config, from: Date, to: Date, env: Env) {
               })),
               include,
             );
-          },
+          }),
         ]);
     }
   const results = await Promise.allSettled(tasks.map(([, run]) => run()));
@@ -417,23 +462,32 @@ export function parseStandupArgs(
   return { dryRun: args.includes("--dry-run"), json: args.includes("--json") };
 }
 
-export async function runStandup(opts: {
-  dryRun: boolean;
-  json?: boolean;
+export type FetchStandupOptions = {
   root?: string;
   now?: Date;
+  env?: Env;
+  /** Skip the work-day check so on-demand queries work any day. */
+  ignoreWorkHours?: boolean;
   collectFn?: typeof collect;
-}): Promise<number> {
-  const { dryRun, json = false } = opts;
+};
+
+/** Builds the standup for the previous work day without printing or notifying. Used by the CLI
+ * (`runStandup`) and `watch-mcp.ts`. */
+export async function fetchStandup(opts: FetchStandupOptions = {}): Promise<StandupJson> {
   const root = opts.root ?? resolve(import.meta.dir, "..");
   const cfg = loadConfig(root);
   const now = opts.now ?? new Date();
-  const emitJson = (payload: StandupJson) => console.log(JSON.stringify(payload, null, 2));
+  const noop = (reason: string, rest: Partial<StandupJson> = {}): StandupJson => ({
+    status: "noop",
+    reason,
+    done: [],
+    now: [],
+    failed: [],
+    ...rest,
+  });
 
-  if (cfg.work_hours && !workDay(cfg.work_hours, now)) {
-    if (json) emitJson({ status: "noop", reason: "not a work day", done: [], now: [], failed: [] });
-    else console.log("not a work day; skipping");
-    return NOOP;
+  if (!opts.ignoreWorkHours && cfg.work_hours && !workDay(cfg.work_hours, now)) {
+    return noop("not a work day");
   }
   const { from, to } = standupWindow(cfg.work_hours, now);
   const window = { from: from.toISOString(), to: to.toISOString() };
@@ -442,33 +496,44 @@ export async function runStandup(opts: {
     done,
     now: open,
     failed,
-  } = await (opts.collectFn ?? collect)(cfg, from, to, process.env);
-  if (tasks === 0) {
-    if (json)
-      emitJson({
-        status: "noop",
-        reason: "no github, linear, or jira source",
-        window,
-        done: [],
-        now: [],
-        failed: [],
-      });
-    else console.log("no github, linear, or jira source; skipping");
-    return NOOP;
-  }
+  } = await (opts.collectFn ?? collect)(cfg, from, to, opts.env ?? process.env);
+  if (tasks === 0) return noop("no github, linear, or jira source", { window });
   if (done.length === 0 && open.length === 0) {
     if (failed.length) throw new Error(`couldn't read ${failed.join(", ")}`);
-    if (json)
-      emitJson({ status: "noop", reason: "nothing to report", window, done: [], now: [], failed });
-    else console.log("nothing to report");
-    return NOOP;
+    return noop("nothing to report", { window, failed });
   }
   const day = from.toLocaleDateString("en-US", {
     weekday: "short",
     month: "short",
     day: "numeric",
   });
-  const title = `Standup: ${day}`;
+  return { status: "ok", title: `Standup: ${day}`, window, done, now: open, failed };
+}
+
+export async function runStandup(opts: {
+  dryRun: boolean;
+  json?: boolean;
+  root?: string;
+  now?: Date;
+  collectFn?: typeof collect;
+  notifyFn?: typeof notify;
+}): Promise<number> {
+  const { dryRun, json = false } = opts;
+  const root = opts.root ?? resolve(import.meta.dir, "..");
+  const cfg = loadConfig(root);
+  const now = opts.now ?? new Date();
+  const emitJson = (payload: StandupJson) => console.log(JSON.stringify(payload, null, 2));
+
+  const result = await fetchStandup({ root, now, collectFn: opts.collectFn });
+  if (result.status === "noop") {
+    if (json) emitJson(result);
+    else
+      console.log(
+        result.reason === "nothing to report" ? result.reason : `${result.reason}; skipping`,
+      );
+    return NOOP;
+  }
+  const { title, done, now: open, failed } = result;
   const body = clip(
     [
       ...done,
@@ -477,14 +542,18 @@ export async function runStandup(opts: {
     ].join("\n"),
     900,
   );
-  if (json) emitJson({ status: "ok", title, window, done, now: open, failed });
+  if (json) emitJson(result);
   else console.log(`\n${title}\n${body}\n`);
-  const argv = tellArgv(root, cfg.notify, "low", title, body);
+  const argv = tellArgv(root, cfg.notify, "low", title!, body);
   if (dryRun) {
     if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
     return failed.length ? 1 : 0;
   }
-  const { delivered, detail } = await notify(argv);
+  if (!json && readLease(root, now.getTime())) {
+    console.log("standup: suppressed by active consumer lease");
+    return failed.length ? 1 : 0;
+  }
+  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv);
   if (json) console.error(`tell: ${detail}`);
   else console.log(`tell: ${detail}`);
   return delivered && !failed.length ? 0 : 1;

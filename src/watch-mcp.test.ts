@@ -8,6 +8,7 @@ import type { AgendaResult, FetchAgendaOptions } from "./agenda";
 import { type Followups, ledgerPath } from "./followups";
 import { type Inbox, inboxPath, writeInbox } from "./inbox";
 import { readState, writeState } from "./signal";
+import type { FetchStandupOptions, StandupJson } from "./standup";
 import { appendRunLog } from "./stats";
 import {
   createWatchServer,
@@ -28,6 +29,7 @@ async function connectWatch(opts: {
   now?: () => number;
   connectSlack?: SlackConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
 }) {
   const server = createWatchServer({ env: {}, ...opts });
   const client = new Client({ name: "watch-test", version: "1" });
@@ -257,6 +259,7 @@ test("watch MCP server exposes all tools and serves inbox, followups, stats, own
       "inbox_get",
       "inbox_recent",
       "owners_info",
+      "standup_report",
       "stats_summary",
       "status",
     ]);
@@ -398,6 +401,7 @@ test("watch MCP server omits mutation tools under --read-only and ignores expire
       "inbox_get",
       "inbox_recent",
       "owners_info",
+      "standup_report",
       "stats_summary",
       "status",
     ]);
@@ -860,6 +864,43 @@ test("calendar_agenda is registered only when direct Slack web API is allowed an
       await enabled.close();
     }
   } finally {
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+test("standup_report is read-only, defaults ignore_work_hours to true, and forwards overrides", async () => {
+  const primary = seedPrimary();
+  const seen: FetchStandupOptions[] = [];
+  const conn = await connectWatch({
+    primary,
+    now: () => NOW,
+    fetchStandup: async (opts) => {
+      seen.push(opts);
+      return {
+        status: "ok",
+        title: "Standup: Tue, Jun 9",
+        done: ["Merged api#1 Fix"],
+        now: [],
+        failed: [],
+      };
+    },
+  });
+  try {
+    const { tools } = await conn.client.listTools();
+    expect(tools.find((t) => t.name === "standup_report")).toBeDefined();
+    const res = JSON.parse(
+      textOf(await conn.client.callTool({ name: "standup_report", arguments: {} })),
+    );
+    expect(res).toMatchObject({ status: "ok", done: ["Merged api#1 Fix"] });
+    await conn.client.callTool({
+      name: "standup_report",
+      arguments: { ignore_work_hours: false },
+    });
+    expect(seen.map((o) => o.ignoreWorkHours)).toEqual([true, false]);
+    expect(seen[0]?.root).toBe(primary);
+    expect(seen[0]?.now?.getTime()).toBe(NOW);
+  } finally {
+    await conn.close();
     rmSync(primary, { recursive: true, force: true });
   }
 });

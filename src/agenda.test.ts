@@ -5,11 +5,13 @@ import { join, resolve } from "node:path";
 import {
   agendaBlocks,
   type Block,
+  fetchAgenda,
   meetings,
   parseAgendaArgs,
   parseIsoDate,
   runAgenda,
 } from "./agenda";
+import { leasePath, writeLease } from "./lease";
 import type { WebApi } from "./sources/slack";
 
 const event = (text: string): Block => ({
@@ -270,6 +272,129 @@ test("runAgenda --dry-run --json supports --date (bypassing work_hours), --sourc
     expect(filteredCode).toBe(78);
     expect(queried).toEqual(["acme"]);
     expect(JSON.parse(logs.join("\n"))).toEqual([]);
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const LOCAL_CONFIG = (extra: string[] = []) =>
+  ["sources:", "  slack:", "    acme: {}", "    beta: {}", "    gamma: {}", ...extra].join("\n");
+const SLACK_ENV = Object.fromEntries(
+  ["ACME", "BETA", "GAMMA"].flatMap((n) => [
+    [`SLACK_${n}_XOXC_TOKEN`, "xoxc-test"],
+    [`SLACK_${n}_XOXD_TOKEN`, "xoxd-test"],
+  ]),
+);
+const BLOCKS: Block[] = [
+  event(
+    " *<https://outlook.example.com/item|Call jane.doe@example.com>* (_me@example.com_)\n<!date^1795543200^{time}|x>-<!date^1795545000^{time}|x>\n*Going?* Yes",
+  ),
+  {
+    type: "actions",
+    elements: [{ type: "button", text: { text: "Join" }, url: "https://zoom.example.com/j/1" }],
+  },
+];
+
+function tempRoot(local: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "watch-agenda-egress-"));
+  copyFileSync(resolve(import.meta.dir, "..", "triage.yaml"), join(dir, "triage.yaml"));
+  writeFileSync(join(dir, "triage.local.yaml"), local);
+  return dir;
+}
+
+test("fetchAgenda applies per-source egress: block skips, metadata_only drops details, scrub_local redacts", async () => {
+  const dir = tempRoot(
+    LOCAL_CONFIG([
+      "relay:",
+      "  egress:",
+      "    rules:",
+      "      - { sources: [slack/acme], mode: block }",
+      "      - { sources: [slack/beta], mode: metadata_only }",
+      "      - { sources: [slack/gamma], mode: scrub_local }",
+    ]),
+  );
+  try {
+    const queried: string[] = [];
+    const result = await fetchAgenda({
+      root: dir,
+      date: "2026-11-24",
+      env: SLACK_ENV,
+      fetchBlocks: async (source) => {
+        queried.push(source);
+        return BLOCKS;
+      },
+    });
+    expect(queried).toEqual(["beta", "gamma"]);
+    expect(result.sources).toEqual(["beta", "gamma"]);
+    const [a, b] = [...result.meetings].sort((x, y) => x.source!.localeCompare(y.source!));
+    expect(a).toMatchObject({ source: "beta", title: "Meeting", response: "Yes" });
+    expect(a).not.toHaveProperty("calendar");
+    expect(a).not.toHaveProperty("url");
+    expect(a).not.toHaveProperty("joinUrl");
+    expect(b!.title).not.toContain("jane.doe@example.com");
+    expect(b!.calendar).not.toContain("me@example.com");
+    expect(b!.url).toBe("https://outlook.example.com/item");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAgenda is unchanged without active egress", async () => {
+  const dir = tempRoot(LOCAL_CONFIG());
+  try {
+    const result = await fetchAgenda({
+      root: dir,
+      date: "2026-11-24",
+      source: "acme",
+      env: SLACK_ENV,
+      fetchBlocks: async () => BLOCKS,
+    });
+    expect(result.meetings[0]).toMatchObject({
+      title: "Call jane.doe@example.com",
+      calendar: "me@example.com",
+      joinUrl: "https://zoom.example.com/j/1",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runAgenda skips tell under an active consumer lease and notifies without one (fail-open)", async () => {
+  const dir = tempRoot(LOCAL_CONFIG());
+  const origLog = console.log;
+  const logs: string[] = [];
+  console.log = (m: string) => logs.push(String(m));
+  try {
+    const sent: string[][] = [];
+    const at = new Date(2026, 10, 24, 9, 0);
+    const run = () =>
+      runAgenda({
+        dryRun: false,
+        date: "2026-11-24",
+        source: "acme",
+        root: dir,
+        now: at,
+        env: SLACK_ENV,
+        fetchBlocks: async () => BLOCKS,
+        notifyFn: async (argv) => {
+          sent.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+      });
+
+    expect(await run()).toBe(0);
+    expect(sent).toHaveLength(1);
+
+    writeLease(dir, { ttlMs: 3_600_000, now: at.getTime() });
+    expect(await run()).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(logs.join("\n")).toContain("agenda: suppressed by active consumer lease");
+
+    // Malformed lease file fails open.
+    writeFileSync(leasePath(dir), "{not json");
+    expect(await run()).toBe(0);
+    expect(sent).toHaveLength(2);
   } finally {
     console.log = origLog;
     rmSync(dir, { recursive: true, force: true });

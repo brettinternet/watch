@@ -21,6 +21,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
+import { type FetchStandupOptions, fetchStandup, type StandupJson } from "./standup";
 import {
   type EgressMode,
   isBlockedRelayEnv,
@@ -318,6 +319,7 @@ export function createRelayServer(opts: {
   connectSlackActions?: SlackConnector;
   connectProxy?: ProxyConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
   webApi?: typeof webApi;
   runGh?: typeof gh;
   runLinear?: typeof linearQuery;
@@ -379,6 +381,7 @@ export function createRelayServer(opts: {
     now,
     connectSlack: opts.connectSlack ?? connectServer,
     fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
+    fetchStandup: opts.fetchStandup ?? fetchStandup,
     ...(egress ? { egress } : {}),
     afterTool: (tool, result, durationMs, meta): ToolResult => {
       const bounded = boundToolResult(result, maxOutputBytes);

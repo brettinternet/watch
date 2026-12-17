@@ -13,6 +13,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { channelIds } from "./actions";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
+import { type FetchStandupOptions, fetchStandup, type StandupJson } from "./standup";
 import { type EgressMode, loadConfig, Priority, type RelayEgress, sourceIds } from "./config";
 import {
   applyEgressToInboxItem,
@@ -90,6 +91,7 @@ export type WatchMcpContext = {
   now: () => number;
   connectSlack: SlackConnector;
   fetchAgenda: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  fetchStandup: (opts: FetchStandupOptions) => Promise<StandupJson>;
   egress?: RelayEgress;
   afterTool?: ToolPostProcessor;
   onClose?: (fn: () => Promise<void>) => void;
@@ -429,6 +431,35 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
       run(ctx, "stats_summary", (meta) => {
         const logs = readRuns(ctx.stateDir);
         const res = ok(summarizeRuns(logs, { days: days ?? DEFAULT_STATS_DAYS, now: ctx.now() }));
+        if (!ctx.egress || !hasActiveEgress(ctx.egress)) return res;
+        const scrubbed = scrubToolResult(res, ctx.egress);
+        meta.egressMode = ctx.egress.default_mode;
+        if (scrubbed.redactions > 0) meta.redactions = scrubbed.redactions;
+        return scrubbed.result;
+      }),
+  );
+
+  server.registerTool(
+    "standup_report",
+    {
+      description:
+        "Summarize the previous work day's PRs opened/merged/reviewed and Linear/Jira status changes, plus what's open now. Read-only; sources blocked by egress policy are omitted.",
+      inputSchema: {
+        ignore_work_hours: z
+          .boolean()
+          .optional()
+          .describe("Report even on non-work days (default: true)"),
+      },
+    },
+    (args) =>
+      runAsync(ctx, "standup_report", async (meta) => {
+        const report = await ctx.fetchStandup({
+          root: ctx.primary,
+          now: new Date(ctx.now()),
+          env: ctx.env,
+          ignoreWorkHours: args.ignore_work_hours ?? true,
+        });
+        const res = ok(report);
         if (!ctx.egress || !hasActiveEgress(ctx.egress)) return res;
         const scrubbed = scrubToolResult(res, ctx.egress);
         meta.egressMode = ctx.egress.default_mode;
@@ -1040,6 +1071,7 @@ export function createWatchServer(opts: {
   now?: () => number;
   connectSlack?: SlackConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
 }): McpServer {
   const ctx: WatchMcpContext = {
     primary: opts.primary,
@@ -1050,6 +1082,7 @@ export function createWatchServer(opts: {
     now: opts.now ?? Date.now,
     connectSlack: opts.connectSlack ?? connectServer,
     fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
+    fetchStandup: opts.fetchStandup ?? fetchStandup,
   };
   const server = new McpServer({ name: "watch", version: "1" });
   registerStateTools(server, ctx);

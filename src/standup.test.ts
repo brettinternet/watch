@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "./config";
+import { leasePath, writeLease } from "./lease";
 import {
+  applyReportEgress,
   consolidate,
+  fetchStandup,
   githubPrs,
   type Line,
   parseStandupArgs,
@@ -212,6 +215,94 @@ test("runStandup --dry-run --json emits structured JSON on stdout", async () => 
       done: [],
       now: [],
     });
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const standupRoot = (local: string) => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-standup-egress-"));
+  copyFileSync(resolve(import.meta.dir, "..", "triage.yaml"), join(dir, "triage.yaml"));
+  writeFileSync(join(dir, "triage.local.yaml"), local);
+  return dir;
+};
+
+test("applyReportEgress keeps only counts for metadata_only and redacts lines for scrub_local", () => {
+  const report = {
+    done: [{ text: "Merged api#1 Fix login for jane.doe@example.com" }],
+    now: [{ text: "api#2 Add retries (awaiting review)" }, { text: "api#3 Docs (draft)" }],
+  };
+  expect(applyReportEgress(report, "metadata_only", "github/acme")).toEqual({
+    done: [{ text: "github/acme: 1 done" }],
+    now: [{ text: "github/acme: 2 open" }],
+  });
+  const scrubbed = applyReportEgress(report, "scrub_local", "github/acme", {
+    default_mode: "scrub_local",
+    rules: [],
+    custom_patterns: [],
+  });
+  expect(scrubbed.done[0]!.text).not.toContain("jane.doe@example.com");
+  expect(scrubbed.now).toEqual(report.now);
+  expect(applyReportEgress(report, "allow", "github/acme")).toBe(report);
+});
+
+test("fetchStandup excludes sources blocked by egress before collecting", async () => {
+  const dir = standupRoot(
+    [
+      "sources:",
+      "  github:",
+      "    acme: { repos: [acme/api] }",
+      "relay:",
+      "  egress:",
+      "    rules:",
+      "      - { sources: [github/acme], mode: block }",
+    ].join("\n"),
+  );
+  try {
+    const result = await fetchStandup({
+      root: dir,
+      now: new Date(2026, 10, 30, 8, 0),
+      env: {},
+    });
+    expect(result).toMatchObject({ status: "noop", reason: "no github, linear, or jira source" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runStandup skips tell under an active consumer lease and notifies without one (fail-open)", async () => {
+  const dir = standupRoot("sources: {}");
+  const origLog = console.log;
+  const logs: string[] = [];
+  console.log = (m: string) => logs.push(String(m));
+  try {
+    const monday = new Date(2026, 10, 30, 8, 0);
+    const sent: string[][] = [];
+    const run = (failed: string[] = []) =>
+      runStandup({
+        dryRun: false,
+        root: dir,
+        now: monday,
+        collectFn: async () => ({ tasks: 1, done: ["Merged api#1 Fix"], now: [], failed }),
+        notifyFn: async (argv) => {
+          sent.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+      });
+
+    expect(await run()).toBe(0);
+    expect(sent).toHaveLength(1);
+
+    writeLease(dir, { ttlMs: 3_600_000, now: monday.getTime() });
+    expect(await run()).toBe(0);
+    expect(await run(["jira/acme"])).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(logs.join("\n")).toContain("standup: suppressed by active consumer lease");
+
+    writeFileSync(leasePath(dir), "{not json");
+    expect(await run()).toBe(0);
+    expect(sent).toHaveLength(2);
   } finally {
     console.log = origLog;
     rmSync(dir, { recursive: true, force: true });
