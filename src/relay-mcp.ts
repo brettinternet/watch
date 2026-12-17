@@ -32,6 +32,7 @@ import {
 import { egressBlockedError, resolveEgressMode, scrubText, scrubToolResult } from "./egress";
 import { redactSecret, relayTokenEnvName } from "./relay";
 import { type RelayActionAuditMeta, registerRelayActionTools } from "./relay-actions";
+import { type HerdrRunner, registerRelayHerdrTools } from "./relay-herdr";
 import type { gh } from "./sources/github";
 import type { jiraGet } from "./sources/jira";
 import type { linearQuery } from "./sources/linear";
@@ -325,6 +326,7 @@ export function createRelayServer(opts: {
   runLinear?: typeof linearQuery;
   runJira?: typeof jiraGet;
   sendNotify?: (argv: string[]) => Promise<{ delivered: boolean; detail: string }>;
+  runHerdr?: HerdrRunner;
 }): RelayServerHandle {
   const env = opts.env ?? process.env;
   const now = opts.now ?? Date.now;
@@ -430,6 +432,16 @@ export function createRelayServer(opts: {
     onClose: (fn) => {
       closeHandlers.push(fn);
     },
+  });
+
+  registerRelayHerdrTools(server, {
+    cfg,
+    env,
+    ...(opts.runHerdr ? { run: opts.runHerdr } : {}),
+    boundResult: (result) => boundToolResult(result, maxOutputBytes),
+    recordAudit: (tool, ok, durationMs, meta, error) =>
+      recordAudit("herdr", tool, ok, durationMs, error, meta),
+    redactError: (text) => redactSecrets(text, secrets),
   });
 
   const proxyClients = new Map<string, Promise<Client>>();

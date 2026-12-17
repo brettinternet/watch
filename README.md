@@ -624,6 +624,17 @@ For multi-host setups where a hub agent connects over SSH (zero open ports, zero
 - **Secret isolation**: proxied children receive only a minimal safe base environment (`PATH`, `HOME`, `USER`, `TMPDIR`, `LC_*`, `XDG_*`, `HUM_RUNTIME_DIR`, `NOON_STATE_DIR`) plus explicit `env_passthrough`, and never inherit `SLACK_*`, `PUSHOVER_*`, `LINEAR_*`, `JIRA_*`, `GITHUB_TOKEN`, `WATCH_RELAY_TOKEN`, or `WATCH_HEARTBEAT_*`.
 - **Lifecycle, bounding, and audit**: each proxy spawns lazily on its first tool call (evicting failed startups so retries succeed), terminates cleanly on parent stdin EOF, `SIGTERM`, or `SIGINT`, caps tool text output to 16 KiB with a truncation notice, and appends `{ at, server, tool, ok, duration_ms, error? }` to mode-`0600` `.state/mcp-audit.jsonl` (auto-pruned like `runs.jsonl`, without logging secrets or payloads).
 
+- **Native Herdr supervision (opt-in)**: `relay.herdr.enabled: true` registers `herdr_snapshot` and `herdr_read` against the local Herdr session (`herdr --session <session> ...`, argv-only, `HERDR_*` and watch secrets stripped from the child env). `herdr_read` returns at most 250 lines and requires the pane `cwd` inside `allowed_roots` whenever `allowed_roots` is set or `relay.egress` is active. `allow_mutations: true` additionally registers `herdr_open`, `herdr_agent_start`, `herdr_agent_prompt`, and `herdr_pane_close`, which require `allowed_roots` (canonical `realpath` containment), `allowed_kinds`, and refuse focused panes while `ignore_focused` is true. Every Herdr result goes through `relay.egress` (`block` and `metadata_only` refuse; `scrub_local` scrubs), the 16 KiB output bound, and `.state/mcp-audit.jsonl`.
+
+```yaml
+relay:
+    herdr:
+        enabled: true
+        session: default
+        allowed_roots: [/Users/example/dev]
+        allow_mutations: false
+```
+
 Synthetic `home-server` `triage.local.yaml` combining `sources.command` service/disk checks with proxied `hum`, `noon`, and `bl` MCP tools:
 
 ```yaml
