@@ -34,4 +34,13 @@ test("only started major or full-closure non-roadwork events with an end in an a
     now,
   );
   expect(signals.map((s) => s.stream)).toEqual(["1", "2", "3"]);
+  expect(signals[0]?.url).toBe("https://511.example.gov/Event/Incidents/1");
+  expect(signals[0]?.text).toBe("Full closure, Northbound: Crash, all lanes blocked");
+});
+
+test("omits placeholder direction values and strips trailing slash from event URLs", () => {
+  const source = { url: "https://511.example.gov/", areas: [{ lat: 40, lon: -100, km: 8 }] };
+  const [sig] = eventsToSignals("home", source, [event(42, { DirectionOfTravel: "Unknown" })], now);
+  expect(sig?.url).toBe("https://511.example.gov/Event/Incidents/42");
+  expect(sig?.text).toBe("Full closure: Crash, all lanes blocked");
 });

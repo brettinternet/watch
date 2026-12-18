@@ -67,6 +67,7 @@ export function eventsToSignals(
           e.LongitudeSecondary != null &&
           km(a.lat, a.lon, e.LatitudeSecondary, e.LongitudeSecondary) <= a.km),
     );
+  const baseUrl = source.url.replace(/\/$/, "");
   return events
     .filter(
       (e) =>
@@ -77,6 +78,9 @@ export function eventsToSignals(
     )
     .map((e) => {
       const ts = Math.max(e.Reported ?? 0, e.StartDate ?? 0);
+      const dir = e.DirectionOfTravel?.trim() ?? "";
+      const dirPart = dir && !/^(?:unknown|none|n\/a)$/i.test(dir) ? `, ${dir}` : "";
+      const headline = e.IsFullClosure ? "Full closure" : `${e.Severity} ${e.EventType}`;
       return {
         key: `${name}:${e.ID}`,
         source: name,
@@ -86,8 +90,10 @@ export function eventsToSignals(
         ts: String(ts),
         time: new Date(ts * 1000).toISOString(),
         author: e.Organization || name,
-        text: `${e.IsFullClosure ? "Full closure" : `${e.Severity} ${e.EventType}`}, ${e.DirectionOfTravel}: ${e.Description}`,
-        url: source.url,
+        text: `${headline}${dirPart}: ${e.Description}`,
+        url: Number.isFinite(e.ID)
+          ? `${baseUrl}/Event/Incidents/${encodeURIComponent(String(e.ID))}`
+          : baseUrl,
       };
     });
 }
