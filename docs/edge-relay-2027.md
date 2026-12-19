@@ -171,16 +171,16 @@ standalone_triage:
 
 ## 6. Direct Push, Durable Spool & Transport
 
-### 6.1 Ending Double Triage (`BL-41`)
+### 6.1 Ending Double Triage (`BL-41`, cutover gate `BL-47`)
 
 - With `upstream.mode: push` (or `pull` with an active `agent` lease), collectors collect, dedupe,
   prefilter, scrub, attach the node id and deterministic `tags`, and write events to the spool. The
   triage model is not called; priority, rules, quiet hours, and feedback calibration live in the
   agent's Inbox router.
-- **The switch is evidence-gated per host.** Push runs alongside local triage first, and local
-  triage is disabled for a host only after the agent's Layer-1 decisions are shown to be no worse on
-  notify-versus-ignore (the `inbox-triage` eval in `../agent` `BL-60`, or a recorded week side by
-  side).
+- **The switch is evidence-gated per host (`BL-47`).** `BL-41` supports running push alongside local
+  triage so the rest of the refactor is not blocked by a soak; `BL-47` disables local triage for a
+  host only after the agent's Layer-1 decisions are shown to be no worse on notify-versus-ignore
+  (the `inbox-triage` eval in `../agent` `BL-60`, or a recorded week side by side).
 - If the agent stays unreachable past a configured window and an event matches
   `passthrough_priority`, the relay may send a deterministic Tell alert with no model call.
 
@@ -208,10 +208,13 @@ standalone_triage:
 
 ## 7. MCP Surface for `agent`, Pi, and Claude Code
 
-- **Protocol revision (`BL-45`).** MCP `2026-07-28` is a breaking revision: a stateless core without
-  the `initialize` handshake or protocol sessions, a required `server/discover`, and Tasks and Skills
-  as official extensions. The relay servers are built on the official SDK, so this is an upgrade and
-  verification, with long-running Herdr tools moved to the Tasks extension where a client supports
+- **Protocol revision (`BL-45`, draft).** MCP `2026-07-28` is a breaking revision: a stateless core
+  without the `initialize` handshake or protocol sessions, a required `server/discover`, and Tasks
+  and Skills as official extensions. TypeScript support moves out of the retired monolithic
+  `@modelcontextprotocol/sdk` v1.x package into the split v2 packages (`@modelcontextprotocol/server`,
+  currently `@beta`). Keep in `draft` until SDK v2 exits beta and `BL-38` lands; when promoted,
+  migrate `relay-mcp`, `watch-mcp`, and `action-mcp` to `@modelcontextprotocol/server` with dual
+  legacy support and move long-running Herdr tools to the Tasks extension where a client supports
   it. `../agent` `BL-79` is the client side.
 - **Stdio (existing).** SSH tunnels and local subprocess clients, including local Pi and Claude Code
   sessions.
