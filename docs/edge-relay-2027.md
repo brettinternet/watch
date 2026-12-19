@@ -68,6 +68,10 @@ export interface NormalizedSignal {
     readonly author?: string;
     readonly channel?: string;
     readonly urgencyHint?: "low" | "normal" | "high" | "emergency";
+    /** Provenance taint for downstream PolicyGate information-flow checks. */
+    readonly taint?: "untrusted_external" | "system_local";
+    /** Deterministic event tags for reactive triggers (e.g. "pr_ci_passed", "herdr_done"). */
+    readonly triggerTags?: readonly string[];
     readonly metadata?: Record<string, string | number | boolean>;
 }
 
@@ -170,10 +174,11 @@ standalone_triage:
 ### 6.1 Eliminating Double-LLM Triage
 
 - When `upstream.mode` is `push` (or `pull` with an active `agent` lease), `packages/collectors`
-  collects, dedupes, prefilters, scrubs via `egress.ts`, and writes normalized Inbox events straight
-  to `.state/spool.sqlite`. `packages/triage` is **never invoked**, saving 100% of duplicate watch
-  LLM calls and keeping all priority/quiet-hours/feedback calibration in `agent`'s single Layer-0/1
-  inbox router.
+  collects, dedupes, prefilters, scrubs via `egress.ts`, attaches explicit provenance metadata
+  (`trust_profile`, `taint`, and deterministic `trigger_tags`), and writes normalized Inbox events
+  straight to `.state/spool.sqlite`. `packages/triage` is **never invoked**, saving 100% of
+  duplicate watch LLM calls and keeping all priority, reactive trigger, quiet-hours, and feedback
+  calibration in `agent`'s single inbox router.
 - If `agent` is unreachable beyond a configurable failover window and `passthrough_priority` matches
   (e.g., `emergency`), the relay may trigger a zero-LLM deterministic Tell fallback alert.
 
