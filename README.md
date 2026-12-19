@@ -2,6 +2,11 @@
 
 Watch noisy stuff and only get summaries about the important things.
 
+> **2027 Evolution Plan:** See [`docs/edge-relay-2027.md`](./docs/edge-relay-2027.md) for the planned
+> split into modular Bun workspace packages (`relay-core`, `collectors`, `host-tools`, `triage`),
+> Config v2 (`relay.yaml`), consolidated host-bridge tools, offline SQLite spool, and PQ-safe relay
+> transport.
+
 Every 15 minutes a [Noon](https://github.com/brettinternet/noon) job collects new signals (Slack, GitHub, Linear, Jira, mail, weather, traffic, news, …), one tool-less Claude or Pi call groups and prioritizes them, and [Tell](https://github.com/brettinternet/tell) sends one Pushover notification:
 
 ```text
