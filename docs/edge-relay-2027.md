@@ -1,64 +1,63 @@
 # 2027 Edge Relay & Collector Architecture
 
-This document defines the evolution of `watch` from a single-process 15-minute triage script
-(`src/main.ts` 48 KB, `src/config.ts` 36 KB) into a modular **Host Edge Relay & Collector Runtime**
-that projects machine-scoped tools and signals into `../agent`, `pi`, and `claude` while preserving
-strict per-host secret isolation and egress scrubbing.
+This document defines the evolution of `watch` from a single-process triage script into a modular
+**host relay and collector runtime**: one audited daemon per machine that projects that machine's
+signals, tools, and (later) skills into `../agent`, Pi, and Claude Code, while keeping per-host
+secret isolation and egress scrubbing. It is the design reference for the `edge-relay-2027` backlog
+milestone, and the counterpart of `../agent/docs/harness-2027.md`.
 
-It resolves `BL-33` by keeping the `watch` repository (preserving Git history, clones, and Noon
-schedules) while reorganizing internals into four clean Bun workspace packages with an optional
-`relay` CLI entrypoint.
+It resolves `BL-33` by keeping the `watch` repository and its name (history, clones, and Noon
+schedules are preserved) and reorganizing `src/` into four modules with enforced boundaries.
 
 ## 1. Problems Solved
 
-1. **Duplicate Host Bridges:** `../agent/src/mcp/host-bridge.ts` (1,266 LOC) and
-   `watch/src/relay-mcp.ts` + `relay-herdr*.ts` both run on hosts, expose MCP tools, and forward
-   Herdr events to Agent Inbox. Consolidating host-native tools (`macos`, `presence`, `repos`,
-   `tell`, `herdr`) into `watch` lets every machine run **one** audited edge daemon.
-2. **Double-LLM Triage Cost & Drift:** Today `watch/src/llm.ts` runs 2-pass LLM triage and then
-   `../agent/src/inbox/triage.ts` runs Layer-1 triage on the same deltas. When feeding `agent`,
-   `watch` should run purely deterministic collection + dedupe + egress scrubbing and push straight
-   to Agent Inbox.
-3. **Monolithic Source & Config Wiring:** Adding a new signal source or host tool currently edits
-   `src/config.ts`, `src/main.ts`, `src/doctor.ts`, and MCP handlers. Moving to self-registering
-   `Collector` and `HostTool` modules cuts boilerplate and enforces uniform secret isolation.
-4. **Roaming Laptop Fragility:** LAN SSH pulls and unspooled HTTP pushes drop events during laptop
-   sleep or off-LAN transitions. A local SQLite spool + post-quantum signed HTTPS push fixes both.
+1. **Double model triage.** `src/llm.ts` runs two triage passes and then `../agent` runs Layer-1
+   triage on the same deltas. When the agent is the consumer, the relay should collect, dedupe,
+   scrub, and push, with no model call.
+2. **Lost events on roaming laptops.** LAN SSH pulls and unspooled HTTP pushes drop events across
+   sleep and network changes. A local SQLite spool fixes this.
+3. **Duplicate host bridges.** `../agent/src/mcp/host-bridge.ts` and `src/relay-mcp.ts` with
+   `src/relay-herdr*.ts` both run on hosts, expose MCP tools, and forward Herdr events. Each machine
+   should run one audited daemon.
+4. **Per-source wiring.** Adding a source or host tool edits `src/config.ts`, `src/main.ts`,
+   `src/doctor.ts`, and MCP handlers. Self-registering modules remove that and make secret isolation
+   uniform.
 
-## 2. Bun Workspace Package Topology
+The order of work follows the order of value: the spool and push mode first (`BL-41`), on today's
+code, then the restructure.
+
+## 2. Module Topology (`BL-38`)
 
 ```text
-watch/
-  packages/
-    relay-core/     # Zero-LLM trust kernel: egress/PHI scrub, MCP gateway, SQLite spool,
-                    # Inbox client, leases, secret-free actions, ML-DSA-65 envelope signing
-    collectors/     # Uniform Collector<TConfig> SDK + all signal sources + cursor store
-    host-tools/     # Opt-in host capabilities: herdr, macos (JXA), presence, repos, tell
-    triage/         # Optional standalone 2-pass LLM triage, followups, agenda, standup, Tell
+watch/src/
+  core/         # Zero-LLM trust kernel: egress scrub, MCP gateway, spool, Inbox client,
+                # leases, secret-free actions, audit log
+  collectors/   # Collector contract, all signal sources, cursor store, prefiltering
+  host-tools/   # Opt-in host capabilities: herdr, macos (JXA), presence, repos, tell
+  triage/       # Optional standalone model triage, followups, agenda, standup, Tell delivery
 ```
-
-### Strict Dependency Direction
 
 ```text
   triage ─────┐
               ▼
-  collectors ─┴─▶ relay-core ◀─ host-tools
+  collectors ─┴─▶ core ◀─ host-tools
 ```
 
-- `packages/relay-core` has **zero LLM dependencies** and **zero macOS-specific assumptions** so it
-  runs identically on a work Mac, personal Mac, Linux workstation, or home server.
-- A host that only needs MCP proxying, Herdr forwarding, or desk presence runs `relay-core` +
-  `host-tools` with zero collector or triage overhead.
+- The direction is enforced by an import-boundary test: `core` cannot import a model client,
+  `triage`, or `collectors`. That gives the security property without four `package.json` files,
+  four tsconfigs, and workspace linking.
+- A module becomes a workspace package only when something outside this repository consumes it.
+- `core` has no macOS-specific assumptions, so it runs the same on a work Mac, a personal Mac, a
+  Linux workstation, or a home server. A host that needs only MCP proxying, Herdr forwarding, or
+  presence enables only `core` and `host-tools` in configuration.
 
-## 3. Uniform `Collector<TConfig>` Plugin Interface (`packages/collectors`)
+## 3. Collector Contract (`BL-39`)
 
-Every source currently under `src/sources/` (`slack`, `github`, `linear`, `jira`, `betterstack`,
-`rootly`, `mail`, `usps`, `weather`, `traffic`, `earthquake`, `airquality`, `hackernews`, `feed`,
-`kev`, `dependabot`, `command`) implements one declarative module:
+Every source under `src/sources/` implements one declarative module:
 
 ```ts
 export interface NormalizedSignal {
-    readonly id: string; // stable source-unique key for dedupe & cursors
+    readonly id: string; // stable source-unique key for dedupe and cursors
     readonly sourceKind: string; // e.g. "slack", "github", "linear", "traffic"
     readonly instance: string; // named config instance, e.g. "acme"
     readonly timestamp: string; // ISO-8601 UTC
@@ -68,17 +67,15 @@ export interface NormalizedSignal {
     readonly author?: string;
     readonly channel?: string;
     readonly urgencyHint?: "low" | "normal" | "high" | "emergency";
-    /** Provenance taint for downstream PolicyGate information-flow checks. */
-    readonly taint?: "untrusted_external" | "system_local";
-    /** Deterministic event tags for reactive triggers (e.g. "pr_ci_passed", "herdr_done"). */
-    readonly triggerTags?: readonly string[];
+    /** Deterministic event tags for hub-side rules (e.g. "pr_ci_passed", "agent_done"). */
+    readonly tags?: readonly string[];
     readonly metadata?: Record<string, string | number | boolean>;
 }
 
 export interface CollectorModule<TConfig = unknown> {
     readonly kind: string;
     readonly configSchema: z.ZodType<TConfig>;
-    /** Explicit env prefix allowlist (e.g. "SLACK_", "LINEAR_"). Undefined = zero secrets passed. */
+    /** Explicit env prefix allowlist (e.g. "SLACK_", "LINEAR_"). Undefined = no secrets passed. */
     readonly secretEnvPrefix?: string;
     readonly defaultSchedule?: string | false;
     readonly collect: (ctx: CollectorContext<TConfig>) => Promise<CollectorResult>;
@@ -90,41 +87,46 @@ export interface CollectorModule<TConfig = unknown> {
 }
 ```
 
-- Secret isolation stays fail-closed: each collector instance receives _only_ `PREFIX_<INSTANCE>_*`
-  variables from Varlock, never the full process environment.
-- Deterministic prefiltering, cursor advancement, and egress/PHI scrubbing run uniformly in
-  `relay-core` before any signal enters the spool or standalone triage.
+- Secret isolation stays fail-closed: each collector instance receives only its own
+  `PREFIX_<INSTANCE>_*` variables from Varlock, never the full process environment.
+- Prefiltering, cursor advancement, and egress scrubbing run uniformly in the collector runner
+  before a signal enters the spool or standalone triage.
+- **A signal carries no trust or taint field.** A sender must not be able to declare its own content
+  trusted. The hub maps the authenticated node to a trust profile and labels
+  (`../agent/docs/harness-2027.md` §9). `tags` are facts about the event, not claims about trust.
 
-## 4. Consolidated Host Capabilities (`packages/host-tools`)
+## 4. Host Capabilities (`BL-42`)
 
-Absorbs `../agent/src/mcp/host-bridge.ts` and unifies it with `watch`'s existing `relay-herdr*` and
-`relay-mcp.ts` under one mode-0600 audit log (`.state/mcp-audit.jsonl`) and egress scrubber:
+Absorbs `../agent/src/mcp/host-bridge.ts` and unifies it with the existing `relay-herdr*` and
+`relay-mcp.ts` under one mode-0600 audit log (`.state/mcp-audit.jsonl`) and one egress scrubber:
 
-| Module     | Capability                                                                                    | Trust / Platform Gate                              |
-| ---------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `herdr`    | Workspace snapshots, pane read/control, blocked + long-running completion forwarder (`BL-37`) | macOS / Linux; explicit allowlist                  |
-| `macos`    | Argv-only JXA tools (Calendar, Reminders, Notes, Mail, Contacts, iMessage) + TCC check        | macOS only; opt-in per tool group                  |
-| `presence` | Desk idle heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed to Agent Inbox             | Opt-in; sends only `active \| away` + idle seconds |
-| `repos`    | Read-only `git_inspect` with strict sensitive-path denylist                                   | Explicit allowlisted repo roots only               |
-| `tell`     | Local notification escalation bridge (`tell --json notify`)                                   | Opt-in                                             |
+| Module     | Capability                                                                               | Gate                                                 |
+| ---------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `herdr`    | Workspace snapshots, pane read and control, blocked and long-running forwarder (`BL-37`) | macOS or Linux; explicit allowlist                   |
+| `macos`    | Argv-only JXA tools (Calendar, Reminders, Notes, Mail, Contacts, iMessage), TCC check    | macOS only; opt-in per tool group                    |
+| `presence` | Desk idle heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool     | Opt-in; sends only `active \| away` and idle seconds |
+| `repos`    | Read-only `git_inspect` with a sensitive-path denylist                                   | Allowlisted repository roots only                    |
+| `tell`     | Local notification escalation (`tell --json notify`)                                     | Opt-in                                               |
 
-## 5. Config v2 Redesign (`relay.yaml` / `relay.local.yaml`)
+Tests move with the code: the host bridge's unauthorized-path and unsafe-argument tests come with
+each tool. Once this has soaked, `../agent` retires its host bridge (`../agent` `BL-66`).
 
-Replaces the monolithic 36 KB `src/config.ts` and `triage.yaml` with `schema_version: 2`, where each
-collector and host-tool validates its own sub-schema:
+## 5. Config v2 (`BL-40`)
+
+After collectors own their schemas, `relay.yaml` and `relay.local.yaml` replace the monolithic
+`src/config.ts` and `triage.yaml`:
 
 ```yaml
 schema_version: 2
 
 node:
     id: work-mac
-    trust_profile: restricted # standard | restricted
-    egress_mode: strict # strict (PHI/secret scrub + field allowlist) | standard
+    egress_mode: strict # strict (scrub + field allowlist) | standard
 
 upstream:
     mode: push # standalone | push | pull
-    inbox_url: https://agent.example.ts.net/v1/events
-    transport: https_signed # ssh_pq | https_signed
+    inbox_url: https://agent.example.test/v1/events
+    transport: https # https | ssh_pq
     passthrough_priority: emergency
     spool_max_events: 5000
 
@@ -133,8 +135,6 @@ collectors:
         acme: { url: https://acme.slack.com, mentions_only: true }
     github:
         acme: { repos: [acme/web], events: [review, ci_failed, merged] }
-    linear:
-        acme: {}
     traffic:
         home: { url: https://511.example.gov, areas: [{ lat: 0.0, lon: 0.0, km: 10 }] }
 
@@ -143,72 +143,82 @@ host_tools:
         enabled: true
         forward_blocked: true
         forward_long_completions: true
-        long_run_min_seconds: 120
     macos:
         enabled: false
         groups: [calendar, reminders, notes]
     presence:
         enabled: true
         interval_seconds: 60
-        idle_threshold_seconds: 300
     repos:
         enabled: true
         roots: [~/dev/acme]
 
 mcp_proxies:
     bl: { command: [mise, exec, backlog, --, bl, mcp], read_only: true }
-    noon: { command: [mise, exec, noon, --, noon, mcp], read_only: true }
 
-# Only evaluated when upstream.mode == "standalone" (or emergency fallback):
+# Only evaluated when upstream.mode is "standalone" (or as the emergency fallback):
 standalone_triage:
     enabled: false
-    llm: { agent: pi, args: [--model, sonnet], fast_args: [--model, haiku] }
-    notify: { min_priority: normal }
 ```
 
-- Ship `task config:migrate` (`scripts/migrate-config-v2.ts`) to convert `triage.local.yaml` into
-  `relay.local.yaml` with a diff preview. Runtime fails closed on v1 configs with migration guidance.
+- Each collector and host-tool block is validated by its module's schema.
+- The loader fails closed on a v1 file with a message that points to a documented v1-to-v2 key
+  mapping. No v1 code path remains.
+- There is no shipped migration tool: a handful of local files across a few hosts are migrated once
+  by hand and validated by `task doctor`.
+- The node does not declare its own trust profile. `egress_mode` controls what the relay scrubs
+  locally; the hub decides how far to trust what arrives.
 
-## 6. Direct Collector Push, Durable Offline Spool & PQ-Safe Transport
+## 6. Direct Push, Durable Spool & Transport
 
-### 6.1 Eliminating Double-LLM Triage
+### 6.1 Ending Double Triage (`BL-41`)
 
-- When `upstream.mode` is `push` (or `pull` with an active `agent` lease), `packages/collectors`
-  collects, dedupes, prefilters, scrubs via `egress.ts`, attaches explicit provenance metadata
-  (`trust_profile`, `taint`, and deterministic `trigger_tags`), and writes normalized Inbox events
-  straight to `.state/spool.sqlite`. `packages/triage` is **never invoked**, saving 100% of
-  duplicate watch LLM calls and keeping all priority, reactive trigger, quiet-hours, and feedback
-  calibration in `agent`'s single inbox router.
-- If `agent` is unreachable beyond a configurable failover window and `passthrough_priority` matches
-  (e.g., `emergency`), the relay may trigger a zero-LLM deterministic Tell fallback alert.
+- With `upstream.mode: push` (or `pull` with an active `agent` lease), collectors collect, dedupe,
+  prefilter, scrub, attach the node id and deterministic `tags`, and write events to the spool. The
+  triage model is not called; priority, rules, quiet hours, and feedback calibration live in the
+  agent's Inbox router.
+- **The switch is evidence-gated per host.** Push runs alongside local triage first, and local
+  triage is disabled for a host only after the agent's Layer-1 decisions are shown to be no worse on
+  notify-versus-ignore (the `inbox-triage` eval in `../agent` `BL-60`, or a recorded week side by
+  side).
+- If the agent stays unreachable past a configured window and an event matches
+  `passthrough_priority`, the relay may send a deterministic Tell alert with no model call.
 
-### 6.2 SQLite Spool (`.state/spool.sqlite`)
+### 6.2 SQLite Spool (`BL-41`)
 
-- Mode `0600` SQLite WAL table (`outbound_events`: `seq`, `idempotency_key`, `event_json`,
-  `created_at_ms`, `attempts`, `next_retry_ms`, `delivered_at_ms`).
-- Survives laptop sleep, Wi-Fi drops, and `agent` container restarts; replays strictly in-order with
-  idempotency keys so Agent Inbox deduplicates cleanly.
+- A mode-0600 SQLite WAL table (`outbound_events`: `seq`, `idempotency_key`, `event_json`,
+  `created_at_ms`, `attempts`, `next_retry_ms`, `delivered_at_ms`) in `.state/spool.sqlite`.
+- It survives sleep, network drops, and agent restarts, and replays in order with idempotency keys
+  so the Inbox deduplicates.
 
-### 6.3 Post-Quantum Authenticated Transport
+### 6.3 Transport (`BL-43`, deferred)
 
-- **SSH tier (`ssh_pq`):** Continues requiring post-quantum hybrid key exchange
-  (`mlkem768x25519-sha256` with `sntrup761x25519-sha512@openssh.com` fallback where OpenSSH
-  requires it).
-- **HTTPS tier (`https_signed`):** For roaming laptops over Tailscale/LAN, each Edge Relay node
-  holds a per-host **ML-DSA-65** signing keypair (mode `0600` in `.state/node-key.json`) whose
-  public key is pinned in `agent`'s `policy.hosts.<node_id>`. Every `POST /v1/events` batch is
-  signed over `SHA-256(node_id || 0x00 || monotonic_seq || 0x00 || timestamp_ms || 0x00 || JCS(body))`
-  and verified by `agent` with monotonic sequence and 5-minute clock-skew anti-replay checks.
-- **Transport constraint note:** If an external HTTPS reverse proxy or TLS runtime only supports
-  classical TLS key exchange, document the constraint explicitly and require either Tailscale
-  overlay encryption + ML-DSA-65 authentication or an ML-KEM-768 hybrid tunnel (`ssh_pq` / PQ TLS
-  1.3) rather than silently relying on classical TLS alone.
+- **Today:** per-client bearer tokens over an overlay network or LAN, or `ssh_pq` with post-quantum
+  hybrid key exchange (`mlkem768x25519-sha256`, with `sntrup761x25519-sha512@openssh.com` where
+  OpenSSH requires it). Bearer tokens authenticate the node and idempotency keys deduplicate
+  replays.
+- **Signed envelopes** add key pinning and resistance to a leaked hub-side token. They stay in
+  draft until the spool has run daily and shown the existing scheme falls short. If built: a
+  per-node ML-DSA-65 key (native in Bun 1.4 and later, no library) signs
+  `SHA-256(node_id || 0x00 || monotonic_seq || 0x00 || timestamp_ms || 0x00 || JCS(body))`, and the
+  agent verifies it with a monotonic sequence and a 5-minute skew bound (`../agent` `BL-74`).
+  HMAC-SHA-256 over the existing per-client secret is the symmetric alternative.
+- **Constraint to document:** an external TLS proxy that offers only classical key exchange must be
+  paired with an overlay or a hybrid post-quantum tunnel, not trusted alone.
 
-## 7. Universal MCP Surface (`agent`, `pi`, and `claude`)
+## 7. MCP Surface for `agent`, Pi, and Claude Code
 
-- `packages/relay-core` serves the exact same egress-scrubbed, mode-0600 audited tool surface over:
-    1. **Stdio MCP** (existing, for SSH tunnels and local subprocess clients).
-    2. **Optional Streamable HTTP MCP** (loopback or Tailscale-only, token/ML-DSA-authenticated,
-       per-client tool allowlists) so daily coding sessions in both **Pi** and **Claude Code** can
-       safely query scrubbed work/home collectors, Herdr workspaces, and proxied tools without
-       duplicating credentials into coding-agent environments.
+- **Protocol revision (`BL-45`).** MCP `2026-07-28` is a breaking revision: a stateless core without
+  the `initialize` handshake or protocol sessions, a required `server/discover`, and Tasks and Skills
+  as official extensions. The relay servers are built on the official SDK, so this is an upgrade and
+  verification, with long-running Herdr tools moved to the Tasks extension where a client supports
+  it. `../agent` `BL-79` is the client side.
+- **Stdio (existing).** SSH tunnels and local subprocess clients, including local Pi and Claude Code
+  sessions.
+- **Streamable HTTP (`BL-44`, draft).** A loopback- or tailnet-only server for remote coding
+  sessions, backed by the same tool registry, scrubber, and audit log, with per-client bearer
+  authentication, strict `Origin` validation, and per-client tool allowlists.
+- **Skills (`BL-46`, draft).** The Skills extension (`io.modelcontextprotocol/skills`) lets a relay
+  serve host-scoped Agent Skills as `skill://` resources, so a host can ship the runbook for its own
+  tools to every harness that connects. Consumers treat served skills as untrusted input: they never
+  widen tool or filesystem permissions, and the allowlist stays on the consuming side.
