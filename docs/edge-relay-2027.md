@@ -208,14 +208,16 @@ standalone_triage:
 
 ## 7. MCP Surface for `agent`, Pi, and Claude Code
 
-- **Protocol revision (`BL-45`, draft).** MCP `2026-07-28` is a breaking revision: a stateless core
-  without the `initialize` handshake or protocol sessions, a required `server/discover`, and Tasks
-  and Skills as official extensions. TypeScript support moves out of the retired monolithic
-  `@modelcontextprotocol/sdk` v1.x package into the split v2 packages (`@modelcontextprotocol/server`,
-  currently `@beta`). Keep in `draft` until SDK v2 exits beta and `BL-38` lands; when promoted,
-  migrate `relay-mcp`, `watch-mcp`, and `action-mcp` to `@modelcontextprotocol/server` with dual
-  legacy support and move long-running Herdr tools to the Tasks extension where a client supports
-  it. `../agent` `BL-79` is the client side.
+- **Protocol revision (`BL-45`, after `BL-38`).** MCP `2026-07-28` is a breaking revision, final
+  since July 2026: a stateless core without the `initialize` handshake or protocol sessions, a
+  required `server/discover`, and Tasks and Skills as official extensions. TypeScript support for it
+  lives only in the split v2 packages (`@modelcontextprotocol/server`, the stable line); the
+  monolithic `@modelcontextprotocol/sdk` v1.x used here is a maintenance line that stops at
+  `2025-11-25`, with fixes promised for at least six months after the v2 release of 2026-07-27.
+  Nothing needs `2026-07-28` yet, so the migration waits for the module restructure and no longer:
+  move `relay-mcp`, `watch-mcp`, and `action-mcp` to `@modelcontextprotocol/server` with dual legacy
+  support, and move long-running Herdr tools to the Tasks extension where a client supports it.
+  `../agent` `BL-79` is the client side.
 - **Stdio (existing).** SSH tunnels and local subprocess clients, including local Pi and Claude Code
   sessions.
 - **Streamable HTTP (`BL-44`, draft).** A loopback- or tailnet-only server for remote coding
