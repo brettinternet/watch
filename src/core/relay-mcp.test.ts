@@ -27,10 +27,7 @@ import {
 } from "./relay-mcp";
 
 const BASE_CONFIG = {
-  version: 1 as const,
-  llm: {},
-  categories: { fyi: "fyi" },
-  notify: {},
+  schema_version: 2 as const,
 };
 
 const FAKE_MCP_CHILD_SOURCE = `
@@ -115,8 +112,8 @@ function writeFakeChild(dir: string): string {
 function seedPrimary(localYaml: string): string {
   const dir = mkdtempSync(join(tmpdir(), "watch-relay-mcp-test-"));
   mkdirSync(join(dir, ".state"), { recursive: true });
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
-  writeFileSync(join(dir, "triage.local.yaml"), localYaml);
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
+  writeFileSync(join(dir, "relay.local.yaml"), localYaml);
   return dir;
 }
 
@@ -143,85 +140,65 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<boolean> {
   return !isPidAlive(pid);
 }
 
-test("relay.mcp.proxies schema validates argv commands, exact allow_tools, collisions, and blocked env_passthrough", () => {
+test("mcp_proxies schema validates argv commands, exact allow_tools, collisions, and blocked env_passthrough", () => {
   const valid = Config.parse({
     ...BASE_CONFIG,
-    relay: {
-      mcp: {
-        proxies: {
-          hum: { command: ["hum", "mcp"], allow_tools: ["status", "list"] },
-          noon: { command: ["noon", "mcp"], allow_tools: ["list"], timeout: "10s" },
-          bl: {
-            command: ["mise", "exec", "backlog", "--", "bl", "mcp"],
-            cwd: "~/dev/ops",
-            allow_tools: ["show"],
-            env_passthrough: ["BACKLOG_DIR"],
-          },
-        },
+    mcp_proxies: {
+      hum: { command: ["hum", "mcp"], allow_tools: ["status", "list"] },
+      noon: { command: ["noon", "mcp"], allow_tools: ["list"], timeout: "10s" },
+      bl: {
+        command: ["mise", "exec", "backlog", "--", "bl", "mcp"],
+        cwd: "~/dev/ops",
+        allow_tools: ["show"],
+        env_passthrough: ["BACKLOG_DIR"],
       },
     },
   });
-  expect(valid.relay?.mcp?.proxies.hum?.timeout).toBe(20_000);
-  expect(valid.relay?.mcp?.proxies.noon?.timeout).toBe(10_000);
-  expect(valid.relay?.mcp?.proxies.bl?.env_passthrough).toEqual(["BACKLOG_DIR"]);
+  expect(valid.mcp_proxies.hum?.timeout).toBe(20_000);
+  expect(valid.mcp_proxies.noon?.timeout).toBe(10_000);
+  expect(valid.mcp_proxies.bl?.env_passthrough).toEqual(["BACKLOG_DIR"]);
 
   const badCases: unknown[] = [
     // Shell string command instead of argv
-    { relay: { mcp: { proxies: { hum: { command: "hum mcp", allow_tools: ["status"] } } } } },
+    { mcp_proxies: { hum: { command: "hum mcp", allow_tools: ["status"] } } },
     // Empty command array
-    { relay: { mcp: { proxies: { hum: { command: [], allow_tools: ["status"] } } } } },
+    { mcp_proxies: { hum: { command: [], allow_tools: ["status"] } } },
     // Empty allow_tools
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: [] } } } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: [] } } },
     // Missing allow_tools
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"] } } } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"] } } },
     // Wildcards and non-exact tool names
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["*"] } } } } },
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status*"] } } } } },
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["stat?s"] } } } } },
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a,b"] } } } } },
-    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a b"] } } } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["*"] } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status*"] } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["stat?s"] } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a,b"] } } },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a b"] } } },
     // Duplicate allow_tools
-    {
-      relay: {
-        mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status", "status"] } } },
-      },
-    },
+    { mcp_proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status", "status"] } } },
     // Cross-proxy namespaced collision (a_b + c === a + b_c)
     {
-      relay: {
-        mcp: {
-          proxies: {
-            a_b: { command: ["a"], allow_tools: ["c"] },
-            a: { command: ["b"], allow_tools: ["b_c"] },
-          },
-        },
+      mcp_proxies: {
+        a_b: { command: ["a"], allow_tools: ["c"] },
+        a: { command: ["b"], allow_tools: ["b_c"] },
       },
     },
     // Blocked secret env vars in env_passthrough
     {
-      relay: {
-        mcp: {
-          proxies: {
-            hum: {
-              command: ["hum", "mcp"],
-              allow_tools: ["status"],
-              env_passthrough: ["SLACK_ACME_XOXC_TOKEN"],
-            },
-          },
+      mcp_proxies: {
+        hum: {
+          command: ["hum", "mcp"],
+          allow_tools: ["status"],
+          env_passthrough: ["SLACK_ACME_XOXC_TOKEN"],
         },
       },
     },
     {
-      relay: {
-        token_env: "CUSTOM_RELAY_SECRET",
-        mcp: {
-          proxies: {
-            hum: {
-              command: ["hum", "mcp"],
-              allow_tools: ["status"],
-              env_passthrough: ["CUSTOM_RELAY_SECRET"],
-            },
-          },
+      upstream: { token_env: "CUSTOM_RELAY_SECRET" },
+      mcp_proxies: {
+        hum: {
+          command: ["hum", "mcp"],
+          allow_tools: ["status"],
+          env_passthrough: ["CUSTOM_RELAY_SECRET"],
         },
       },
     },
@@ -256,10 +233,12 @@ test("proxyEnv preserves safe base vars and passthrough while stripping all watc
     },
     ["SAFE_CUSTOM", "SLACK_ACME_XOXC_TOKEN", "WATCH_RELAY_TOKEN", "CUSTOM_RELAY_TOK"],
     {
-      enabled: false,
+      mode: "standalone",
+      transport: "https",
       token_env: "CUSTOM_RELAY_TOK",
       timeout: 8000,
       passthrough_priority: "emergency",
+      spool_max_events: 5000,
       min_priority: "low",
       triage_mode: "full",
     },
@@ -287,31 +266,27 @@ test("relay MCP composes watch + proxied tools with lazy spawn, allowlist, secre
   mkdirSync(workCwd);
 
   writeFileSync(
-    join(dir, "triage.local.yaml"),
+    join(dir, "relay.local.yaml"),
     JSON.stringify({
-      relay: {
-        mcp: {
-          proxies: {
-            hum: {
-              command: [process.execPath, script, "--spawn-log", humSpawnLog],
-              cwd: workCwd,
-              allow_tools: ["status", "big", "fail"],
-              env_passthrough: ["SAFE_EXTRA"],
-              timeout: "10s",
-            },
-            noon: {
-              command: [
-                process.execPath,
-                script,
-                "--spawn-log",
-                noonSpawnLog,
-                "--fail-once",
-                noonFailOnce,
-              ],
-              allow_tools: ["status"],
-              timeout: "10s",
-            },
-          },
+      mcp_proxies: {
+        hum: {
+          command: [process.execPath, script, "--spawn-log", humSpawnLog],
+          cwd: workCwd,
+          allow_tools: ["status", "big", "fail"],
+          env_passthrough: ["SAFE_EXTRA"],
+          timeout: "10s",
+        },
+        noon: {
+          command: [
+            process.execPath,
+            script,
+            "--spawn-log",
+            noonSpawnLog,
+            "--fail-once",
+            noonFailOnce,
+          ],
+          allow_tools: ["status"],
+          timeout: "10s",
         },
       },
     }),
@@ -448,17 +423,13 @@ test("relay-mcp stdio entrypoint emits strictly valid JSON-RPC on stdout and ter
   const spawnLog = join(dir, "bl-spawns.log");
 
   writeFileSync(
-    join(dir, "triage.local.yaml"),
+    join(dir, "relay.local.yaml"),
     JSON.stringify({
-      relay: {
-        mcp: {
-          proxies: {
-            bl: {
-              command: [process.execPath, script, "--spawn-log", spawnLog],
-              allow_tools: ["status"],
-              timeout: "10s",
-            },
-          },
+      mcp_proxies: {
+        bl: {
+          command: [process.execPath, script, "--spawn-log", spawnLog],
+          allow_tools: ["status"],
+          timeout: "10s",
         },
       },
     }),
@@ -581,9 +552,9 @@ test("relay standup_report honors mcp_tools block rules and scrubs results under
     return { dir, client, close: () => Promise.all([client.close(), handle.close()]) };
   };
 
-  const scrubbed = await connect({ relay: { egress: { default_mode: "scrub_local" } } });
+  const scrubbed = await connect({ node: { egress: { default_mode: "scrub_local" } } });
   const blocked = await connect({
-    relay: { egress: { rules: [{ mcp_tools: ["standup_report"], mode: "block" }] } },
+    node: { egress: { rules: [{ mcp_tools: ["standup_report"], mode: "block" }] } },
   });
   try {
     const names = (await scrubbed.client.listTools()).tools.map((t) => t.name);

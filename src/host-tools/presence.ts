@@ -5,11 +5,60 @@
  * mode-0600 `.state/mcp-audit.jsonl` with zero secret leakage.
  */
 import { join, resolve } from "node:path";
+import { z } from "zod";
 import { appendAuditLog, type McpAuditEntry, mcpAuditPath } from "../core/audit";
-import { type Config, loadConfig } from "../core/config";
+import {
+  type Config,
+  Duration,
+  EnvVarName,
+  loadConfig,
+  registerHostToolSchema,
+} from "../core/config";
 import { normalizeInboxEventsUrl, redactSecret, relayHost } from "../core/relay";
 import { type EventSpool, openSpool } from "../core/spool";
 import { brokeredCommandRunner, type CommandRunner } from "./runner";
+
+/** Opt-in desk presence heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool. */
+export const PresenceConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    inbox_url: z
+      .url()
+      .refine(
+        (u) => /^https?:\/\//i.test(u),
+        "host_tools.presence.inbox_url must use http:// or https://",
+      )
+      .optional(),
+    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
+    interval: Duration.optional(),
+    interval_seconds: z.number().int().positive().optional(),
+    idle_threshold: Duration.prefault("5m"),
+    ttl: Duration.prefault("3m"),
+    timeout: Duration.prefault("10s"),
+  })
+  .strict()
+  .transform((p) => {
+    const interval =
+      p.interval ?? (p.interval_seconds !== undefined ? p.interval_seconds * 1_000 : 60_000);
+    return {
+      enabled: p.enabled,
+      ...(p.inbox_url !== undefined ? { inbox_url: p.inbox_url } : {}),
+      token_env: p.token_env,
+      interval,
+      idle_threshold: p.idle_threshold,
+      ttl: p.ttl,
+      timeout: p.timeout,
+    };
+  });
+export type PresenceConfig = z.infer<typeof PresenceConfigSchema>;
+
+declare module "../core/config" {
+  interface HostToolConfigMap {
+    presence: PresenceConfig;
+  }
+}
+
+registerHostToolSchema("presence", PresenceConfigSchema);
 
 const PROBE_TIMEOUT_MS = 3_000;
 const DEFAULT_INTERVAL_MS = 60_000;
@@ -233,13 +282,13 @@ export type PresenceReporterHandle = {
  * minimal `{ state, idle_seconds }` heartbeats through the durable SQLite spool.
  */
 export function createPresenceReporter(opts: PresenceReporterOptions): PresenceReporterHandle {
-  const pCfg = opts.cfg.relay?.presence;
+  const pCfg = opts.cfg.host_tools.presence;
   const env = opts.env ?? process.env;
   const rawUrl =
-    opts.inboxUrl ?? pCfg?.inbox_url ?? opts.cfg.relay?.inbox_url ?? opts.cfg.relay?.url;
+    opts.inboxUrl ?? pCfg?.inbox_url ?? opts.cfg.upstream.inbox_url ?? opts.cfg.upstream.url;
   if (!rawUrl) {
     throw new Error(
-      "Agent Inbox URL is required for desk presence (relay.presence.inbox_url or relay.inbox_url)",
+      "Agent Inbox URL is required for desk presence (host_tools.presence.inbox_url or upstream.inbox_url)",
     );
   }
   const endpoint = normalizeInboxEventsUrl(rawUrl);
@@ -249,7 +298,7 @@ export function createPresenceReporter(opts: PresenceReporterOptions): PresenceR
     throw new Error(`Agent Inbox bearer token is missing (set ${tokenEnvName})`);
   }
 
-  const host = relayHost(opts.cfg.relay);
+  const host = relayHost(opts.cfg.node);
   const intervalMs = Math.max(1_000, pCfg?.interval ?? DEFAULT_INTERVAL_MS);
   const idleThresholdSeconds = Math.max(
     1,
@@ -267,9 +316,7 @@ export function createPresenceReporter(opts: PresenceReporterOptions): PresenceR
   const ownedSpool = opts.spool
     ? undefined
     : openSpool(join(opts.stateDir, "spool.sqlite"), {
-        ...(opts.cfg.relay?.spool_max_events !== undefined
-          ? { maxEvents: opts.cfg.relay.spool_max_events }
-          : {}),
+        maxEvents: opts.cfg.upstream.spool_max_events,
       });
   const spool = opts.spool ?? ownedSpool!;
 

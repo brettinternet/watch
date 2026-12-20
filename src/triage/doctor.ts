@@ -7,7 +7,7 @@
  */
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { type Config, expand, loadConfig, sourceIds } from "../core/config";
+import { type Config, effectiveEgress, expand, loadConfig, sourceIds } from "../core/config";
 import { formatLease, readLease } from "../core/lease";
 import { formatPause, readPause } from "../core/pause";
 import {
@@ -74,8 +74,8 @@ export function pauseCheck(
     : { status: "ok", detail: "not paused" };
 }
 
-export function egressCheck(relay: Config["relay"]): { status: "ok" | "warn"; detail: string } {
-  const egress = relay?.egress;
+export function egressCheck(node?: Config["node"]): { status: "ok" | "warn"; detail: string } {
+  const egress = effectiveEgress(node);
   if (!egress) {
     return { status: "ok", detail: "default_mode allow · 0 rules (not configured)" };
   }
@@ -89,22 +89,52 @@ export function egressCheck(relay: Config["relay"]): { status: "ok" | "warn"; de
   };
 }
 
+export function configCheck(root: string): {
+  status: "ok" | "fail";
+  detail: string;
+  cfg?: Config;
+} {
+  try {
+    const cfg = loadConfig(root);
+    const collectors = sourceIds(cfg);
+    const hostTools = Object.entries(cfg.host_tools)
+      .filter(([, v]) => Boolean((v as { enabled?: boolean } | undefined)?.enabled))
+      .map(([k]) => k);
+    const proxies = Object.keys(cfg.mcp_proxies);
+    if (collectors.length === 0 && hostTools.length === 0 && proxies.length === 0) {
+      return {
+        status: "fail",
+        detail: "no collectors, host_tools, or mcp_proxies configured; add one to relay.local.yaml",
+        cfg,
+      };
+    }
+    const parts = [`schema v${cfg.schema_version}`, `mode ${cfg.upstream.mode}`];
+    if (collectors.length) parts.push(`collectors ${collectors.join(", ")}`);
+    if (hostTools.length) parts.push(`host_tools ${hostTools.join(", ")}`);
+    if (proxies.length) parts.push(`mcp_proxies ${proxies.join(", ")}`);
+    return { status: "ok", detail: parts.join(" · "), cfg };
+  } catch (e) {
+    return { status: "fail", detail: (e as Error).message };
+  }
+}
+
 export function relayCheck(
   root: string,
-  relay: Config["relay"],
+  upstream: Config["upstream"] | undefined,
   env: Record<string, string | undefined>,
   now = Date.now(),
+  standaloneTriageEnabled?: boolean,
 ): { status: "ok" | "warn"; detail: string } {
   const lease = readLease(root, now, { cleanup: false });
   const leasePart = lease ? formatLease(lease, now) : undefined;
 
-  if (isSpoolPushActive(relay, lease)) {
-    const inboxUrl = relayInboxUrl(relay);
+  if (isSpoolPushActive(upstream, lease)) {
+    const inboxUrl = relayInboxUrl(upstream);
     const target = inboxUrl ? safeRelayUrl(inboxUrl) : "[unconfigured]";
-    const tokenEnv = relayTokenEnvName(relay);
-    const hasToken = Boolean(relayToken(relay, env));
-    const maxEvents = relay?.spool_max_events ?? DEFAULT_SPOOL_MAX_EVENTS;
-    const sideBySide = relay?.standalone_triage ? ", standalone_triage on" : "";
+    const tokenEnv = relayTokenEnvName(upstream);
+    const hasToken = Boolean(relayToken(upstream, env));
+    const maxEvents = upstream?.spool_max_events ?? DEFAULT_SPOOL_MAX_EVENTS;
+    const sideBySide = standaloneTriageEnabled ? ", standalone_triage on" : "";
     let pendingSuffix = "";
     const dbFile = spoolPath(root);
     if (existsSync(dbFile)) {
@@ -125,14 +155,14 @@ export function relayCheck(
     }
     return {
       status: "ok",
-      detail: `spool push ${target} · ${tokenEnv} set (redacted), passthrough >= ${relay?.passthrough_priority ?? "emergency"}${sideBySide}${pendingSuffix}${suffix}`,
+      detail: `spool push ${target} · ${tokenEnv} set (redacted), passthrough >= ${upstream?.passthrough_priority ?? "emergency"}${sideBySide}${pendingSuffix}${suffix}`,
     };
   }
 
-  if (relay?.enabled && relay.url) {
-    const target = safeRelayUrl(relay.url);
-    const tokenEnv = relayTokenEnvName(relay);
-    const hasToken = Boolean(relayToken(relay, env));
+  if (upstream?.url) {
+    const target = safeRelayUrl(upstream.url);
+    const tokenEnv = relayTokenEnvName(upstream);
+    const hasToken = Boolean(relayToken(upstream, env));
     const suffix = leasePart ? `; ${leasePart}` : "";
     if (!hasToken) {
       return {
@@ -142,7 +172,7 @@ export function relayCheck(
     }
     return {
       status: "ok",
-      detail: `push ${target} · ${tokenEnv} set (redacted), passthrough >= ${relay.passthrough_priority}, mode ${relay.triage_mode}${suffix}`,
+      detail: `push ${target} · ${tokenEnv} set (redacted), passthrough >= ${upstream.passthrough_priority}, mode ${upstream.triage_mode}${suffix}`,
     };
   }
 
@@ -150,17 +180,17 @@ export function relayCheck(
     return { status: "ok", detail: leasePart };
   }
 
-  if (relay?.enabled) {
+  if (upstream?.mode === "pull") {
     return {
       status: "ok",
-      detail: `enabled (no push url, no active lease; passthrough >= ${relay.passthrough_priority}, min >= ${relay.min_priority})`,
+      detail: `pull (no active lease; passthrough >= ${upstream.passthrough_priority}, min >= ${upstream.min_priority})`,
     };
   }
 
-  return { status: "ok", detail: "standalone (no relay config, no active lease)" };
+  return { status: "ok", detail: "standalone (no upstream push, no active lease)" };
 }
 
-async function main() {
+export async function runDoctor() {
   // Checkout: scheduled jobs run only from the primary checkout.
   const primary = dirname(
     run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).out,
@@ -178,8 +208,15 @@ async function main() {
   }
 
   // Per-clone files
-  if (existsSync(join(root, "triage.local.yaml"))) report("ok", "triage.local.yaml", "present");
-  else report("fail", "triage.local.yaml", "missing; run task setup:config");
+  if (existsSync(join(root, "relay.local.yaml"))) report("ok", "relay.local.yaml", "present");
+  else report("fail", "relay.local.yaml", "missing; run task setup:config");
+  if (existsSync(join(root, "triage.local.yaml"))) {
+    report(
+      "warn",
+      "triage.local.yaml",
+      "legacy v1 file still present; remove after migrating to relay.local.yaml",
+    );
+  }
   const envMode = statSync(join(root, ".env.local")).mode & 0o777;
   if (envMode & 0o077)
     report("warn", ".env.local", `mode ${envMode.toString(8)}; run chmod 600 .env.local`);
@@ -189,20 +226,17 @@ async function main() {
   else report("fail", "tell.yaml", "missing, so notifications go to stderr; run task setup:tell");
 
   // Config, tools, and credentials
-  let cfg: Config | undefined;
-  try {
-    cfg = loadConfig(root);
-    const names = sourceIds(cfg);
-    if (names.length) report("ok", "config", `llm ${cfg.llm.agent}; sources ${names.join(", ")}`);
-    else report("fail", "config", "no sources; add one to triage.local.yaml");
-  } catch (e) {
-    report("fail", "config", (e as Error).message);
-  }
+  const cfgRes = configCheck(root);
+  report(cfgRes.status, "config", cfgRes.detail);
+  const cfg = cfgRes.cfg;
 
-  const sources = cfg?.sources;
+  const sources = cfg?.collectors;
+  const st = cfg?.standalone_triage;
   const tools = ["tell", "noon"];
-  if (cfg) tools.push(cfg.llm.agent === "command" ? cfg.llm.command![0]! : cfg.llm.agent);
-  if (cfg?.research && !tools.includes("claude")) tools.push("claude");
+  if (st && st.enabled !== false && cfg?.upstream.mode !== "push") {
+    tools.push(st.llm.agent === "command" ? st.llm.command![0]! : st.llm.agent);
+  }
+  if (st?.research && !tools.includes("claude")) tools.push("claude");
   for (const [kind, instances] of Object.entries(sources ?? {})) {
     if (Object.keys(instances).length === 0) continue;
     for (const tool of collectorRegistry.get(kind)?.requiredTools ?? []) {
@@ -215,7 +249,7 @@ async function main() {
 
   // Collector doctor checks: each registered collector runs with its fail-closed scoped env.
   const stateDir = join(root, ".state");
-  const vips = Object.keys(cfg?.vips ?? {});
+  const vips = Object.keys(st?.vips ?? {});
   const collectorCheckTasks: Promise<import("../collectors/registry").DoctorCheck[]>[] = [];
   for (const [kind, instances] of Object.entries(sources ?? {})) {
     const mod = collectorRegistry.get(kind);
@@ -244,7 +278,7 @@ async function main() {
 
   // Research: what its restricted agent gets on this host, so a server that needs signing in again
   // shows here rather than as briefs quietly missing.
-  const research = cfg?.research;
+  const research = st?.research;
   if (research) {
     if (!Object.keys(research.profiles).length)
       report("warn", "research", "no profiles, so nothing is researched");
@@ -296,11 +330,17 @@ async function main() {
 
   const pauseStatus = pauseCheck(root);
   report(pauseStatus.status, "pause", pauseStatus.detail);
-  const relayStatus = relayCheck(root, cfg?.relay, process.env);
+  const relayStatus = relayCheck(
+    root,
+    cfg?.upstream,
+    process.env,
+    Date.now(),
+    cfg?.standalone_triage.enabled,
+  );
   report(relayStatus.status, "relay", relayStatus.detail);
-  const daemonStatus = relayDaemonCheck(root, cfg?.relay);
+  const daemonStatus = relayDaemonCheck(root, cfg?.host_tools ?? {});
   report(daemonStatus.status, "relay daemon", daemonStatus.detail);
-  const egressStatus = egressCheck(cfg?.relay);
+  const egressStatus = egressCheck(cfg?.node);
   report(egressStatus.status, "relay egress", egressStatus.detail);
   const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
   report(hbStatus.status, "heartbeat", hbStatus.detail);
@@ -315,4 +355,4 @@ async function main() {
   process.exit(failed ? 1 : 0);
 }
 
-if (import.meta.main) await main();
+if (import.meta.main) await runDoctor();

@@ -31,12 +31,12 @@ tasks:
     cmd: mise exec bun -- bun install --frozen-lockfile
 
   config:
-    desc: Scaffold triage.local.yaml from the example if missing
+    desc: Scaffold relay.local.yaml from the example if missing
     status:
-      - test -f triage.local.yaml
+      - test -f relay.local.yaml
     cmds:
-      - cp triage.example.yaml triage.local.yaml
-      - echo "Wrote triage.local.yaml — edit its sources"
+      - cp relay.example.yaml relay.local.yaml
+      - echo "Wrote relay.local.yaml — edit its collectors and host_tools"
 
   slack:
     desc: "Extract this machine's Slack stealth tokens into .env.local, e.g. task setup:slack -- acme"

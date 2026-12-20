@@ -18,10 +18,7 @@ import { assertSafePositional, assertValidBranchName, herdrEnv } from "./herdr";
 import { createRelayServer } from "../relay-server";
 
 const BASE_CONFIG = {
-  version: 1 as const,
-  llm: {},
-  categories: { fyi: "fyi" },
-  notify: {},
+  schema_version: 2 as const,
 };
 
 type Call = { argv: string[]; env: Record<string, string> };
@@ -32,10 +29,13 @@ async function harness(herdrCfg: (root: string) => object, extra: object = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "watch-relay-herdr-root-")));
   const outside = realpathSync(mkdtempSync(join(tmpdir(), "watch-relay-herdr-out-")));
   mkdirSync(join(dir, ".state"), { recursive: true });
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
   writeFileSync(
-    join(dir, "triage.local.yaml"),
-    JSON.stringify({ relay: { herdr: { enabled: true, ...herdrCfg(root) }, ...extra } }),
+    join(dir, "relay.local.yaml"),
+    JSON.stringify({
+      ...(Object.keys(extra).length ? { node: extra } : {}),
+      host_tools: { herdr: { enabled: true, ...herdrCfg(root) } },
+    }),
   );
   const link = join(root, "escape");
   symlinkSync(outside, link);
@@ -101,9 +101,9 @@ async function harness(herdrCfg: (root: string) => object, extra: object = {}) {
   };
 }
 
-test("relay.herdr config defaults are fail-closed and validated", () => {
-  const cfg = Config.parse({ ...BASE_CONFIG, relay: { herdr: {} } });
-  expect(cfg.relay?.herdr).toEqual({
+test("host_tools.herdr config defaults are fail-closed and validated", () => {
+  const cfg = Config.parse({ ...BASE_CONFIG, host_tools: { herdr: {} } });
+  expect(cfg.host_tools.herdr).toEqual({
     enabled: false,
     session: "default",
     allowed_roots: [],
@@ -114,12 +114,12 @@ test("relay.herdr config defaults are fail-closed and validated", () => {
     allow_mutations: false,
   });
   expect(() =>
-    Config.parse({ ...BASE_CONFIG, relay: { herdr: { session: "--machine" } } }),
+    Config.parse({ ...BASE_CONFIG, host_tools: { herdr: { session: "--machine" } } }),
   ).toThrow();
   expect(() =>
     Config.parse({
       ...BASE_CONFIG,
-      relay: { herdr: { allowed_kinds: ["pi"], default_kind: "codex" } },
+      host_tools: { herdr: { allowed_kinds: ["pi"], default_kind: "codex" } },
     }),
   ).toThrow();
 });

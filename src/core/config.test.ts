@@ -1,16 +1,175 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import "../collectors/registry";
+import "../host-tools/registry";
+import { configCheck } from "../triage/doctor";
 import {
   afterWork,
   Config,
+  effectiveEgress,
   isBlockedRelayEnv,
   loadConfig,
   nextWorkStart,
+  parseConfig,
   unsafeTool,
+  V1_MIGRATION_DOC,
 } from "./config";
+
+const BASE_V2 = {
+  schema_version: 2 as const,
+  standalone_triage: {
+    llm: {},
+    categories: { fyi: "x" },
+    notify: {},
+  },
+};
+
+test("config v2 validates schema_version: 2 and delegates collectors and host_tools to module-owned schemas", () => {
+  const parsed = parseConfig({
+    schema_version: 2,
+    node: { id: "work-mac", egress_mode: "strict" },
+    upstream: {
+      mode: "push",
+      inbox_url: "https://agent.example.test/v1/events",
+      transport: "ssh_pq",
+      passthrough_priority: "emergency",
+      spool_max_events: 5000,
+    },
+    collectors: {
+      slack: { acme: { url: "https://acme.slack.com", mentions_only: true } },
+      github: { acme: { repos: ["acme/web"], events: ["review", "ci_failed", "merged"] } },
+      traffic: { home: { url: "https://511.example.gov", areas: [{ lat: 0, lon: 0, km: 10 }] } },
+    },
+    host_tools: {
+      herdr: {
+        enabled: true,
+        forward_blocked: true,
+        forward_long_completions: true,
+      },
+      macos: {
+        enabled: false,
+        groups: ["calendar", "reminders", "notes"],
+      },
+      presence: {
+        enabled: true,
+        interval_seconds: 60,
+      },
+      repos: {
+        enabled: true,
+        roots: ["~/dev/acme"],
+      },
+      tell: {
+        enabled: true,
+        default_level: "high",
+      },
+    },
+    mcp_proxies: {
+      bl: {
+        command: ["mise", "exec", "backlog", "--", "bl", "mcp"],
+        allow_tools: ["list", "show"],
+        read_only: true,
+      },
+    },
+    standalone_triage: {
+      enabled: false,
+    },
+  });
+
+  expect(parsed.schema_version).toBe(2);
+  expect(parsed.node.id).toBe("work-mac");
+  expect(parsed.node.egress_mode).toBe("strict");
+  expect(effectiveEgress(parsed.node)?.default_mode).toBe("scrub_local");
+  expect(parsed.upstream.mode).toBe("push");
+  expect(parsed.upstream.transport).toBe("ssh_pq");
+  expect(parsed.collectors.slack.acme?.mentions_only).toBe(true);
+  expect(parsed.host_tools.herdr?.forward?.enabled).toBe(true);
+  expect(parsed.host_tools.herdr?.forward?.forward_long_completions).toBe(true);
+  expect(parsed.host_tools.macos?.calendar).toBe(true);
+  expect(parsed.host_tools.macos?.reminders).toBe(true);
+  expect(parsed.host_tools.macos?.notes).toBe(true);
+  expect(parsed.host_tools.macos?.mail).toBe(false);
+  expect(parsed.host_tools.presence?.interval).toBe(60_000);
+  expect(parsed.host_tools.repos?.allowed_roots).toEqual([resolve(homedir(), "dev/acme")]);
+  expect(parsed.host_tools.tell?.default_level).toBe("high");
+  expect(parsed.mcp_proxies.bl?.read_only).toBe(true);
+  expect(parsed.standalone_triage.enabled).toBe(false);
+
+  // Unknown collector or host tool fails closed.
+  expect(() => parseConfig({ schema_version: 2, collectors: { bogus: { one: {} } } })).toThrow(
+    'unknown collector kind "bogus"',
+  );
+  expect(() =>
+    parseConfig({ schema_version: 2, host_tools: { bogus: { enabled: true } } }),
+  ).toThrow('unknown host tool "bogus"');
+  // Invalid module-owned host_tools field fails closed.
+  expect(() =>
+    parseConfig({
+      schema_version: 2,
+      host_tools: { macos: { enabled: true, groups: ["invalid_group"] } },
+    }),
+  ).toThrow();
+});
+
+test("loader fails closed on v1 YAML and legacy triage.yaml files naming the v1-to-v2 mapping", () => {
+  expect(() =>
+    parseConfig({
+      version: 1,
+      llm: { agent: "claude" },
+      categories: { fyi: "FYI" },
+      notify: {},
+      sources: { slack: { acme: {} } },
+    }),
+  ).toThrow(V1_MIGRATION_DOC);
+
+  expect(() => parseConfig({ schema_version: 1 })).toThrow(V1_MIGRATION_DOC);
+
+  expect(() =>
+    parseConfig({
+      schema_version: 2,
+      sources: { slack: { acme: {} } },
+    }),
+  ).toThrow(V1_MIGRATION_DOC);
+
+  const root = mkdtempSync(join(tmpdir(), "watch-v1-failclosed-"));
+  try {
+    writeFileSync(
+      join(root, "triage.yaml"),
+      "version: 1\nllm: {}\ncategories: { fyi: x }\nnotify: {}\n",
+    );
+    expect(() => loadConfig(root)).toThrow(V1_MIGRATION_DOC);
+    expect(() => loadConfig(root)).toThrow("task doctor");
+
+    // Even when relay.yaml exists, an unmigrated triage.local.yaml without relay.local.yaml fails closed.
+    rmSync(join(root, "triage.yaml"));
+    copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(root, "relay.yaml"));
+    writeFileSync(join(root, "triage.local.yaml"), "sources:\n  slack:\n    acme: {}\n");
+    expect(() => loadConfig(root)).toThrow(V1_MIGRATION_DOC);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("shipped relay.yaml and relay.example.yaml validate cleanly and doctor configCheck accepts a migrated config", () => {
+  const repoRoot = resolve(import.meta.dir, "../..");
+  const shared = Bun.YAML.parse(readFileSync(join(repoRoot, "relay.yaml"), "utf8"));
+  const example = Bun.YAML.parse(readFileSync(join(repoRoot, "relay.example.yaml"), "utf8"));
+  expect(() => parseConfig(shared, "relay.yaml")).not.toThrow();
+  expect(() => parseConfig(example, "relay.example.yaml")).not.toThrow();
+
+  const root = mkdtempSync(join(tmpdir(), "watch-doctor-v2-"));
+  try {
+    copyFileSync(join(repoRoot, "relay.yaml"), join(root, "relay.yaml"));
+    copyFileSync(join(repoRoot, "relay.example.yaml"), join(root, "relay.local.yaml"));
+    const check = configCheck(root);
+    expect(check.status).toBe("ok");
+    expect(check.detail).toContain("schema v2");
+    expect(check.detail).toContain("slack/acme");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("research allows only named read tools from listed servers", () => {
   const servers = ["linear", "notion", "sentry", "chrome-devtools", "tell", "hum"];
@@ -50,13 +209,15 @@ test("research repos can't expose watch, the home directory, or the temp directo
   mkdirSync(api);
   const load = (repos: string[]) => {
     writeFileSync(
-      join(root, "triage.yaml"),
+      join(root, "relay.yaml"),
       JSON.stringify({
-        version: 1,
-        llm: {},
-        categories: { request: "x" },
-        notify: {},
-        research: { repos },
+        schema_version: 2,
+        standalone_triage: {
+          llm: {},
+          categories: { request: "x" },
+          notify: {},
+          research: { repos },
+        },
       }),
     );
     return () => loadConfig(root);
@@ -73,13 +234,10 @@ test("research repos can't expose watch, the home directory, or the temp directo
 test("exclude_channels normalizes leading # and rejects empty names", () => {
   const parse = (exclude_channels: string[]) =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { fyi: "x" },
-      notify: {},
-      sources: { slack: { acme: { exclude_channels } } },
+      ...BASE_V2,
+      collectors: { slack: { acme: { exclude_channels } } },
     });
-  expect(parse(["#random", "general"]).sources.slack.acme!.exclude_channels).toEqual([
+  expect(parse(["#random", "general"]).collectors.slack.acme!.exclude_channels).toEqual([
     "random",
     "general",
   ]);
@@ -88,60 +246,58 @@ test("exclude_channels normalizes leading # and rejects empty names", () => {
 
 test("afterWork and nextWorkStart throw instead of looping on pathological work_hours.off", () => {
   const work = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    work_hours: {
-      days: ["mon", "tue", "wed", "thu", "fri"],
-      start: 8,
-      end: 17,
-      off: ["2026-01-01..2099-12-31"],
+    ...BASE_V2,
+    standalone_triage: {
+      ...BASE_V2.standalone_triage,
+      work_hours: {
+        days: ["mon", "tue", "wed", "thu", "fri"],
+        start: 8,
+        end: 17,
+        off: ["2026-01-01..2099-12-31"],
+      },
     },
-  }).work_hours;
+  }).standalone_triage.work_hours;
   const from = new Date(2026, 4, 1, 9, 0).getTime();
   expect(() => afterWork(work, from, 3_600_000)).toThrow("work_hours");
   expect(() => nextWorkStart(work, from)).toThrow("work_hours");
 });
 
 test("slow-moving sources default to non-15m schedules and allow cron or false overrides", () => {
-  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
   const defaults = Config.parse({
-    ...base,
-    sources: {
+    ...BASE_V2,
+    collectors: {
       kev: { mine: { match: ["Apple"] } },
       dependabot: { mine: { owners: ["octocat"] } },
       airquality: { home: { lat: 37, lon: -122 } },
     },
   });
-  expect(defaults.sources.kev.mine?.schedule).toBe("0 8,14,20 * * *");
-  expect(defaults.sources.dependabot.mine?.schedule).toBe("0 */2 * * *");
-  expect(defaults.sources.airquality.home?.schedule).toBe("0 6,12,18 * * *");
+  expect(defaults.collectors.kev.mine?.schedule).toBe("0 8,14,20 * * *");
+  expect(defaults.collectors.dependabot.mine?.schedule).toBe("0 */2 * * *");
+  expect(defaults.collectors.airquality.home?.schedule).toBe("0 6,12,18 * * *");
 
   const overridden = Config.parse({
-    ...base,
-    sources: {
+    ...BASE_V2,
+    collectors: {
       kev: { mine: { match: ["Apple"], schedule: "*/30 * * * *" } },
       dependabot: { mine: { owners: ["octocat"], schedule: false } },
       airquality: { home: { lat: 37, lon: -122, schedule: false } },
     },
   });
-  expect(overridden.sources.kev.mine?.schedule).toBe("*/30 * * * *");
-  expect(overridden.sources.dependabot.mine?.schedule).toBeUndefined();
-  expect(overridden.sources.airquality.home?.schedule).toBeUndefined();
+  expect(overridden.collectors.kev.mine?.schedule).toBe("*/30 * * * *");
+  expect(overridden.collectors.dependabot.mine?.schedule).toBeUndefined();
+  expect(overridden.collectors.airquality.home?.schedule).toBeUndefined();
 });
 
 test("github source defaults to [merged] and accepts ci_failed and feedback events", () => {
-  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
   const defaults = Config.parse({
-    ...base,
-    sources: { github: { work: { repos: ["acme/api"] } } },
+    ...BASE_V2,
+    collectors: { github: { work: { repos: ["acme/api"] } } },
   });
-  expect(defaults.sources.github.work?.events).toEqual(["merged"]);
+  expect(defaults.collectors.github.work?.events).toEqual(["merged"]);
 
   const all = Config.parse({
-    ...base,
-    sources: {
+    ...BASE_V2,
+    collectors: {
       github: {
         work: {
           repos: ["acme/api"],
@@ -150,7 +306,7 @@ test("github source defaults to [merged] and accepts ci_failed and feedback even
       },
     },
   });
-  expect(all.sources.github.work?.events).toEqual([
+  expect(all.collectors.github.work?.events).toEqual([
     "merged",
     "ready",
     "review",
@@ -160,52 +316,52 @@ test("github source defaults to [merged] and accepts ci_failed and feedback even
 
   expect(() =>
     Config.parse({
-      ...base,
-      sources: { github: { work: { repos: ["acme/api"], events: ["unknown"] } } },
+      ...BASE_V2,
+      collectors: { github: { work: { repos: ["acme/api"], events: ["unknown"] } } },
     }),
   ).toThrow();
 });
 
 test("triggers parse defaults, require at least one matcher, validate sources, and support null overrides", () => {
   const base = {
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    sources: { slack: { acme: {} } },
+    ...BASE_V2,
+    collectors: { slack: { acme: {} } },
   };
   const parsed = Config.parse({
     ...base,
-    triggers: {
-      smoke: {
-        when: { channels: ["#deploys"], bot: true, author: "deploy-bot" },
-        run: ["scripts/smoke"],
-      },
-      noisy: {
-        when: { author: ["Sam", "Pat"], work_hours_only: true },
-        run: "echo hi",
-        timeout: "1m",
-        quiet: false,
-        consume: true,
+    standalone_triage: {
+      ...BASE_V2.standalone_triage,
+      triggers: {
+        smoke: {
+          when: { channels: ["#deploys"], bot: true, author: "deploy-bot" },
+          run: ["scripts/smoke"],
+        },
+        noisy: {
+          when: { author: ["Sam", "Pat"], work_hours_only: true },
+          run: "echo hi",
+          timeout: "1m",
+          quiet: false,
+          consume: true,
+        },
       },
     },
   });
-  expect(parsed.triggers.smoke).toMatchObject({
+  expect(parsed.standalone_triage.triggers.smoke).toMatchObject({
     run: ["scripts/smoke"],
     timeout: 30_000,
     quiet: true,
     consume: false,
   });
-  expect(parsed.triggers.smoke!.when.channels).toEqual(["deploys"]);
-  expect(parsed.triggers.smoke!.when.author).toBeInstanceOf(RegExp);
-  expect(parsed.triggers.smoke!.when.work_hours_only).toBe(false);
-  expect(parsed.triggers.noisy).toMatchObject({
+  expect(parsed.standalone_triage.triggers.smoke!.when.channels).toEqual(["deploys"]);
+  expect(parsed.standalone_triage.triggers.smoke!.when.author).toBeInstanceOf(RegExp);
+  expect(parsed.standalone_triage.triggers.smoke!.when.work_hours_only).toBe(false);
+  expect(parsed.standalone_triage.triggers.noisy).toMatchObject({
     timeout: 60_000,
     quiet: false,
     consume: true,
   });
-  expect(parsed.triggers.noisy!.when.author).toEqual(["Sam", "Pat"]);
-  expect(parsed.triggers.noisy!.when.work_hours_only).toBe(true);
+  expect(parsed.standalone_triage.triggers.noisy!.when.author).toEqual(["Sam", "Pat"]);
+  expect(parsed.standalone_triage.triggers.noisy!.when.work_hours_only).toBe(true);
 
   // Empty when or work_hours_only alone must be rejected
   for (const when of [
@@ -214,42 +370,59 @@ test("triggers parse defaults, require at least one matcher, validate sources, a
     { categories: ["fyi"] },
     { min_priority: "high" },
   ])
-    expect(() => Config.parse({ ...base, triggers: { bad: { when, run: "true" } } })).toThrow();
+    expect(() =>
+      Config.parse({
+        ...base,
+        standalone_triage: {
+          ...BASE_V2.standalone_triage,
+          triggers: { bad: { when, run: "true" } },
+        },
+      }),
+    ).toThrow();
 
-  // Null override in triage.local.yaml and unknown source validation via loadConfig
+  // Null override in relay.local.yaml and unknown source validation via loadConfig
   const root = mkdtempSync(join(tmpdir(), "watch-triggers-cfg-"));
   try {
     writeFileSync(
-      join(root, "triage.yaml"),
+      join(root, "relay.yaml"),
       JSON.stringify({
         ...base,
-        triggers: {
-          shared: { when: { sources: ["slack/acme"], bot: true }, run: "true" },
+        standalone_triage: {
+          ...BASE_V2.standalone_triage,
+          triggers: {
+            shared: { when: { sources: ["slack/acme"], bot: true }, run: "true" },
+          },
         },
       }),
     );
-    writeFileSync(join(root, "triage.local.yaml"), JSON.stringify({ triggers: { shared: null } }));
-    expect(loadConfig(root).triggers).toEqual({});
+    writeFileSync(
+      join(root, "relay.local.yaml"),
+      JSON.stringify({ standalone_triage: { triggers: { shared: null } } }),
+    );
+    expect(loadConfig(root).standalone_triage.triggers).toEqual({});
 
     writeFileSync(
-      join(root, "triage.local.yaml"),
+      join(root, "relay.local.yaml"),
       JSON.stringify({
-        triggers: {
-          bad_src: { when: { sources: ["slack/missing"] }, run: "true" },
+        standalone_triage: {
+          triggers: {
+            bad_src: { when: { sources: ["slack/missing"] }, run: "true" },
+          },
         },
       }),
     );
-    expect(() => loadConfig(root)).toThrow("triggers.bad_src: unknown source slack/missing");
+    expect(() => loadConfig(root)).toThrow(
+      "standalone_triage.triggers.bad_src: unknown source slack/missing",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
 test("command source validates command, timeout, cwd expansion, schedule, and instructions", () => {
-  const base = { version: 1, llm: {}, categories: { fyi: "x" }, notify: {} };
   const parsed = Config.parse({
-    ...base,
-    sources: {
+    ...BASE_V2,
+    collectors: {
       command: {
         ci: {
           command: ["scripts/check-ci", "--json"],
@@ -264,20 +437,20 @@ test("command source validates command, timeout, cwd expansion, schedule, and in
       },
     },
   });
-  expect(parsed.sources.command.ci).toEqual({
+  expect(parsed.collectors.command.ci).toEqual({
     command: ["scripts/check-ci", "--json"],
     timeout: 30_000,
     cwd: resolve(homedir(), "work/ci"),
     schedule: "*/30 * * * *",
     instructions: "Failing main is high.",
   });
-  expect(parsed.sources.command.disk).toEqual({
+  expect(parsed.collectors.command.disk).toEqual({
     command: "df -h",
     timeout: 10_000,
   });
 
   for (const bad of [{ command: "" }, { command: [] }, { command: ["ok"], extra: 1 }]) {
-    expect(() => Config.parse({ ...base, sources: { command: { bad } } })).toThrow();
+    expect(() => Config.parse({ ...BASE_V2, collectors: { command: { bad } } })).toThrow();
   }
 });
 
@@ -285,29 +458,35 @@ test("followups.sources accepts configured trackable sources and rejects unknown
   const root = mkdtempSync(join(tmpdir(), "watch-config-followups-"));
   const write = (followups?: { sources?: string[] }) => {
     writeFileSync(
-      join(root, "triage.yaml"),
+      join(root, "relay.yaml"),
       JSON.stringify({
-        version: 1,
-        llm: {},
-        categories: { request: "x" },
-        notify: {},
-        sources: {
+        schema_version: 2,
+        collectors: {
           slack: { acme: {} },
           weather: { home: { lat: 37, lon: -122 } },
         },
-        ...(followups ? { followups } : {}),
+        standalone_triage: {
+          llm: {},
+          categories: { request: "x" },
+          notify: {},
+          ...(followups ? { followups } : {}),
+        },
       }),
     );
   };
   try {
     write({ sources: ["slack/acme"] });
-    expect(loadConfig(root).followups.sources).toEqual(["slack/acme"]);
+    expect(loadConfig(root).standalone_triage.followups.sources).toEqual(["slack/acme"]);
 
     write({ sources: ["slack/missing"] });
-    expect(() => loadConfig(root)).toThrow("followups.sources: unknown source slack/missing");
+    expect(() => loadConfig(root)).toThrow(
+      "standalone_triage.followups.sources: unknown source slack/missing",
+    );
 
     write({ sources: ["weather/home"] });
-    expect(() => loadConfig(root)).toThrow("followups.sources: unknown source weather/home");
+    expect(() => loadConfig(root)).toThrow(
+      "standalone_triage.followups.sources: unknown source weather/home",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -315,11 +494,8 @@ test("followups.sources accepts configured trackable sources and rejects unknown
 
 test("betterstack and rootly sources validate filters and block credential passthrough", () => {
   const parsed = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { incident: "Outage" },
-    notify: {},
-    sources: {
+    ...BASE_V2,
+    collectors: {
       betterstack: {
         acme: { teams: ["Platform", "t10"], apps: ["checkout"] },
       },
@@ -333,12 +509,12 @@ test("betterstack and rootly sources validate filters and block credential passt
       },
     },
   });
-  expect(parsed.sources.betterstack.acme).toEqual({
+  expect(parsed.collectors.betterstack.acme).toEqual({
     teams: ["Platform", "t10"],
     apps: ["checkout"],
     include_resolved: false,
   });
-  expect(parsed.sources.rootly.acme).toEqual({
+  expect(parsed.collectors.rootly.acme).toEqual({
     teams: ["core-platform"],
     services: ["payments-api"],
     environments: ["production"],
@@ -346,20 +522,14 @@ test("betterstack and rootly sources validate filters and block credential passt
   });
   expect(() =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { incident: "Outage" },
-      notify: {},
-      sources: { betterstack: { acme: { teams: [] } } },
+      ...BASE_V2,
+      collectors: { betterstack: { acme: { teams: [] } } },
     }),
   ).toThrow();
   expect(() =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { incident: "Outage" },
-      notify: {},
-      sources: { rootly: { acme: { services: [] } } },
+      ...BASE_V2,
+      collectors: { rootly: { acme: { services: [] } } },
     }),
   ).toThrow();
   expect(isBlockedRelayEnv("BETTERSTACK_ACME_API_TOKEN")).toBe(true);

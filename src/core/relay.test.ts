@@ -39,19 +39,20 @@ afterEach(() => {
 
 function writeConfig(root: string, extraYaml = "") {
   writeFileSync(
-    join(root, "triage.yaml"),
+    join(root, "relay.yaml"),
     [
-      "version: 1",
-      "llm:",
-      "  agent: claude",
-      "categories:",
-      "  review: PR reviews",
-      "  hazard: Weather and hazards",
-      "  fyi: FYI",
-      "notify:",
-      "  min_priority: normal",
-      "  after_hours_min_priority: high",
-      "sources:",
+      "schema_version: 2",
+      "standalone_triage:",
+      "  llm:",
+      "    agent: claude",
+      "  categories:",
+      "    review: PR reviews",
+      "    hazard: Weather and hazards",
+      "    fyi: FYI",
+      "  notify:",
+      "    min_priority: normal",
+      "    after_hours_min_priority: high",
+      "collectors:",
       "  weather:",
       "    home: { lat: 37.7, lon: -122.4 }",
       "  github:",
@@ -94,24 +95,22 @@ function readLastRunLog(root: string): RunLog {
   return JSON.parse(lines.at(-1)!) as RunLog;
 }
 
-test("relay config parses defaults, rejects raw secret fields, and strips token_env from child envs", () => {
+test("upstream config parses defaults, rejects raw secret fields, and strips token_env from child envs", () => {
   const parsed = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      enabled: true,
+    schema_version: 2,
+    upstream: {
       url: "http://192.0.2.10:8765/v1/watch/snapshot",
       token_env: "CUSTOM_RELAY_TOKEN",
     },
   });
-  expect(parsed.relay).toEqual({
-    enabled: true,
+  expect(parsed.upstream).toEqual({
+    mode: "standalone",
     url: "http://192.0.2.10:8765/v1/watch/snapshot",
+    transport: "https",
     token_env: "CUSTOM_RELAY_TOKEN",
     timeout: 8_000,
     passthrough_priority: "emergency",
+    spool_max_events: 5000,
     min_priority: "low",
     triage_mode: "full",
   });
@@ -119,11 +118,8 @@ test("relay config parses defaults, rejects raw secret fields, and strips token_
   // Strict schema rejects raw `token` field in config
   expect(() =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { fyi: "fyi" },
-      notify: {},
-      relay: { enabled: true, token: "raw-secret-not-allowed" },
+      schema_version: 2,
+      upstream: { token: "raw-secret-not-allowed" },
     }),
   ).toThrow();
 
@@ -135,7 +131,7 @@ test("relay config parses defaults, rejects raw secret fields, and strips token_
     CUSTOM_RELAY_TOKEN: "secret-custom",
     OTHER_VAR: "keep-me",
   };
-  const stripped = stripRelayEnv(env, parsed.relay);
+  const stripped = stripRelayEnv(env, parsed.upstream);
   expect(stripped.WATCH_RELAY_TOKEN).toBeUndefined();
   expect(stripped.CUSTOM_RELAY_TOKEN).toBeUndefined();
   expect(stripped.OTHER_VAR).toBe("keep-me");
@@ -153,20 +149,16 @@ test("relay config parses defaults, rejects raw secret fields, and strips token_
 test("pushRelaySnapshot sends Bearer token from token_env and redacts secrets on errors", async () => {
   const secret = "top-secret-bearer-token-xyz";
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      enabled: true,
+    schema_version: 2,
+    node: { id: "work-mac" },
+    upstream: {
       url: "http://192.0.2.10:8765/v1/watch/snapshot",
       token_env: "WATCH_RELAY_TOKEN",
-      host: "work-mac",
       timeout: "2s",
     },
   });
   const payload = buildRelaySnapshot({
-    relay: cfg.relay,
+    node: cfg.node,
     now: Date.parse("2026-06-08T15:00:00Z"),
     priority: "normal",
     title: "Test",
@@ -183,7 +175,7 @@ test("pushRelaySnapshot sends Bearer token from token_env and redacts secrets on
   let seenAuth = "";
   let seenHost = "";
   const okRes = await pushRelaySnapshot(
-    cfg.relay!,
+    cfg.upstream,
     payload,
     { WATCH_RELAY_TOKEN: secret },
     async (_url, init) => {
@@ -198,7 +190,7 @@ test("pushRelaySnapshot sends Bearer token from token_env and redacts secrets on
 
   // 500 response echoing secret -> error redacts secret
   const errRes = await pushRelaySnapshot(
-    cfg.relay!,
+    cfg.upstream,
     payload,
     { WATCH_RELAY_TOKEN: secret },
     async () => new Response(`rejected token ${secret}`, { status: 500 }),
@@ -212,7 +204,7 @@ test("pushRelaySnapshot sends Bearer token from token_env and redacts secrets on
 
   // Network/timeout rejection -> fails open with redacted error
   const netRes = await pushRelaySnapshot(
-    cfg.relay!,
+    cfg.upstream,
     payload,
     { WATCH_RELAY_TOKEN: secret },
     async () => {
@@ -226,7 +218,7 @@ test("pushRelaySnapshot sends Bearer token from token_env and redacts secrets on
   }
 
   // Missing token env -> fails open without calling fetch
-  const missingRes = await pushRelaySnapshot(cfg.relay!, payload, {});
+  const missingRes = await pushRelaySnapshot(cfg.upstream, payload, {});
   expect(missingRes.ok).toBe(false);
 });
 
@@ -332,8 +324,7 @@ test("LAN push suppresses below passthrough on 2xx and fails open to local Tell 
   writeConfig(
     root,
     [
-      "relay:",
-      "  enabled: true",
+      "upstream:",
       "  url: http://192.0.2.10:8765/v1/watch/snapshot",
       "  token_env: WATCH_RELAY_TOKEN",
       "  passthrough_priority: emergency",
@@ -408,13 +399,7 @@ test("deterministic_only relay mode skips local LLM when consumer lease is activ
   mkdirSync(join(root, ".state"), { recursive: true });
   writeConfig(
     root,
-    [
-      "  slack:",
-      "    acme: {}",
-      "relay:",
-      "  enabled: true",
-      "  triage_mode: deterministic_only",
-    ].join("\n"),
+    ["  slack:", "    acme: {}", "upstream:", "  triage_mode: deterministic_only"].join("\n"),
   );
   // Note: llm.agent is claude, which would fail if invoked on this synthetic slack signal without a real LLM;
   // deterministic_only with an active lease skips the LLM completely and exports to relay-inbox.json.

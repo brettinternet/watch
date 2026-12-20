@@ -12,6 +12,7 @@ import { clearRelayDaemonHealth, writeRelayDaemonHealth } from "../core/relay-se
 import { openSpool } from "../core/spool";
 import { createHerdrForwarder, type HerdrForwarderHandle } from "./herdr";
 import { createPresenceReporter, type PresenceReporterHandle } from "./presence";
+import "./registry";
 
 export type RelayDaemonHandle = {
   start(): Promise<void>;
@@ -28,13 +29,13 @@ export function createRelayDaemon(opts: {
   const env = opts.env ?? process.env;
   const now = opts.now ?? Date.now;
   const stateDir = join(opts.root, ".state");
-  const host = relayHost(cfg.relay);
+  const host = relayHost(cfg.node);
   const spool = openSpool(join(stateDir, "spool.sqlite"), {
-    ...(cfg.relay?.spool_max_events !== undefined ? { maxEvents: cfg.relay.spool_max_events } : {}),
+    maxEvents: cfg.upstream.spool_max_events,
   });
 
-  const herdrEnabled = Boolean(cfg.relay?.herdr?.forward?.enabled);
-  const presenceEnabled = Boolean(cfg.relay?.presence?.enabled);
+  const herdrEnabled = Boolean(cfg.host_tools.herdr?.forward?.enabled);
+  const presenceEnabled = Boolean(cfg.host_tools.presence?.enabled);
 
   let herdrForwarder: HerdrForwarderHandle | null = null;
   let presenceReporter: PresenceReporterHandle | null = null;

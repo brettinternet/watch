@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { Item } from "./actions";
-import { afterWork, type Config, Duration, type Priority, rank } from "../core/config";
+import {
+  afterWork,
+  Duration,
+  type Priority,
+  rank,
+  type StandaloneTriageConfig,
+} from "../core/config";
 import { clip } from "./llm";
 import { compareTs, readState, type Signal, sourceId, writeState } from "../collectors/signal";
 import type { PrOutcome } from "../collectors/sources/github";
@@ -79,7 +85,7 @@ const TTL = 7 * DAY; // open loops expire, and closed ones are forgotten, this l
 const MAX_SAVED_BACKOFF = 40 * HOUR; // 1 work week (5 × 8h) cap for lengthening saved-item pings
 const ASKS = new Set(["request", "review"]);
 
-type Settings = Config["followups"];
+type Settings = StandaloneTriageConfig["followups"];
 
 /** Work hours before the first reminder. */
 const firstDelay = (p: Priority, silent: boolean, first: number) =>
@@ -528,7 +534,7 @@ export function remind(
   ledger: Followups,
   ids: string[],
   now: number,
-  work: Config["work_hours"],
+  work: StandaloneTriageConfig["work_hours"],
   again: number,
 ): Followups {
   const next = { ...ledger };
@@ -566,7 +572,7 @@ export function track(
     notified: boolean;
     minPriority: Priority;
     now: number;
-    work: Config["work_hours"];
+    work: StandaloneTriageConfig["work_hours"];
     /** Work hours before the first reminder. */
     first: number;
     /** Everything collected this run, to link mentions to. */
@@ -654,7 +660,7 @@ export function syncSaved(
   saved: { item: SavedItem; signal?: Signal }[],
   opts: {
     now: number;
-    work: Config["work_hours"];
+    work: StandaloneTriageConfig["work_hours"];
     first: number;
     sources?: Set<string>;
   },

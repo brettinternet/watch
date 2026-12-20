@@ -36,19 +36,23 @@ import {
 } from "../collectors/signal";
 import { executeTriggers, triggerKey } from "./triggers";
 
-const baseConfig = (overrides: Record<string, unknown> = {}) =>
-  Config.parse({
-    version: 1,
-    llm: {},
-    categories: { request: "req", fyi: "fyi", incident: "inc" },
-    notify: { min_priority: "normal", after_hours_min_priority: "high" },
-    work_hours: { days: ["mon", "tue", "wed", "thu", "fri"], start: 9, end: 17 },
-    sources: {
+const baseConfig = (overrides: Record<string, unknown> = {}) => {
+  const { collectors, sources, work_hours, ...triageOverrides } = overrides;
+  return Config.parse({
+    schema_version: 2,
+    collectors: {
       slack: { acme: {} },
       weather: { home: { lat: 37.7, lon: -122.4, schedule: "0 7 * * *" } },
+      ...((collectors ?? sources ?? {}) as Record<string, unknown>),
     },
-    ...overrides,
+    standalone_triage: {
+      work_hours: work_hours ?? { days: ["mon", "tue", "wed", "thu", "fri"], start: 9, end: 17 },
+      categories: { request: "req", fyi: "fyi", incident: "inc" },
+      notify: { min_priority: "normal", after_hours_min_priority: "high" },
+      ...triageOverrides,
+    },
   });
+};
 
 const sig = (overrides: Partial<Signal> = {}): Signal => ({
   key: "slack/acme:#eng:1700000100.000100",
@@ -463,10 +467,10 @@ test("consume: true triggers evaluate before capSignals, exclude from triage, an
     const dryOutcome = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: collected.unseen,
       now: monday,
-      workHours: cfg.work_hours,
+      workHours: cfg.standalone_triage.work_hours,
       dryRun: true,
     });
     expect(dryOutcome.consumed.map((s) => s.key)).toEqual([deploySig.key]);
@@ -525,10 +529,10 @@ test("consume: true triggers evaluate before capSignals, exclude from triage, an
     const realOutcome = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [deploySig],
       now: monday,
-      workHours: cfg.work_hours,
+      workHours: cfg.standalone_triage.work_hours,
       dryRun: false,
       runner: async () => undefined,
     });
@@ -585,7 +589,7 @@ test("decideDelivery announces quiet: false triggers alone or alongside a triage
   });
   const loudTrigger = {
     name: "smoke",
-    trigger: cfg.triggers.smoke!,
+    trigger: cfg.standalone_triage.triggers.smoke!,
     stream: "slack/acme:#deploys",
     key: triggerKey("smoke", [s1]),
     signals: [s1],
@@ -777,19 +781,19 @@ test("main exits 78 in all pause mode, logs run in runs.jsonl, and skips cursors
   const root = mkdtempSync(join(tmpdir(), "watch-main-pause-"));
   try {
     writeFileSync(
-      join(root, "triage.yaml"),
+      join(root, "relay.yaml"),
       [
-        "version: 1",
-        "llm: {}",
-        "categories:",
-        "  fyi: fyi",
-        "notify:",
-        "  min_priority: normal",
-        "  after_hours_min_priority: high",
-        "sources:",
+        "schema_version: 2",
+        "collectors:",
         "  feed:",
         "    test:",
         "      url: https://example.invalid/feed.xml",
+        "standalone_triage:",
+        "  categories:",
+        "    fyi: fyi",
+        "  notify:",
+        "    min_priority: normal",
+        "    after_hours_min_priority: high",
       ].join("\n"),
     );
     const now = Date.parse("2026-06-08T15:00:00.000Z");
@@ -835,10 +839,10 @@ test("runMain --dry-run --json emits structured JSON on stdout and routes human 
   console.log = (m: string) => stdoutLogs.push(m);
   console.error = (m: string) => stderrLogs.push(m);
   try {
-    copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+    copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
     writeFileSync(
-      join(dir, "triage.local.yaml"),
-      "sources:\n  github:\n    acme:\n      repos: [acme/api]\n      events: [review]\n",
+      join(dir, "relay.local.yaml"),
+      "collectors:\n  github:\n    acme:\n      repos: [acme/api]\n      events: [review]\n",
     );
     const nowSec = String(Math.floor(Date.now() / 1000));
     const reviewSignal: Signal = {

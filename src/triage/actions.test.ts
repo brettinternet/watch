@@ -69,22 +69,24 @@ test("an action's agent may write only to its item's Slack threads", () => {
 });
 
 test("a command action forces a notification only for items its signal filter matches", () => {
-  const { actions } = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    actions: {
-      deploy: {
-        when: {
-          sources: ["slack/acme"],
-          min_priority: "low",
-          channels: ["#deploys"],
-          to: ["me"],
-          bot: true,
-          text: "please verify|now on staging",
+  const {
+    standalone_triage: { actions },
+  } = Config.parse({
+    schema_version: 2,
+    standalone_triage: {
+      categories: { fyi: "x" },
+      actions: {
+        deploy: {
+          when: {
+            sources: ["slack/acme"],
+            min_priority: "low",
+            channels: ["#deploys"],
+            to: ["me"],
+            bot: true,
+            text: "please verify|now on staging",
+          },
+          run: "true",
         },
-        run: "true",
       },
     },
   });
@@ -103,14 +105,16 @@ test("a command action forces a notification only for items its signal filter ma
 });
 
 test("repeated items skip command actions while built-in actions still run", () => {
-  const { actions } = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { incident: "x", fyi: "x" },
-    notify: {},
-    actions: {
-      investigate: { when: { min_priority: "high" }, run: "true" },
-      clear: { when: { min_priority: "none" }, do: ["mark_read"] },
+  const {
+    standalone_triage: { actions },
+  } = Config.parse({
+    schema_version: 2,
+    standalone_triage: {
+      categories: { incident: "x", fyi: "x" },
+      actions: {
+        investigate: { when: { min_priority: "high" }, run: "true" },
+        clear: { when: { min_priority: "none" }, do: ["mark_read"] },
+      },
     },
   });
   const now = Date.UTC(2026, 0, 2, 8, 0);
@@ -139,15 +143,16 @@ test("repeated items skip command actions while built-in actions still run", () 
 
 test("loud command actions below min_priority never pass none to tellArgv", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {
-      min_priority: "normal",
-      args: { low: ["--pushover-priority", "low"], normal: ["--pushover-priority", "normal"] },
-    },
-    actions: {
-      ping: { when: { min_priority: "none" }, run: "true" },
+    schema_version: 2,
+    standalone_triage: {
+      categories: { fyi: "x" },
+      notify: {
+        min_priority: "normal",
+        args: { low: ["--pushover-priority", "low"], normal: ["--pushover-priority", "normal"] },
+      },
+      actions: {
+        ping: { when: { min_priority: "none" }, run: "true" },
+      },
     },
   });
   const item = (priority: Item["priority"]): Item => ({
@@ -156,27 +161,29 @@ test("loud command actions below min_priority never pass none to tellArgv", () =
     reason: "Heads up",
     signals: [sig("slack", "#ops", priority)],
   });
-  const noneRuns = loudRuns(actionRuns(cfg.actions, [item("none")], Date.now()));
+  const noneRuns = loudRuns(actionRuns(cfg.standalone_triage.actions, [item("none")], Date.now()));
   const pNone = loudPriority(noneRuns);
   expect(pNone).toBe("low");
-  expect(tellArgv("/tmp", cfg.notify, pNone, "t", "b")).toContain("--pushover-priority");
+  expect(tellArgv("/tmp", cfg.standalone_triage.notify, pNone, "t", "b")).toContain(
+    "--pushover-priority",
+  );
 
-  const mixedRuns = loudRuns(actionRuns(cfg.actions, [item("none"), item("normal")], Date.now()));
+  const mixedRuns = loudRuns(
+    actionRuns(cfg.standalone_triage.actions, [item("none"), item("normal")], Date.now()),
+  );
   expect(loudPriority(mixedRuns)).toBe("normal");
 });
 
 test("recordReplies extracts allowlisted GitHub, Linear, and Jira targets and rejects out-of-scope refs", () => {
   const stateDir = mkdtempSync(join(tmpdir(), "watch-actions-trackers-"));
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { review: "x" },
-    notify: {},
-    sources: {
+    schema_version: 2,
+    collectors: {
       github: { work: { repos: ["Acme/API", "Acme/Web"] } },
       linear: { eng: {} },
       jira: { corp: { url: "https://corp.atlassian.net" } },
     },
+    standalone_triage: { categories: { review: "x" } },
   });
   const now = Date.UTC(2026, 5, 1, 12, 0);
   // Seed an expired entry to verify 7-day TTL pruning still runs.

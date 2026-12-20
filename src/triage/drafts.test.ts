@@ -28,15 +28,13 @@ import { readState, writeState } from "../collectors/signal";
 import { createSlackReplyServer } from "./slack-reply";
 
 const TEST_CFG = Config.parse({
-  version: 1,
-  llm: {},
-  categories: { request: "x" },
-  notify: {},
-  sources: {
+  schema_version: 2,
+  collectors: {
     github: { work: { repos: ["Acme/API"] } },
     linear: { eng: {} },
     jira: { corp: { url: "https://corp.atlassian.net" } },
   },
+  standalone_triage: { categories: { request: "x" } },
 });
 
 const textOf = (res: Awaited<ReturnType<Client["callTool"]>>) =>

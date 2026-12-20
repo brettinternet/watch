@@ -215,7 +215,7 @@ tasks:
 
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
-    cmd: "{{.ENV_RUN}} -- bun src/triage/doctor.ts"
+    cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"
     preconditions:
       - sh: test -f .env.local
         msg: .env.local is missing; run task init

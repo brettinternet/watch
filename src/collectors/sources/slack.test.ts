@@ -58,11 +58,8 @@ test("tells who a message is for from Slack markup, not its wording", () => {
 
 test("collectSlack excludes channels with or without # while keeping VIPs", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    sources: {
+    schema_version: 2,
+    collectors: {
       slack: { acme: { exclude_channels: ["random", "#noise"], thread_mentions: false } },
     },
   });
@@ -89,7 +86,7 @@ test("collectSlack excludes channels with or without # while keeping VIPs", asyn
   };
   const signals = await collectSlack(
     "acme",
-    cfg.sources.slack.acme!,
+    cfg.collectors.slack.acme!,
     {
       since: "2026-01-01T00:00:00Z",
       stateDir: "/tmp",
@@ -182,11 +179,8 @@ test("Slack RPCs overlap in whoAmI, collectSlack, and slackContext, and myReacti
   let active = 0;
   let maxActive = 0;
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    sources: { slack: { acme: { thread_mentions: true } } },
+    schema_version: 2,
+    collectors: { slack: { acme: { thread_mentions: true } } },
   });
   const server = {
     ...ws,
@@ -202,7 +196,7 @@ test("Slack RPCs overlap in whoAmI, collectSlack, and slackContext, and myReacti
   };
   await collectSlack(
     "acme",
-    cfg.sources.slack.acme!,
+    cfg.collectors.slack.acme!,
     { since: "2026-05-01T00:00:00Z", stateDir: "/tmp", env: {}, vips: new Set() },
     server,
   );
@@ -234,11 +228,8 @@ test("Slack RPCs overlap in whoAmI, collectSlack, and slackContext, and myReacti
 
 test("slackSaved parses saved_list CSV and slackSavedMessage fetches message text", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    sources: { slack: { acme: { url: "https://acme.slack.com", saved: true } } },
+    schema_version: 2,
+    collectors: { slack: { acme: { url: "https://acme.slack.com", saved: true } } },
   });
   const server = {
     ...ws,
@@ -269,7 +260,7 @@ test("slackSaved parses saved_list CSV and slackSavedMessage fetches message tex
     callText: async () => "",
     close: async () => {},
   };
-  const items = await slackSaved("acme", cfg.sources.slack.acme!, server);
+  const items = await slackSaved("acme", cfg.collectors.slack.acme!, server);
   expect(items).toEqual([
     {
       key: "acme:#ops:1700000000.000100",
@@ -283,7 +274,7 @@ test("slackSaved parses saved_list CSV and slackSavedMessage fetches message tex
     },
   ]);
 
-  const signal = await slackSavedMessage("acme", cfg.sources.slack.acme!, server, items[0]!);
+  const signal = await slackSavedMessage("acme", cfg.collectors.slack.acme!, server, items[0]!);
   expect(signal?.author).toBe("Sam");
   expect(signal?.channel).toBe("#ops");
   expect(signal?.text).toBe("please review @Me");

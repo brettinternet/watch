@@ -14,6 +14,7 @@ import {
   ActionKind,
   type Config,
   Duration,
+  effectiveEgress,
   type EgressMode,
   type RelayActionMode,
   type SourceConfigMap,
@@ -445,12 +446,12 @@ function verifyDraftConfinement(
 }
 
 /**
- * Registers item-scoped action and draft tools on `server` according to `cfg.relay.actions`.
+ * Registers item-scoped action and draft tools on `server` according to `cfg.upstream.actions`.
  * Fail-closed: registers zero tools when `mode` is `"disabled"` (default) or `readOnly` is true.
  */
 export function registerRelayActionTools(server: McpServer, ctx: RelayActionsContext): void {
   const { deps } = ctx;
-  const actionsCfg = ctx.cfg.relay?.actions;
+  const actionsCfg = ctx.cfg.upstream.actions;
   const mode: RelayActionMode = ctx.readOnly ? "disabled" : (actionsCfg?.mode ?? "disabled");
   if (mode === "disabled") return;
 
@@ -504,7 +505,7 @@ export function registerRelayActionTools(server: McpServer, ctx: RelayActionsCon
   });
 
   const requireJiraSource = (sourceName: string) => {
-    const source = ctx.cfg.sources.jira[sourceName];
+    const source = ctx.cfg.collectors.jira[sourceName];
     if (!source) throw new Error(`Jira source "${sourceName}" is not configured`);
     return source;
   };
@@ -516,7 +517,7 @@ export function registerRelayActionTools(server: McpServer, ctx: RelayActionsCon
   ): Promise<ToolResult> => {
     const start = Date.now();
     const meta: RelayActionAuditMeta = { ...initialMeta };
-    const egress = ctx.cfg.relay?.egress;
+    const egress = effectiveEgress(ctx.cfg.node);
     try {
       if (resolveExplicitMcpToolMode(egress, tool) === "block") {
         meta.egress_mode = "block";
@@ -658,7 +659,7 @@ export function registerRelayActionTools(server: McpServer, ctx: RelayActionsCon
             const parsedTarget = JiraTargetInput.parse(target);
             const t = deps.resolveJiraTarget(record.jira ?? [], parsedTarget);
             meta.source = t.source;
-            const jiraSrc = ctx.cfg.sources.jira[t.source];
+            const jiraSrc = ctx.cfg.collectors.jira[t.source];
             const url = jiraSrc ? `${jiraSrc.url.replace(/\/$/, "")}/browse/${t.key}` : undefined;
             staged = await deps.stageDraft({
               ...common,
@@ -778,7 +779,7 @@ export function registerRelayActionTools(server: McpServer, ctx: RelayActionsCon
           const result = await deps.markSlackRead(t, {
             getClient: getSlackClient,
             env: ctx.env,
-            slackSource: ctx.cfg.sources.slack[t.source],
+            slackSource: ctx.cfg.collectors.slack[t.source],
             ...(ctx.webApiFn ? { webApiFn: ctx.webApiFn } : {}),
           });
           return {

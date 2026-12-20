@@ -6,6 +6,7 @@
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { effectiveEgress, registerHostToolSchema } from "../core/config";
 import { resolveEgressMode, scrubText } from "../core/egress";
 import {
   bunCommandRunner,
@@ -16,6 +17,23 @@ import {
 
 export const TELL_LEVELS = ["low", "normal", "high", "critical"] as const;
 export type TellLevel = (typeof TELL_LEVELS)[number];
+
+/** Opt-in local Tell notification escalation tool. */
+export const TellConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    default_level: z.enum(TELL_LEVELS).default("normal"),
+  })
+  .strict();
+export type TellConfig = z.infer<typeof TellConfigSchema>;
+
+declare module "../core/config" {
+  interface HostToolConfigMap {
+    tell: TellConfig;
+  }
+}
+
+registerHostToolSchema("tell", TellConfigSchema);
 
 export const TELL_NOTIFICATION_TYPES = ["info", "success", "warning", "failure"] as const;
 export type TellNotificationType = (typeof TELL_NOTIFICATION_TYPES)[number];
@@ -245,14 +263,14 @@ export class TellNotifier {
   }
 }
 
-/** Registers `tell_notify` when `relay.tell.enabled` is true and the relay is not `--read-only`. */
+/** Registers `tell_notify` when `host_tools.tell.enabled` is true and the relay is not `--read-only`. */
 export function registerTellTools(server: McpServer, ctx: HostToolContext): void {
-  const tellCfg = ctx.cfg.relay?.tell;
+  const tellCfg = ctx.cfg.host_tools.tell;
   if (!tellCfg?.enabled || ctx.readOnly) return;
 
   const runner = ctx.runner ?? bunCommandRunner;
   const notifier = new TellNotifier(tellCfg, runner);
-  const egress = ctx.cfg.relay?.egress;
+  const egress = effectiveEgress(ctx.cfg.node);
 
   server.registerTool(
     "tell_notify",

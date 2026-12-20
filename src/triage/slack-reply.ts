@@ -107,7 +107,7 @@ export function createSlackReplyServer(opts: SlackReplyServerOpts): McpServer {
     return markSlackRead(t, {
       getClient: client,
       env,
-      slackSource: getConfig(primary).sources.slack[t.source],
+      slackSource: getConfig(primary).collectors.slack[t.source],
     });
   }
 

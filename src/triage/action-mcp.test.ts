@@ -64,15 +64,13 @@ test("registers only tools for recorded target kinds and enforces strict scope o
   const root = mkdtempSync(join(tmpdir(), "watch-action-mcp-scope-"));
   mkdirSync(join(root, ".state"), { recursive: true });
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { review: "x" },
-    notify: {},
-    sources: {
+    schema_version: 2,
+    collectors: {
       github: { work: { repos: ["Acme/API"] } },
       linear: { eng: {} },
       jira: { corp: { url: "https://corp.atlassian.net" } },
     },
+    standalone_triage: { categories: { review: "x" } },
   });
 
   // GitHub-only item registers only GitHub + follow-up tools.

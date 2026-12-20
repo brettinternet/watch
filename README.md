@@ -41,10 +41,10 @@ flowchart TD
 Each clone is configured separately.
 
 ```sh
-task init                  # tools, deps, hooks; creates .env.local and triage.local.yaml
+task init                  # tools, deps, hooks; creates .env.local and relay.local.yaml
 task setup:slack -- acme   # Slack tokens → SLACK_ACME_* (see Token automation)
 $EDITOR .env.local         # Pushover and tracker credentials, below
-$EDITOR triage.local.yaml  # sources, below
+$EDITOR relay.local.yaml   # collectors, host tools, upstream, below
 task setup:tell            # route notifications to Pushover in .git/tell.yaml
 task triage -- --dry-run   # preview: no notify, no actions, no state
 noon enable                # schedule triage, agenda, standup, update
@@ -62,12 +62,10 @@ ROOTLY_ACME_API_KEY=...        # Organization, Team, or Personal API key
 ```
 
 ```yaml
-# triage.local.yaml (scaffolded from triage.example.yaml)
-llm:
-    agent: pi # default: claude
-    args: [--model, sonnet] # pass 2 synthesis (and default when fast_args is unset)
-    fast_args: [--model, haiku] # optional: cheaper/faster model for pass 1 triage and follow-up recheck
-sources:
+# relay.local.yaml (scaffolded from relay.example.yaml; deep-merges over relay.yaml)
+node:
+    id: work-mac
+collectors:
     slack:
         acme: {}
         side: { channel_types: dm, mentions_only: true }
@@ -77,6 +75,11 @@ sources:
         acme: {}
     jira:
         acme: { url: https://acme.atlassian.net }
+standalone_triage:
+    llm:
+        agent: pi # default: claude
+        args: [--model, sonnet] # pass 2 synthesis (and default when fast_args is unset)
+        fast_args: [--model, haiku] # optional: cheaper/faster model for pass 1 triage and follow-up recheck
 ```
 
 Notes:
@@ -110,7 +113,7 @@ Sources are keyed by kind, then name. The name sets the env prefix (`slack/acme`
 | `feed`        | `url` (RSS/Atom)                                                                                                                                                                                                                     | new items; the LLM keeps only major news                                                                                                                                |
 | `command`     | `command` (shell string or argv), `timeout` (`30s`), `cwd` (optional)                                                                                                                                                                | JSON array of signals emitted on stdout by a local watcher script                                                                                                       |
 
-- Location sources hold coordinates: configure them only in `triage.local.yaml`. `traffic` reads `TRAFFIC_<NAME>_API_KEY`.
+- Location sources hold coordinates: configure them only in `relay.local.yaml`. `traffic` reads `TRAFFIC_<NAME>_API_KEY`.
 - Stories, traffic events, earthquakes, alerts, and vulnerabilities each get a cursor, so one that crosses the threshold late still arrives once.
 - Linear and Jira keep only what a teammate asked of you. Linear drops notifications from integrations, bots, and synced users (so no GitHub/Slack mirrors). Jira drops app users and your own activity, and misses mentions on issues you don't watch (no notifications API).
 
@@ -162,7 +165,7 @@ sources:
             schedule: "0 9 * * 1-5" # local cron, or false for every run
 ```
 
-A scheduled source is collected at the first run after each occurrence (missed ones catch up on wake) and reaches back to its last collection, even past `max_age`. Slow-moving sources ship with default schedules (`airquality`: `0 6,12,18 * * *`, `dependabot`: `0 */2 * * *`, `kev`: `0 8,14,20 * * *`); override with a cron expression or `schedule: false` in `triage.local.yaml`. State: `.state/collected.json`, and `.state/after-hours-collected.json` for after-hours runs. `feed` and `kev` also cache `ETag` and `Last-Modified` validators in `.state/http-cache.json` and skip parsing on `304 Not Modified`.
+A scheduled source is collected at the first run after each occurrence (missed ones catch up on wake) and reaches back to its last collection, even past `max_age`. Slow-moving sources ship with default schedules (`airquality`: `0 6,12,18 * * *`, `dependabot`: `0 */2 * * *`, `kev`: `0 8,14,20 * * *`); override with a cron expression or `schedule: false` in `relay.local.yaml`. State: `.state/collected.json`, and `.state/after-hours-collected.json` for after-hours runs. `feed` and `kev` also cache `ETag` and `Last-Modified` validators in `.state/http-cache.json` and skip parsing on `304 Not Modified`.
 
 ## VIPs and priority channels
 
@@ -202,14 +205,14 @@ Alternatives: `--app-dir <chromium profile>` plus a browser `SLACK_<NAME>_USER_A
 
 All gitignored or in `.git`.
 
-| File                | Purpose                                                                                 |
-| ------------------- | --------------------------------------------------------------------------------------- |
-| `.env.local`        | Secrets                                                                                 |
-| `triage.local.yaml` | Sources, LLM, actions; deep-merges over [`triage.yaml`](triage.yaml), lists replace     |
-| `triage.local.md`   | Appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own |
-| `.noon.vars`        | Schedule overrides, below                                                               |
-| `.git/tell.yaml`    | Notification routing                                                                    |
-| `.git/noon.yaml`    | Private Noon jobs                                                                       |
+| File               | Purpose                                                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `.env.local`       | Secrets                                                                                                                        |
+| `relay.local.yaml` | Node, upstream, collectors, host tools, proxies, standalone triage; deep-merges over [`relay.yaml`](relay.yaml), lists replace |
+| `triage.local.md`  | Appended to [`prompts/triage.md`](prompts/triage.md), e.g. who you are and what you own                                        |
+| `.noon.vars`       | Schedule overrides, below                                                                                                      |
+| `.git/tell.yaml`   | Notification routing                                                                                                           |
+| `.git/noon.yaml`   | Private Noon jobs                                                                                                              |
 
 ```sh
 # .noon.vars (defaults)
@@ -247,7 +250,7 @@ work_hours:
 
 ### Pausing locally
 
-Temporarily override triage on this host without editing `triage.local.yaml` (stored in `.state/pause.json`, mode `0600`, auto-cleaned on expiry):
+Temporarily override triage on this host without editing `relay.local.yaml` (stored in `.state/pause.json`, mode `0600`, auto-cleaned on expiry):
 
 ```sh
 task pause -- 2h                         # after_hours mode: hold normal/low until resume
@@ -302,9 +305,10 @@ Pat: why are 502s up? → deploy 14:02 broke auth, revert #1234
 ```
 
 ```yaml
-# triage.local.yaml (per host)
-research:
-    args: [--model, sonnet]
+# relay.local.yaml (per host)
+standalone_triage:
+    research:
+        args: [--model, sonnet]
     servers: [sentry, linear] # user-scope servers in ~/.claude.json
     tools: [mcp__sentry__get_issue_details, mcp__sentry__search_issues, mcp__linear__get_issue]
     repos: [~/dev/api] # Read, Grep, Glob only
@@ -404,7 +408,7 @@ triggers:
         timeout: 30s # default: 30s
         quiet: true # default: true; set false to announce via Tell
         consume: true # default: false; true excludes matched signals from LLM triage and advances cursors
-    shared-trigger: null # drop a shared trigger from triage.yaml
+    shared-trigger: null # drop a shared trigger from relay.yaml
 ```
 
 Matched signals are grouped per `(trigger, stream)` and deduped for 7 days in `.state/triggered.json` so after-hours holds and retries never double-fire. Each command runs from this repo with no secrets (`PATH`, `HOME`, locale, `TRIAGE_TRIGGER`, `TRIAGE_KEY`) and JSON on stdin:
@@ -470,7 +474,7 @@ jobs:
 | `dismiss`   | Closes the item's follow-ups.                                                                                                                   |
 | `snooze`    | Holds the item's follow-ups until the next work-hours start.                                                                                    |
 
-[`triage.yaml`](triage.yaml) ships two: `clear` (mark read and dismiss `fyi`/`noise` up to `low`) and `tomorrow` (snooze `low`/`normal` requests and reviews from 3pm). Disable one with:
+[`relay.yaml`](relay.yaml) ships two: `clear` (mark read and dismiss `fyi`/`noise` up to `low`) and `tomorrow` (snooze `low`/`normal` requests and reviews from 3pm). Disable one with:
 
 ```yaml
 actions:
@@ -639,35 +643,51 @@ relay:
         allow_mutations: false
 ```
 
-Synthetic `home-server` `triage.local.yaml` combining `sources.command` service/disk checks with proxied `hum`, `noon`, and `bl` MCP tools:
+Synthetic `home-server` `relay.local.yaml` combining `collectors.command` service/disk checks with proxied `hum`, `noon`, and `bl` MCP tools:
 
 ```yaml
-# triage.local.yaml on home-server
-sources:
+# relay.local.yaml on home-server
+node:
+    id: home-server
+collectors:
     command:
         health:
             command: [~/bin/check-disk-and-services, --json]
             timeout: 15s
             schedule: "*/15 * * * *"
             instructions: Report disk usage over 85% or failed systemd/hum services as high.
-
-relay:
-    host: home-server
-    mcp:
-        proxies:
-            hum:
-                command: [hum, mcp]
-                allow_tools: [status, list, logs]
-                timeout: 20s
-            noon:
-                command: [noon, mcp]
-                allow_tools: [list, status]
-            bl:
-                command: [mise, exec, backlog, --, bl, mcp]
-                cwd: ~/dev/ops
-                allow_tools: [list, show]
-                env_passthrough: [BACKLOG_DIR]
+mcp_proxies:
+    hum:
+        command: [hum, mcp]
+        allow_tools: [status, list, logs]
+        timeout: 20s
+    noon:
+        command: [noon, mcp]
+        allow_tools: [list, status]
+    bl:
+        command: [mise, exec, backlog, --, bl, mcp]
+        cwd: ~/dev/ops
+        allow_tools: [list, show]
+        env_passthrough: [BACKLOG_DIR]
 ```
+
+## Migrating from Config v1 to v2
+
+Config v2 (`schema_version: 2`) replaces `triage.yaml` / `triage.local.yaml` with `relay.yaml` / `relay.local.yaml`. Config v1 is no longer supported; the loader fails closed if it sees `triage.yaml`, `triage.local.yaml`, `version: 1`, or legacy v1 top-level keys.
+
+| Config v1 (`triage.yaml` / `triage.local.yaml`)                                                                                                                                 | Config v2 (`relay.yaml` / `relay.local.yaml`)                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `version: 1`                                                                                                                                                                    | `schema_version: 2`                                                              |
+| `relay.host`                                                                                                                                                                    | `node.id`                                                                        |
+| `relay.egress`                                                                                                                                                                  | `node.egress` (and `node.egress_mode`: `standard` \| `strict`)                   |
+| `relay.{mode,url,inbox_url,token_env,timeout,passthrough_priority,passthrough_after,spool_max_events,min_priority,triage_mode,actions}`                                         | `upstream.*` (plus `upstream.transport`: `https` \| `tailscale` \| `ssh_tunnel`) |
+| `sources.*`                                                                                                                                                                     | `collectors.*`                                                                   |
+| `relay.{herdr,macos,repos,tell,presence}`                                                                                                                                       | `host_tools.*`                                                                   |
+| `relay.mcp.proxies`                                                                                                                                                             | `mcp_proxies`                                                                    |
+| `relay.standalone_triage`                                                                                                                                                       | `standalone_triage.enabled`                                                      |
+| `llm`, `max_age`, `max_text`, `max_signals`, `max_signals_per_channel`, `work_hours`, `categories`, `notify`, `vips`, `triggers`, `actions`, `followups`, `research`, `standup` | `standalone_triage.*`                                                            |
+
+After migrating your local override to `relay.local.yaml` and removing `triage.local.yaml`, run `task doctor` to verify the configuration.
 
 Invoke over hub-initiated SSH without opening any ports on `home-server`:
 

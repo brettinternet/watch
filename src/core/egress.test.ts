@@ -65,14 +65,10 @@ function assertZeroSyntheticPhi(serialized: string, extraNeedles: string[] = [])
   }
 }
 
-test("relay.egress config parses default_mode, rules, custom_patterns, and resolves ordered first-match & fail-closed search", () => {
+test("node.egress config parses default_mode, rules, custom_patterns, and resolves ordered first-match & fail-closed search", () => {
   const parsed = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      enabled: true,
+    schema_version: 2,
+    node: {
       egress: {
         default_mode: "scrub_local",
         rules: [
@@ -90,7 +86,7 @@ test("relay.egress config parses default_mode, rules, custom_patterns, and resol
     },
   });
 
-  const egress = parsed.relay!.egress!;
+  const egress = parsed.node.egress!;
   expect(egress.default_mode).toBe("scrub_local");
   expect(egress.rules).toHaveLength(4);
   expect(egress.custom_patterns).toHaveLength(3);
@@ -123,11 +119,8 @@ test("relay.egress config parses default_mode, rules, custom_patterns, and resol
   // Rejects rule without any matcher
   expect(() =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { fyi: "fyi" },
-      notify: {},
-      relay: {
+      schema_version: 2,
+      node: {
         egress: {
           rules: [{ mode: "block" }],
         },
@@ -138,11 +131,8 @@ test("relay.egress config parses default_mode, rules, custom_patterns, and resol
   // Rejects invalid regex in custom_patterns
   expect(() =>
     Config.parse({
-      version: 1,
-      llm: {},
-      categories: { fyi: "fyi" },
-      notify: {},
-      relay: {
+      schema_version: 2,
+      node: {
         egress: {
           custom_patterns: ["[unclosed"],
         },
@@ -167,22 +157,18 @@ test("scrub_local injects local LLM de-identification instructions for both clau
 
   for (const agent of ["claude", "pi"] as const) {
     const cfgScrub = Config.parse({
-      version: 1,
-      llm: { agent },
-      categories: { fyi: "fyi" },
-      notify: {},
-      relay: { egress: { default_mode: "scrub_local" } },
+      schema_version: 2,
+      node: { egress: { default_mode: "scrub_local" } },
+      standalone_triage: { llm: { agent }, categories: { fyi: "fyi" } },
     });
     const promptScrub = buildPrompt(root, cfgScrub, [signal], schema);
     expect(promptScrub).toContain(DEIDENTIFICATION_PROMPT);
-    expect(agentArgv(cfgScrub.llm, schema)[0]).toBe(agent);
+    expect(agentArgv(cfgScrub.standalone_triage.llm, schema)[0]).toBe(agent);
 
     const cfgAllow = Config.parse({
-      version: 1,
-      llm: { agent },
-      categories: { fyi: "fyi" },
-      notify: {},
-      relay: { egress: { default_mode: "allow" } },
+      schema_version: 2,
+      node: { egress: { default_mode: "allow" } },
+      standalone_triage: { llm: { agent }, categories: { fyi: "fyi" } },
     });
     const promptAllow = buildPrompt(root, cfgAllow, [signal], schema);
     expect(promptAllow).not.toContain(DEIDENTIFICATION_PROMPT);
@@ -191,11 +177,8 @@ test("scrub_local injects local LLM de-identification instructions for both clau
 
 test("scrubText deterministically redacts SSN, MRN/patient ID, DOB, phone, email, address, and custom_patterns with zero raw PHI leaks", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
+    schema_version: 2,
+    node: {
       egress: {
         default_mode: "scrub_local",
         custom_patterns: [{ name: "hosp", pattern: "HOSP-\\d{6}" }],
@@ -210,7 +193,7 @@ test("scrubText deterministically redacts SSN, MRN/patient ID, DOB, phone, email
     "PR acme/api#42 at 2026-06-08T15:00:00Z https://github.com/acme/api/pull/42",
   ].join("\n");
 
-  const res = scrubText(raw, cfg.relay!.egress);
+  const res = scrubText(raw, cfg.node.egress);
   assertZeroSyntheticPhi(res.text);
   expect(res.text).toContain("[REDACTED_HOSP]");
   expect(res.text).toContain("[REDACTED_ID]");
@@ -236,27 +219,10 @@ test("outbound relay pushes and atomic 0600 relay-inbox.json / relay-followups.j
   const root = makeRoot();
   mkdirSync(join(root, ".state"), { recursive: true });
   writeFileSync(
-    join(root, "triage.yaml"),
+    join(root, "relay.yaml"),
     [
-      "version: 1",
-      "llm:",
-      "  agent: claude",
-      "categories:",
-      "  ops: Ops",
-      "  review: Review",
-      "notify:",
-      "  min_priority: low",
-      "  after_hours_min_priority: low",
-      "sources:",
-      "  slack:",
-      "    work: {}",
-      "  github:",
-      "    acme: { repos: [acme/api], events: [review] }",
-      "relay:",
-      "  enabled: true",
-      "  url: http://192.0.2.10:8765/v1/watch/snapshot",
-      "  token_env: WATCH_RELAY_TOKEN",
-      "  triage_mode: deterministic_only",
+      "schema_version: 2",
+      "node:",
       "  egress:",
       "    default_mode: scrub_local",
       "    rules:",
@@ -269,6 +235,24 @@ test("outbound relay pushes and atomic 0600 relay-inbox.json / relay-followups.j
       "    custom_patterns:",
       "      - name: hosp",
       "        pattern: 'HOSP-\\d{6}'",
+      "upstream:",
+      "  url: http://192.0.2.10:8765/v1/watch/snapshot",
+      "  token_env: WATCH_RELAY_TOKEN",
+      "  triage_mode: deterministic_only",
+      "collectors:",
+      "  slack:",
+      "    work: {}",
+      "  github:",
+      "    acme: { repos: [acme/api], events: [review] }",
+      "standalone_triage:",
+      "  llm:",
+      "    agent: claude",
+      "  categories:",
+      "    ops: Ops",
+      "    review: Review",
+      "  notify:",
+      "    min_priority: low",
+      "    after_hours_min_priority: low",
     ].join("\n"),
   );
 
@@ -458,26 +442,10 @@ test("relay MCP enforces egress boundary on watch tools, Slack reads, and proxie
   );
 
   writeFileSync(
-    join(root, "triage.yaml"),
+    join(root, "relay.yaml"),
     [
-      "version: 1",
-      "llm: {}",
-      "categories:",
-      "  ops: Ops",
-      "notify: {}",
-      "sources:",
-      "  slack:",
-      "    work: {}",
-      "relay:",
-      "  enabled: true",
-      "  mcp:",
-      "    proxies:",
-      "      bl:",
-      "        command: ['echo']",
-      "        allow_tools: ['list']",
-      "      hum:",
-      "        command: ['echo']",
-      "        allow_tools: ['read']",
+      "schema_version: 2",
+      "node:",
       "  egress:",
       "    default_mode: scrub_local",
       "    rules:",
@@ -492,6 +460,19 @@ test("relay MCP enforces egress boundary on watch tools, Slack reads, and proxie
       "    custom_patterns:",
       "      - name: hosp",
       "        pattern: 'HOSP-\\d{6}'",
+      "collectors:",
+      "  slack:",
+      "    work: {}",
+      "mcp_proxies:",
+      "  bl:",
+      "    command: ['echo']",
+      "    allow_tools: ['list']",
+      "  hum:",
+      "    command: ['echo']",
+      "    allow_tools: ['read']",
+      "standalone_triage:",
+      "  categories:",
+      "    ops: Ops",
     ].join("\n"),
   );
 
@@ -737,12 +718,8 @@ test("doctor egressCheck reports active policy and --dry-run --egress-preview pr
   });
 
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      enabled: true,
+    schema_version: 2,
+    node: {
       egress: {
         default_mode: "scrub_local",
         rules: [
@@ -753,7 +730,7 @@ test("doctor egressCheck reports active policy and --dry-run --egress-preview pr
       },
     },
   });
-  expect(egressCheck(cfg.relay)).toEqual({
+  expect(egressCheck(cfg.node)).toEqual({
     status: "ok",
     detail: "default_mode scrub_local · 2 rules, 1 custom pattern",
   });
@@ -772,21 +749,20 @@ test("doctor egressCheck reports active policy and --dry-run --egress-preview pr
   // End-to-end --dry-run --json --egress-preview emits exact filtered RelaySnapshotPayload on stdout
   const root = makeRoot();
   writeFileSync(
-    join(root, "triage.yaml"),
+    join(root, "relay.yaml"),
     [
-      "version: 1",
-      "llm: {}",
-      "categories:",
-      "  review: PR reviews",
-      "notify:",
-      "  min_priority: normal",
-      "sources:",
-      "  github:",
-      "    acme: { repos: [acme/api], events: [review] }",
-      "relay:",
-      "  enabled: true",
+      "schema_version: 2",
+      "node:",
       "  egress:",
       "    default_mode: scrub_local",
+      "collectors:",
+      "  github:",
+      "    acme: { repos: [acme/api], events: [review] }",
+      "standalone_triage:",
+      "  categories:",
+      "    review: PR reviews",
+      "  notify:",
+      "    min_priority: normal",
     ].join("\n"),
   );
 

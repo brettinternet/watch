@@ -305,7 +305,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
       .describe("Jira issue key (e.g. ENG-123); optional when the item has one issue");
 
     const jiraSource = (sourceName: string) => {
-      const source = getConfig(primary).sources.jira[sourceName];
+      const source = getConfig(primary).collectors.jira[sourceName];
       if (!source) throw new Error(`Jira source ${sourceName} is not configured`);
       return source;
     };
@@ -454,7 +454,7 @@ export function createActionServer(opts: ActionServerOpts): McpServer {
               const t = jiraTarget(jiraTargets, key);
               let url: string | undefined;
               try {
-                const src = getConfig(primary).sources.jira[t.source];
+                const src = getConfig(primary).collectors.jira[t.source];
                 if (src) url = `${src.url.replace(/\/$/, "")}/browse/${t.key}`;
               } catch {
                 // Best-effort URL lookup

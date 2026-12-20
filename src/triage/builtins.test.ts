@@ -39,12 +39,12 @@ test("mark_read never hides an unread message it isn't clearing", () => {
 
 test("mark_read skips excluded channels with or without #", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    sources: { slack: { acme: { exclude_channels: ["random", "#noise"] } } },
-    actions: { clear: { when: { min_priority: "low" }, do: ["mark_read"] } },
+    schema_version: 2,
+    collectors: { slack: { acme: { exclude_channels: ["random", "#noise"] } } },
+    standalone_triage: {
+      categories: { fyi: "x" },
+      actions: { clear: { when: { min_priority: "low" }, do: ["mark_read"] } },
+    },
   });
   const all = [sig("#random", "1"), sig("noise", "2"), sig("#ops", "3")];
   const items = all.map((s) => ({
@@ -58,7 +58,7 @@ test("mark_read skips excluded channels with or without #", async () => {
   const log = spyOn(console, "log").mockImplementation(() => {});
   try {
     await runBuiltins(
-      items.map((item) => ({ name: "clear", action: cfg.actions.clear!, item })),
+      items.map((item) => ({ name: "clear", action: cfg.standalone_triage.actions.clear!, item })),
       { stateDir: "/tmp", cfg, all, items, ledger: {}, now: 0, dryRun: true, servers: new Map() },
     );
     expect(log.mock.calls.map((c) => c[0])).toEqual(["would mark slack/acme #ops read"]);
@@ -67,9 +67,9 @@ test("mark_read skips excluded channels with or without #", async () => {
   }
 });
 
-const slackCfg = (overrides: Partial<Config["sources"]["slack"][string]> = {}) =>
+const slackCfg = (overrides: Partial<Config["collectors"]["slack"][string]> = {}) =>
   ({
-    sources: {
+    collectors: {
       slack: {
         acme: {
           channel_types: "public_channel,private_channel,mpim,im",
@@ -82,6 +82,7 @@ const slackCfg = (overrides: Partial<Config["sources"]["slack"][string]> = {}) =
         },
       },
     },
+    standalone_triage: {},
   }) as unknown as Config;
 
 const markAction: Action = {

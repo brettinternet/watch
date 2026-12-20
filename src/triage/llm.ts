@@ -2,7 +2,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { type Config, Priority, rank, type Relay, sourceEntries } from "../core/config";
+import {
+  type Config,
+  effectiveEgress,
+  Priority,
+  rank,
+  sourceEntries,
+  type StandaloneTriageConfig,
+  type UpstreamConfig,
+} from "../core/config";
 import { DEIDENTIFICATION_PROMPT, hasScrubLocal } from "../core/egress";
 import type { Notified } from "../collectors/items";
 import { aboutMe } from "../collectors/owners";
@@ -41,7 +49,11 @@ type TriageSchema = ReturnType<typeof triageSchema>;
 export type Triage = Omit<z.infer<TriageSchema>, "summary"> & { summary: string };
 
 /** Agents run with no tools: message text is untrusted and must not be able to act. */
-export function agentArgv(llm: Config["llm"], jsonSchema: object, fast = false): string[] {
+export function agentArgv(
+  llm: StandaloneTriageConfig["llm"],
+  jsonSchema: object,
+  fast = false,
+): string[] {
   const args = fast && llm.fast_args !== undefined ? llm.fast_args : llm.args;
   switch (llm.agent) {
     case "claude":
@@ -82,7 +94,7 @@ function compareRetention(a: Signal, b: Signal): number {
  * preserving the original conversation order of the kept signals.
  */
 export function capSignals(
-  cfg: Pick<Config, "max_signals" | "max_signals_per_channel">,
+  cfg: Pick<StandaloneTriageConfig, "max_signals" | "max_signals_per_channel">,
   signals: Signal[],
 ): { signals: Signal[]; dropped: Signal[]; truncated: number } {
   const indexed = signals.map((signal, index) => ({ signal, index }));
@@ -146,7 +158,10 @@ export const messageLine = (
     ...(s.to ? { to: s.to } : {}),
     ...(s.floor ? { min_priority: s.floor } : {}),
     ...(sent?.[s.key] ? { previously_notified: sent[s.key]!.priority } : {}),
-    text: s.text.length > cfg.max_text ? `${s.text.slice(0, cfg.max_text)}…` : s.text,
+    text:
+      s.text.length > cfg.standalone_triage.max_text
+        ? `${s.text.slice(0, cfg.standalone_triage.max_text)}…`
+        : s.text,
   }).replace(/[<>]/g, (c) => (c === "<" ? "\\u003c" : "\\u003e"));
 
 export function buildPrompt(
@@ -158,7 +173,7 @@ export function buildPrompt(
   afterHours?: Priority,
   sent?: Notified,
 ): string {
-  const { signals: kept, truncated } = capSignals(cfg, signals);
+  const { signals: kept, truncated } = capSignals(cfg.standalone_triage, signals);
   if (truncated > 0) {
     console.log(
       `prompt capped: truncated ${truncated} signals (kept ${kept.length} of ${signals.length})`,
@@ -167,7 +182,9 @@ export function buildPrompt(
   const instructions = PROMPT_FILES.map((f) => join(root, f))
     .filter(existsSync)
     .map((p) => readFileSync(p, "utf8").trim());
-  const categories = Object.entries(cfg.categories).map(([k, v]) => `- ${k}: ${v}`);
+  const categories = Object.entries(cfg.standalone_triage.categories).map(
+    ([k, v]) => `- ${k}: ${v}`,
+  );
   const present = new Set(kept.map(sourceId));
   const notes = sourceEntries(cfg).flatMap(([id, s]) =>
     s.instructions && present.has(id)
@@ -205,7 +222,7 @@ export function buildPrompt(
         ]
       : []),
     // Trusted instructions come last, so nothing in the data has the final word.
-    ...(hasScrubLocal(cfg.relay?.egress) ? [DEIDENTIFICATION_PROMPT] : []),
+    ...(hasScrubLocal(effectiveEgress(cfg.node)) ? [DEIDENTIFICATION_PROMPT] : []),
     `## Output\n\nRespond with only a JSON object matching this JSON Schema:\n\n${JSON.stringify(jsonSchema)}`,
   ].join("\n\n");
 }
@@ -219,7 +236,7 @@ export function extractJson(text: string): unknown {
 }
 
 /** The JSON value in an agent's output, whose format depends on the agent. */
-export function agentJson(agent: Config["llm"]["agent"], stdout: string): unknown {
+export function agentJson(agent: StandaloneTriageConfig["llm"]["agent"], stdout: string): unknown {
   if (agent !== "claude") return extractJson(stdout);
   const out = JSON.parse(stdout) as {
     is_error?: boolean;
@@ -231,7 +248,7 @@ export function agentJson(agent: Config["llm"]["agent"], stdout: string): unknow
 }
 
 export function parseOutput(
-  agent: Config["llm"]["agent"],
+  agent: StandaloneTriageConfig["llm"]["agent"],
   stdout: string,
   schema: TriageSchema,
 ): Triage {
@@ -253,15 +270,16 @@ export async function triage(
   afterHours?: Priority,
   opts?: { sent?: Notified; fast?: boolean },
 ): Promise<Triage> {
-  const schema = triageSchema(Object.keys(cfg.categories));
+  const st = cfg.standalone_triage;
+  const schema = triageSchema(Object.keys(st.categories));
   const jsonSchema = toJsonSchema(schema);
   const prompt = buildPrompt(root, cfg, signals, jsonSchema, context, afterHours, opts?.sent);
   const fast = opts?.fast ?? context.length === 0;
   return parseOutput(
-    cfg.llm.agent,
-    await runAgent(cfg.llm, prompt, jsonSchema, {
+    st.llm.agent,
+    await runAgent(st.llm, prompt, jsonSchema, {
       fast,
-      ...(cfg.relay ? { relay: cfg.relay } : {}),
+      upstream: cfg.upstream,
     }),
     schema,
   );
@@ -271,15 +289,15 @@ export const toJsonSchema = (schema: z.ZodType) => z.toJSONSchema(schema, { targ
 
 /** Runs the tool-less agent on `prompt` and returns its stdout. */
 export async function runAgent(
-  llm: Config["llm"],
+  llm: StandaloneTriageConfig["llm"],
   prompt: string,
   jsonSchema: object,
-  opts?: { fast?: boolean; relay?: Relay },
+  opts?: { fast?: boolean; upstream?: UpstreamConfig },
 ): Promise<string> {
   const cmd = agentArgv(llm, jsonSchema, opts?.fast);
   const proc = Bun.spawn(cmd, {
     cwd: tmpdir(), // keep repository context files out of the model's view
-    env: stripRelayEnv(process.env, opts?.relay),
+    env: stripRelayEnv(process.env, opts?.upstream),
     stdin: new Blob([prompt]),
     stdout: "pipe",
     stderr: "pipe",

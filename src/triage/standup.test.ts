@@ -18,7 +18,7 @@ import {
 } from "./standup";
 
 test("standupWindow reaches back past weekends and days off to the previous work day", () => {
-  const work: NonNullable<Config["work_hours"]> = {
+  const work: NonNullable<Config["standalone_triage"]["work_hours"]> = {
     days: ["mon", "tue", "wed", "thu", "fri"],
     start: 8,
     end: 18,
@@ -177,7 +177,7 @@ test("runStandup --dry-run --json emits structured JSON on stdout", async () => 
   const origLog = console.log;
   console.log = (m: string) => logs.push(m);
   try {
-    copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+    copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
     const monday = new Date(2026, 10, 30, 8, 0);
     const code = await runStandup({
       dryRun: true,
@@ -223,8 +223,8 @@ test("runStandup --dry-run --json emits structured JSON on stdout", async () => 
 
 const standupRoot = (local: string) => {
   const dir = mkdtempSync(join(tmpdir(), "watch-standup-egress-"));
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
-  writeFileSync(join(dir, "triage.local.yaml"), local);
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
+  writeFileSync(join(dir, "relay.local.yaml"), local);
   return dir;
 };
 
@@ -250,10 +250,10 @@ test("applyReportEgress keeps only counts for metadata_only and redacts lines fo
 test("fetchStandup excludes sources blocked by egress before collecting", async () => {
   const dir = standupRoot(
     [
-      "sources:",
+      "collectors:",
       "  github:",
       "    acme: { repos: [acme/api] }",
-      "relay:",
+      "node:",
       "  egress:",
       "    rules:",
       "      - { sources: [github/acme], mode: block }",
@@ -272,7 +272,7 @@ test("fetchStandup excludes sources blocked by egress before collecting", async 
 });
 
 test("runStandup skips tell under an active consumer lease and notifies without one (fail-open)", async () => {
-  const dir = standupRoot("sources: {}");
+  const dir = standupRoot("collectors: {}");
   const origLog = console.log;
   const logs: string[] = [];
   console.log = (m: string) => logs.push(String(m));

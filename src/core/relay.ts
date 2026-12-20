@@ -8,11 +8,13 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   type Config,
+  effectiveEgress,
   type EgressMode,
+  type NodeConfig,
   type Priority,
   rank,
-  type Relay,
   type RelayEgress,
+  type UpstreamConfig,
 } from "./config";
 import {
   applyEgressToFollowups,
@@ -110,28 +112,28 @@ export const relayInboxPath = (root: string): string => join(root, ".state", "re
 export const relayFollowupsPath = (root: string): string =>
   join(root, ".state", "relay-followups.json");
 
-export function relayHost(relay?: Relay): string {
-  return relay?.host ?? (hostname().split(".")[0] || "unknown");
+export function relayHost(node?: NodeConfig): string {
+  return node?.id ?? (hostname().split(".")[0] || "unknown");
 }
 
-export function relayTokenEnvName(relay?: Relay): string {
-  return relay?.token_env ?? "WATCH_RELAY_TOKEN";
+export function relayTokenEnvName(upstream?: UpstreamConfig): string {
+  return upstream?.token_env ?? "WATCH_RELAY_TOKEN";
 }
 
 export function relayToken(
-  relay: Relay | undefined,
+  upstream: UpstreamConfig | undefined,
   env: Record<string, string | undefined>,
 ): string | undefined {
-  const val = env[relayTokenEnvName(relay)]?.trim();
+  const val = env[relayTokenEnvName(upstream)]?.trim();
   return val ? val : undefined;
 }
 
 /** Returns an env copy with relay token variables removed so child processes never inherit them. */
 export function stripRelayEnv(
   env: Record<string, string | undefined>,
-  relay?: Relay,
+  upstream?: UpstreamConfig,
 ): Record<string, string> {
-  const blocked = new Set(["WATCH_RELAY_TOKEN", relayTokenEnvName(relay)]);
+  const blocked = new Set(["WATCH_RELAY_TOKEN", relayTokenEnvName(upstream)]);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (v !== undefined && !blocked.has(k)) out[k] = v;
@@ -169,22 +171,25 @@ export function normalizeInboxEventsUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-export function relayInboxUrl(relay?: Relay): string | undefined {
-  const raw = relay?.inbox_url ?? (relay?.mode === "push" ? relay.url : undefined);
+export function relayInboxUrl(upstream?: UpstreamConfig): string | undefined {
+  const raw = upstream?.inbox_url ?? (upstream?.mode === "push" ? upstream.url : undefined);
   return raw ? normalizeInboxEventsUrl(raw) : undefined;
 }
 
 export function isSpoolPushActive(
-  relay: Relay | undefined,
+  upstream: UpstreamConfig | undefined,
   lease: ConsumerLease | undefined,
 ): boolean {
-  if (relay?.mode === "push") return Boolean(relay.inbox_url || relay.url);
-  if (lease && relay?.inbox_url) return true;
+  if (upstream?.mode === "push") return Boolean(upstream.inbox_url || upstream.url);
+  if (lease && upstream?.inbox_url) return true;
   return false;
 }
 
-export function relayMode(relay: Relay | undefined, lease: ConsumerLease | undefined): RelayMode {
-  const hasPush = Boolean((relay?.enabled && relay.url) || isSpoolPushActive(relay, lease));
+export function relayMode(
+  upstream: UpstreamConfig | undefined,
+  lease: ConsumerLease | undefined,
+): RelayMode {
+  const hasPush = Boolean(upstream?.url || isSpoolPushActive(upstream, lease));
   const hasLease = Boolean(lease);
   if (hasPush && hasLease) return "push+lease";
   if (hasPush) return "push";
@@ -197,11 +202,11 @@ export function relayMode(relay: Relay | undefined, lease: ConsumerLease | undef
  * Returns `undefined` when neither a consumer lease nor a successful LAN push is active.
  */
 export function effectivePassthroughPriority(
-  relay: Relay | undefined,
+  upstream: UpstreamConfig | undefined,
   lease: ConsumerLease | undefined,
   pushed: boolean,
 ): Priority | undefined {
-  const pushPriority = pushed ? (relay?.passthrough_priority ?? "emergency") : undefined;
+  const pushPriority = pushed ? (upstream?.passthrough_priority ?? "emergency") : undefined;
   const leasePriority = lease?.passthrough_priority;
   if (pushPriority && leasePriority) {
     return rank(pushPriority) <= rank(leasePriority) ? pushPriority : leasePriority;
@@ -272,7 +277,7 @@ export function writeRelayExport(
 }
 
 export type BuildRelaySnapshotOpts = {
-  relay?: Relay;
+  node?: NodeConfig;
   now: number;
   afterHours?: Priority;
   priority: Priority;
@@ -296,7 +301,7 @@ export function buildRelaySnapshotWithEgress(opts: BuildRelaySnapshotOpts): {
   const minRank = rank(opts.minPriority);
   const raw: RelaySnapshotPayload = {
     version: 1,
-    host: relayHost(opts.relay),
+    host: relayHost(opts.node),
     at: new Date(opts.now).toISOString(),
     ...(opts.afterHours ? { after_hours: opts.afterHours } : {}),
     priority: opts.priority,
@@ -320,7 +325,7 @@ export function buildRelaySnapshotWithEgress(opts: BuildRelaySnapshotOpts): {
     })),
     followups: openFollowupsMap(opts.ledger),
   };
-  const applied = applyEgressToSnapshot(raw, opts.relay?.egress);
+  const applied = applyEgressToSnapshot(raw, effectiveEgress(opts.node));
   return {
     ...applied,
     totalRedactions: totalRedactions(applied.redactions),
@@ -332,26 +337,26 @@ export function buildRelaySnapshot(opts: BuildRelaySnapshotOpts): RelaySnapshotP
 }
 
 export async function pushRelaySnapshot(
-  relay: Relay,
+  upstream: UpstreamConfig,
   payload: RelaySnapshotPayload,
   env: Record<string, string | undefined>,
   fetchImpl: (input: string, init?: RequestInit) => Promise<Response> = fetch,
 ): Promise<PushResult> {
-  if (!relay.url) return { ok: false, error: "relay.url is not configured" };
-  const tokenEnv = relayTokenEnvName(relay);
-  const token = relayToken(relay, env);
+  if (!upstream.url) return { ok: false, error: "upstream.url is not configured" };
+  const tokenEnv = relayTokenEnvName(upstream);
+  const token = relayToken(upstream, env);
   if (!token) return { ok: false, error: `missing bearer token in env ${tokenEnv}` };
 
-  const target = safeRelayUrl(relay.url);
+  const target = safeRelayUrl(upstream.url);
   try {
-    const res = await fetchImpl(relay.url, {
+    const res = await fetchImpl(upstream.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(relay.timeout),
+      signal: AbortSignal.timeout(upstream.timeout),
     });
     if (res.ok) return { ok: true, status: res.status };
     const body = await res.text().catch(() => "");
@@ -374,10 +379,10 @@ export async function pushRelaySnapshot(
 
 /**
  * Synthesizes a minimal pass-through triage without calling an LLM, used only when
- * `relay.triage_mode === "deterministic_only"` and hub delivery is active.
+ * `upstream.triage_mode === "deterministic_only"` and hub delivery is active.
  */
 export function passthroughTriage(cfg: Config, fresh: readonly Signal[]): Triage {
-  const defaultCategory = Object.keys(cfg.categories)[0] ?? "fyi";
+  const defaultCategory = Object.keys(cfg.standalone_triage.categories)[0] ?? "fyi";
   const items = fresh.map((s, i) => {
     const text = s.text.replace(/\s+/g, " ").trim();
     const reason = clip(`${s.author} in ${s.channel}: ${text || "(no text)"}`, 140);

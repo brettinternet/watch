@@ -20,7 +20,7 @@ const ALLOWED_TARGETS: Record<ModuleName, ReadonlySet<ModuleName>> = {
 };
 
 /** Top-level composition entrypoints allowed outside the four modules. */
-const ALLOWED_COMPOSITION_ROOTS = new Set(["relay-server.ts"]);
+const ALLOWED_COMPOSITION_ROOTS = new Set(["relay-server.ts", "doctor.ts"]);
 
 /** External model-client SDKs that the zero-LLM kernel (and collectors/host-tools) must never import. */
 const MODEL_CLIENT_PATTERNS: readonly RegExp[] = [

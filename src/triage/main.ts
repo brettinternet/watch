@@ -14,6 +14,7 @@ import { runBuiltins } from "./builtins";
 import {
   type Config,
   due,
+  effectiveEgress,
   inWorkHours,
   loadConfig,
   type Priority,
@@ -158,18 +159,19 @@ export function planRun(opts: {
   const { cfg, now, handled, held, workCollected, afterHoursCollected, lastWorkRecorded, pause } =
     opts;
   const pausedAfterHours = pause?.mode === "after_hours";
+  const st = cfg.standalone_triage;
   const afterHours =
-    !pausedAfterHours && inWorkHours(cfg.work_hours, new Date(now))
+    !pausedAfterHours && inWorkHours(st.work_hours, new Date(now))
       ? undefined
-      : cfg.notify.after_hours_min_priority;
-  const minPriority = afterHours ?? cfg.notify.min_priority;
+      : st.notify.after_hours_min_priority;
+  const minPriority = afterHours ?? st.notify.min_priority;
   // After hours, scanned messages advance separate cursors, so they stay unhandled until the
   // next work-hours run summarizes them.
   const cursors = afterHours ? latest(handled, held) : handled;
   const cursorsFile = afterHours ? "after-hours-cursors.json" : "cursors.json";
   const collectedFile = afterHours ? "after-hours-collected.json" : "collected.json";
   const ownCollected = afterHours ? afterHoursCollected : workCollected;
-  const from = now - cfg.max_age;
+  const from = now - st.max_age;
   const minTs = String(Math.floor(from / 1000));
   const since = new Date(from).toISOString();
   const sources = sourceEntries(cfg).map(([id, s]) => ({
@@ -250,7 +252,7 @@ export async function collectPhase(opts: {
       httpCache: ctx.httpCache,
       hooks,
     });
-    const capped = capSignals(cfg, result.unseen);
+    const capped = capSignals(cfg.standalone_triage, result.unseen);
     return {
       all: result.all,
       unseen: result.unseen,
@@ -313,7 +315,7 @@ export async function collectPhase(opts: {
   );
   // Cap backlog spikes before triage so m1..mN stay aligned across triage, verify, toItems, and
   // cursor advancement (dropped signals keep their cursors untouched for the next run).
-  const capped = capSignals(cfg, unseenSignals);
+  const capped = capSignals(cfg.standalone_triage, unseenSignals);
   return {
     all,
     unseen: unseenSignals,
@@ -455,7 +457,7 @@ export async function evaluateFollowups(opts: {
     new Map([...servers].map(([name, server]) => [name, server.me.mine])),
   );
   const jiraTargets = watchedJira(ledgerBefore).filter(
-    ({ source }) => ran.has(`jira/${source}`) && Boolean(cfg.sources.jira[source]),
+    ({ source }) => ran.has(`jira/${source}`) && Boolean(cfg.collectors.jira[source]),
   );
   const byKey = new Map(all.map((s) => [s.key, s]));
   await Promise.all([
@@ -471,7 +473,7 @@ export async function evaluateFollowups(opts: {
       try {
         jira.set(
           key,
-          await fetchJiraOutcome(source, cfg.sources.jira[source]!, issue, process.env),
+          await fetchJiraOutcome(source, cfg.collectors.jira[source]!, issue, process.env),
         );
       } catch (e) {
         console.error(`follow-up jira ${key}: ${message(e)}`);
@@ -487,10 +489,10 @@ export async function evaluateFollowups(opts: {
         }
       }),
     ...[...servers]
-      .filter(([name]) => cfg.sources.slack[name]?.saved)
+      .filter(([name]) => cfg.collectors.slack[name]?.saved)
       .map(async ([name, server]) => {
         try {
-          const source = cfg.sources.slack[name]!;
+          const source = cfg.collectors.slack[name]!;
           const items = await slackSaved(name, source, server);
           savedBySource.set(
             name,
@@ -513,7 +515,7 @@ export async function evaluateFollowups(opts: {
     now,
     slack: new Map(
       [...servers].map(([name, server]) => {
-        const { max_channels, max_messages_per_channel } = cfg.sources.slack[name]!;
+        const { max_channels, max_messages_per_channel } = cfg.collectors.slack[name]!;
         const caps = { maxChannels: max_channels, maxMessages: max_messages_per_channel };
         const saved = savedBySource.get(name);
         return [
@@ -530,18 +532,19 @@ export async function evaluateFollowups(opts: {
     prs,
     jira,
     mail: new Map(
-      Object.entries(cfg.sources.mail)
+      Object.entries(cfg.collectors.mail)
         .filter(([name, source]) => source.unread_only && (!mailRead || mailRead.has(name)))
         .map(([name, source]) => [name, { maxMessages: source.max_messages }]),
     ),
   };
-  let ledger: Followups = updateFollowups(ledgerBefore, evidence, cfg.followups);
+  const st = cfg.standalone_triage;
+  let ledger: Followups = updateFollowups(ledgerBefore, evidence, st.followups);
   if (newSaved.length) {
     ledger = syncSaved(ledger, newSaved, {
       now,
-      work: cfg.work_hours,
-      first: cfg.followups.first,
-      sources: cfg.followups.sources ? new Set(cfg.followups.sources) : undefined,
+      work: st.work_hours,
+      first: st.followups.first,
+      sources: st.followups.sources ? new Set(st.followups.sources) : undefined,
     });
   }
   // The digest lists every waiting follow-up at the first work-hours run after each occurrence.
@@ -549,10 +552,10 @@ export async function evaluateFollowups(opts: {
   const lastDigest = existsSync(lastDigestPath)
     ? Date.parse(readFileSync(lastDigestPath, "utf8")) || undefined
     : undefined;
-  const { digest: digestAt } = cfg.followups;
+  const { digest: digestAt } = st.followups;
   const digesting = !afterHours && digestAt !== false && due(digestAt, lastDigest, now);
   const remindable = (l: Followups) =>
-    afterHours ? [] : dueFollowups(l, evidence, fresh, cfg.followups.reminders);
+    afterHours ? [] : dueFollowups(l, evidence, fresh, st.followups.reminders);
   const listable = (l: Followups) => (digesting ? digest(l, evidence) : remindable(l));
   // Asks about to remind may have been handled by someone else since.
   try {
@@ -624,7 +627,9 @@ export function decideDelivery(opts: {
     still,
     loudTriggers = [],
   } = opts;
-  const triaged = result ? toItems(result, fresh, Object.keys(cfg.categories)) : undefined;
+  const triaged = result
+    ? toItems(result, fresh, Object.keys(cfg.standalone_triage.categories))
+    : undefined;
   const items = triaged?.items ?? [];
   // An item already notified at its priority doesn't notify again; one that escalates does.
   const news = items.filter((i) => !repeat(sent, i));
@@ -647,7 +652,7 @@ export function decideDelivery(opts: {
   // After hours, items below the threshold are held for work hours, so their actions wait too.
   // Repeated items still run idempotent built-in actions, but never re-fire command actions.
   const runs = actionRuns(
-    cfg.actions,
+    cfg.standalone_triage.actions,
     items.filter((i) => !afterHours || rank(i.priority) >= rank(afterHours)),
     now,
     (i) => !newsSet.has(i),
@@ -789,7 +794,7 @@ export async function commitPhase(opts: {
   const remindableIds = new Set(followups.reminders.map(([id]) => id));
   const deliveredStillIds: string[] = [];
 
-  const passthrough = effectivePassthroughPriority(cfg.relay, lease, relayPushed);
+  const passthrough = effectivePassthroughPriority(cfg.upstream, lease, relayPushed);
   const { deliverable, suppressed } = partitionPlansByPassthrough(decision.plans, passthrough);
   const suppressedByRelay = suppressed.length > 0;
   if (suppressedByRelay) {
@@ -801,13 +806,20 @@ export async function commitPhase(opts: {
   }
 
   for (const notif of deliverable) {
-    const argv = tellArgv(root, cfg.notify, notif.priority, notif.title, notif.body, notif.url);
+    const argv = tellArgv(
+      root,
+      cfg.standalone_triage.notify,
+      notif.priority,
+      notif.title,
+      notif.body,
+      notif.url,
+    );
     if (dryRun) {
       console.log(`\nwould run: ${argv.slice(0, -1).join(" ")} <summary>`);
       continue;
     }
     const { delivered, detail } = await notifyFn(argv, {
-      ...(cfg.relay ? { relay: cfg.relay } : {}),
+      upstream: cfg.upstream,
     });
     console.log(`\ntell: ${detail}`);
     if (!delivered) {
@@ -836,7 +848,13 @@ export async function commitPhase(opts: {
   if (!dryRun && deliveredStillIds.length) {
     // Only reminders delivered in full advance `reminded`; clipped or failed ones stay due.
     const shown = deliveredStillIds.filter((id) => remindableIds.has(id));
-    ledger = remind(ledger, shown, plan.now, cfg.work_hours, cfg.followups.again);
+    ledger = remind(
+      ledger,
+      shown,
+      plan.now,
+      cfg.standalone_triage.work_hours,
+      cfg.standalone_triage.followups.again,
+    );
   }
 
   if (decision.triaged) {
@@ -845,19 +863,21 @@ export async function commitPhase(opts: {
         notified: decision.carrier,
         minPriority: plan.minPriority,
         now: plan.now,
-        work: cfg.work_hours,
-        first: cfg.followups.first,
+        work: cfg.standalone_triage.work_hours,
+        first: cfg.standalone_triage.followups.first,
         signals: collected.all,
         checked,
         repos: new Set(
-          Object.values(cfg.sources.github).flatMap((g) => g.repos.map((r) => r.toLowerCase())),
+          Object.values(cfg.collectors.github).flatMap((g) => g.repos.map((r) => r.toLowerCase())),
         ),
         unreadMail: new Set(
-          Object.entries(cfg.sources.mail)
+          Object.entries(cfg.collectors.mail)
             .filter(([, m]) => m.unread_only)
             .map(([name]) => name),
         ),
-        sources: cfg.followups.sources ? new Set(cfg.followups.sources) : undefined,
+        sources: cfg.standalone_triage.followups.sources
+          ? new Set(cfg.standalone_triage.followups.sources)
+          : undefined,
       });
     const built = await runBuiltins(decision.builtins, {
       stateDir,
@@ -896,14 +916,14 @@ export async function commitPhase(opts: {
       : triageDelivered
         ? decision.carried.flatMap((i) => i.signals)
         : [];
-  const toTrash = uspsMessageIds(trashableSignals, cfg.sources.usps);
+  const toTrash = uspsMessageIds(trashableSignals, cfg.collectors.usps);
   for (const [name, ids] of toTrash) {
     if (dryRun) {
       console.log(`would trash ${ids.length} USPS email(s) for usps/${name}`);
       continue;
     }
     try {
-      const res = await trashUspsMessages(cfg.sources.usps[name]!, ids);
+      const res = await trashUspsMessages(cfg.collectors.usps[name]!, ids);
       if (res.trashed.length) console.log(`usps/${name}: trashed ${res.trashed.length} email(s)`);
     } catch (e) {
       failures.push(`usps/${name} trash: ${message(e)}`);
@@ -911,9 +931,10 @@ export async function commitPhase(opts: {
   }
   await closeSlack(servers);
   for (const c of changes(followups.ledgerBefore, ledger)) console.log(`follow-up ${c}`);
-  const { todo } = cfg.followups;
+  const { todo } = cfg.standalone_triage.followups;
   if (todo && dryRun) console.log(`would sync follow-ups with ${todo.join(" ")}`);
-  else if (todo) ledger = await syncTodos(root, { ...cfg.followups, todo }, ledger, plan.now);
+  else if (todo)
+    ledger = await syncTodos(root, { ...cfg.standalone_triage.followups, todo }, ledger, plan.now);
   if (!dryRun) saveFollowups(followups.ledgerFile, ledger);
   log.followups = changes(followups.ledgerBefore, ledger);
   if (followups.digesting && dryRun)
@@ -934,8 +955,15 @@ export async function commitPhase(opts: {
     );
     if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
   }
-  const relayExportActive = Boolean(lease || cfg.relay?.enabled || cfg.relay?.egress);
-  const relayMinPriority = cfg.relay?.min_priority ?? "low";
+  const egress = effectiveEgress(cfg.node);
+  const relayExportActive = Boolean(
+    lease ||
+    cfg.upstream.mode !== "standalone" ||
+    cfg.upstream.url ||
+    cfg.upstream.inbox_url ||
+    egress,
+  );
+  const relayMinPriority = cfg.upstream.min_priority;
   if (!dryRun && relayExportActive && decision.triaged) {
     for (const item of decision.items) {
       if (rank(item.priority) >= rank(relayMinPriority)) {
@@ -966,12 +994,12 @@ export async function commitPhase(opts: {
     (decision.triaged || dropped.length > 0 || Object.keys(ledger).length > 0)
   ) {
     const exported = writeRelayExport(root, {
-      host: relayHost(cfg.relay),
+      host: relayHost(cfg.node),
       now: plan.now,
       minPriority: relayMinPriority,
       inbox: updatedInbox ?? readInbox(inboxPath(root)),
       ledger,
-      ...(cfg.relay?.egress ? { egress: cfg.relay.egress } : {}),
+      ...(egress ? { egress } : {}),
     });
     if (exported.totalRedactions > 0) {
       const merged: RedactionCounts = { ...(log.egress_redactions_by_type ?? {}) };
@@ -1127,7 +1155,7 @@ async function run(
 ): Promise<number> {
   const cfg: Config = loadConfig(root);
   if (sourceIds(cfg).length === 0)
-    throw new Error("no sources configured; add one to triage.local.yaml");
+    throw new Error("no collectors configured; add one to relay.local.yaml");
 
   const runEnv = hooks?.env ?? process.env;
   const stateDir = join(root, ".state");
@@ -1148,7 +1176,7 @@ async function run(
 
   // Upstream agent consumer lease and relay mode.
   const lease = readLease(root, now, { cleanup: !dryRun });
-  log.relay_mode = relayMode(cfg.relay, lease);
+  log.relay_mode = relayMode(cfg.upstream, lease);
   log.relay_pushed = false;
   log.suppressed_by_relay = false;
   if (lease) console.log(formatLease(lease, now));
@@ -1180,13 +1208,15 @@ async function run(
     stateDir,
     env: runEnv,
     since: plan.since,
-    vips: new Set(Object.keys(cfg.vips)),
+    vips: new Set(Object.keys(cfg.standalone_triage.vips)),
     httpCache,
   };
   const sourceFailuresPath = join(stateDir, "source-failures.json");
   const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
   const mailRead = new Set<string>();
-  const slackMarkRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
+  const slackMarkRead = Object.values(cfg.standalone_triage.actions).some((a) =>
+    a.do?.includes("mark_read"),
+  );
   const collected = await collectPhase({
     cfg,
     plan,
@@ -1217,10 +1247,10 @@ async function run(
   const triggerOutcome = await executeTriggers({
     root,
     stateDir,
-    triggers: cfg.triggers,
+    triggers: cfg.standalone_triage.triggers,
     signals: collected.unseen,
     now: plan.now,
-    workHours: cfg.work_hours,
+    workHours: cfg.standalone_triage.work_hours,
     dryRun,
   });
   failures.push(...triggerOutcome.failures);
@@ -1232,20 +1262,21 @@ async function run(
       : collected.unseen;
 
   // Phase 2c: Durable SQLite spool push to Agent Inbox (`POST /v1/events`).
-  // When `relay.mode: push` (or active lease + `relay.inbox_url`), signals are egress-scrubbed,
+  // When `upstream.mode: push` (or active lease + `upstream.inbox_url`), signals are egress-scrubbed,
   // tagged, persisted in `.state/spool.sqlite`, and replayed in order. Unless
-  // `relay.standalone_triage` is enabled for side-by-side comparison, local LLM triage is skipped.
-  const spoolPushActive = isSpoolPushActive(cfg.relay, lease);
+  // `standalone_triage.enabled` is true for side-by-side comparison, local LLM triage is skipped.
+  const egress = effectiveEgress(cfg.node);
+  const spoolPushActive = isSpoolPushActive(cfg.upstream, lease);
   if (spoolPushActive) {
-    const endpoint = relayInboxUrl(cfg.relay);
-    const nodeId = relayHost(cfg.relay);
-    const token = relayToken(cfg.relay, runEnv);
+    const endpoint = relayInboxUrl(cfg.upstream);
+    const nodeId = relayHost(cfg.node);
+    const token = relayToken(cfg.upstream, runEnv);
     const events: AgentInboxSignalEvent[] = [];
     const redactions: RedactionCounts = {};
     let blockedCount = 0;
 
     for (const s of remaining) {
-      const built = buildSignalEventWithEgress(s, { nodeId, egress: cfg.relay?.egress });
+      const built = buildSignalEventWithEgress(s, { nodeId, egress });
       mergeRedactions(redactions, built.redactions);
       if (built.event) events.push(built.event);
       else if (built.mode === "block") blockedCount++;
@@ -1266,9 +1297,7 @@ async function run(
       }
     } else {
       const spool = openSpool(spoolPath(root), {
-        ...(cfg.relay?.spool_max_events !== undefined
-          ? { maxEvents: cfg.relay.spool_max_events }
-          : {}),
+        maxEvents: cfg.upstream.spool_max_events,
       });
       try {
         let enqueued = 0;
@@ -1289,7 +1318,7 @@ async function run(
           const drainRes = await spool.drain({
             endpoint,
             token,
-            timeoutMs: cfg.relay?.timeout,
+            timeoutMs: cfg.upstream.timeout,
             now: plan.now,
             ...(hooks?.fetchFn ? { fetchImpl: hooks.fetchFn } : {}),
           });
@@ -1306,19 +1335,19 @@ async function run(
             log.warnings = [...(log.warnings ?? []), drainRes.error];
           }
         } else if (endpoint && !token) {
-          const warn = `spool push skipped: missing bearer token in env ${relayTokenEnvName(cfg.relay)}`;
+          const warn = `spool push skipped: missing bearer token in env ${relayTokenEnvName(cfg.upstream)}`;
           console.warn(`\n${warn}`);
           log.warnings = [...(log.warnings ?? []), warn];
         }
 
         // Optional zero-LLM emergency Tell passthrough when upstream stays unreachable past
-        // `relay.passthrough_after` (skipped in side-by-side standalone_triage mode).
-        const passthroughPriority = cfg.relay?.passthrough_priority ?? "emergency";
+        // `upstream.passthrough_after` (skipped in side-by-side standalone_triage mode).
+        const passthroughPriority = cfg.upstream.passthrough_priority;
         const passthroughEnabled =
-          !cfg.relay?.standalone_triage &&
-          cfg.relay?.passthrough_tell !== false &&
+          !cfg.standalone_triage.enabled &&
+          cfg.upstream.passthrough_tell !== false &&
           passthroughPriority !== "none";
-        const passthroughAfterMs = cfg.relay?.passthrough_after ?? 0;
+        const passthroughAfterMs = cfg.upstream.passthrough_after ?? 0;
         if (
           passthroughEnabled &&
           spool.unreachableSince() !== undefined &&
@@ -1347,14 +1376,14 @@ async function run(
             const notifyFn = hooks?.notifyFn ?? notify;
             const argv = tellArgv(
               root,
-              cfg.notify,
+              cfg.standalone_triage.notify,
               planNotif.priority,
               planNotif.title,
               planNotif.body,
               planNotif.url,
             );
             const { delivered, detail } = await notifyFn(argv, {
-              ...(cfg.relay ? { relay: cfg.relay } : {}),
+              upstream: cfg.upstream,
             });
             console.log(`\ntell (emergency passthrough): ${detail}`);
             if (delivered) {
@@ -1374,7 +1403,7 @@ async function run(
       }
     }
 
-    if (!cfg.relay?.standalone_triage) {
+    if (!cfg.standalone_triage.enabled) {
       const handledSignals = [...triggerOutcome.consumed, ...remaining];
       if (!dryRun && handledSignals.length > 0) {
         writeState(
@@ -1406,7 +1435,7 @@ async function run(
         if (hooks.json && jsonOut) {
           jsonOut.value = { events };
         } else {
-          const defaultMode = cfg.relay?.egress?.default_mode ?? "allow";
+          const defaultMode = egress?.default_mode ?? "allow";
           console.log(
             `\n# egress preview (default_mode: ${defaultMode}, ${redactionTotal} redaction(s))\n${JSON.stringify(events, null, 2)}`,
           );
@@ -1419,7 +1448,7 @@ async function run(
     }
   }
 
-  const capped = capSignals(cfg, remaining);
+  const capped = capSignals(cfg.standalone_triage, remaining);
   const fresh = capped.signals;
   if (capped.truncated > 0) {
     console.log(
@@ -1431,9 +1460,7 @@ async function run(
   const notifiedPath = join(stateDir, "notified.json");
   const sent = readState<Notified>(notifiedPath);
   const deterministicOnly = Boolean(
-    cfg.relay?.enabled &&
-    cfg.relay.triage_mode === "deterministic_only" &&
-    (lease || cfg.relay.url),
+    cfg.upstream.triage_mode === "deterministic_only" && (lease || cfg.upstream.url),
   );
   let triaged = await evaluateTriage({
     root,
@@ -1487,15 +1514,15 @@ async function run(
 
   // Optional direct LAN push to upstream personal agent (fails open to local Tell on error/timeout).
   let relayPushed = false;
-  const relayMinPriority = cfg.relay?.min_priority ?? "low";
+  const relayMinPriority = cfg.upstream.min_priority;
   const hasRelayItems = decision.items.some((i) => rank(i.priority) >= rank(relayMinPriority));
   const shouldPush =
     !spoolPushActive &&
-    Boolean(cfg.relay?.enabled && cfg.relay.url) &&
+    Boolean(cfg.upstream.url) &&
     (decision.plans.length > 0 || hasRelayItems || followups.still.length > 0);
   const buildCurrentSnapshot = () =>
     buildRelaySnapshotWithEgress({
-      relay: cfg.relay,
+      node: cfg.node,
       now: plan.now,
       ...(plan.afterHours ? { afterHours: plan.afterHours } : {}),
       priority: decision.priority,
@@ -1510,7 +1537,7 @@ async function run(
     });
   if (shouldPush) {
     if (dryRun) {
-      console.log(`\nwould push relay snapshot to ${safeRelayUrl(cfg.relay!.url!)}`);
+      console.log(`\nwould push relay snapshot to ${safeRelayUrl(cfg.upstream.url!)}`);
     } else {
       const snapshot = buildCurrentSnapshot();
       if (snapshot.totalRedactions > 0) {
@@ -1526,7 +1553,7 @@ async function run(
         console.log("\nrelay: all outbound items blocked by host egress policy; skipping push");
       } else {
         const pushFn = hooks?.pushFn ?? pushRelaySnapshot;
-        const pushRes = await pushFn(cfg.relay!, snapshot.payload, runEnv);
+        const pushRes = await pushFn(cfg.upstream, snapshot.payload, runEnv);
         if (pushRes.ok) {
           relayPushed = true;
           log.relay_pushed = true;
@@ -1610,7 +1637,7 @@ async function run(
     if (hooks.json && jsonOut) {
       jsonOut.value = preview.payload;
     } else {
-      const defaultMode = cfg.relay?.egress?.default_mode ?? "allow";
+      const defaultMode = egress?.default_mode ?? "allow";
       console.log(
         `\n# egress preview (default_mode: ${defaultMode}, ${preview.totalRedactions} redaction(s))\n${JSON.stringify(preview.payload, null, 2)}`,
       );

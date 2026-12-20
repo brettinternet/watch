@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { expand, registerHostToolSchema } from "../core/config";
 import type { ToolResult } from "../core/types";
 import {
   bunCommandRunner,
@@ -19,6 +20,62 @@ import {
   runJxa,
 } from "./runner";
 import { isSensitivePathInRoot, isSensitiveRelativePath } from "./sensitive-paths";
+
+export const MACOS_TOOL_GROUPS = [
+  "calendar",
+  "reminders",
+  "notes",
+  "mail",
+  "contacts",
+  "imessage_read",
+  "imessage_send",
+] as const;
+export type MacosToolGroup = (typeof MACOS_TOOL_GROUPS)[number];
+
+/** Opt-in, macOS-only JXA host tools (fail-closed: disabled by default per group). */
+export const MacosConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    groups: z.array(z.enum(MACOS_TOOL_GROUPS)).optional(),
+    calendar: z.boolean().optional(),
+    reminders: z.boolean().optional(),
+    notes: z.boolean().optional(),
+    mail: z.boolean().optional(),
+    contacts: z.boolean().optional(),
+    imessage_read: z.boolean().optional(),
+    imessage_send: z.boolean().optional(),
+    allow_calendars: z.array(z.string().min(1)).default([]),
+    allow_reminder_lists: z.array(z.string().min(1)).default([]),
+    notes_vault_dir: z.string().min(1).transform(expand).optional(),
+    chat_db_path: z.string().min(1).transform(expand).optional(),
+  })
+  .strict()
+  .transform((m) => {
+    const groups = new Set(m.groups ?? []);
+    return {
+      enabled: m.enabled,
+      calendar: m.calendar ?? groups.has("calendar"),
+      reminders: m.reminders ?? groups.has("reminders"),
+      notes: m.notes ?? groups.has("notes"),
+      mail: m.mail ?? groups.has("mail"),
+      contacts: m.contacts ?? groups.has("contacts"),
+      imessage_read: m.imessage_read ?? groups.has("imessage_read"),
+      imessage_send: m.imessage_send ?? groups.has("imessage_send"),
+      allow_calendars: m.allow_calendars,
+      allow_reminder_lists: m.allow_reminder_lists,
+      ...(m.notes_vault_dir !== undefined ? { notes_vault_dir: m.notes_vault_dir } : {}),
+      ...(m.chat_db_path !== undefined ? { chat_db_path: m.chat_db_path } : {}),
+    };
+  });
+export type MacosConfig = z.infer<typeof MacosConfigSchema>;
+
+declare module "../core/config" {
+  interface HostToolConfigMap {
+    macos: MacosConfig;
+  }
+}
+
+registerHostToolSchema("macos", MacosConfigSchema);
 
 const MAX_VAULT_FILE_BYTES = 64 * 1024;
 const APPLE_EPOCH_OFFSET_MS = Date.UTC(2001, 0, 1);
@@ -573,10 +630,10 @@ function okJson(data: unknown): ToolResult {
 
 /**
  * Registers opt-in macOS JXA host tools on `server`.
- * Fails closed on non-darwin platforms and when `relay.macos.enabled` is false.
+ * Fails closed on non-darwin platforms and when `host_tools.macos.enabled` is false.
  */
 export function registerMacosTools(server: McpServer, ctx: HostToolContext): void {
-  const macos = ctx.cfg.relay?.macos;
+  const macos = ctx.cfg.host_tools.macos;
   const platform = ctx.platform ?? process.platform;
   if (!macos?.enabled || platform !== "darwin") return;
 

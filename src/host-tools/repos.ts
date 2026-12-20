@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { expand, registerHostToolSchema } from "../core/config";
 import {
   brokeredCommandRunner,
   type CommandRunner,
@@ -26,6 +27,28 @@ import {
   isSensitivePathInRoot,
   isSensitiveRelativePath,
 } from "./sensitive-paths";
+
+/** Opt-in read-only `git_inspect` scoped to allowlisted repository roots. */
+export const ReposConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    roots: z.array(z.string().min(1).transform(expand)).optional(),
+    allowed_roots: z.array(z.string().min(1).transform(expand)).optional(),
+  })
+  .strict()
+  .transform((r) => ({
+    enabled: r.enabled,
+    allowed_roots: r.roots ?? r.allowed_roots ?? [],
+  }));
+export type ReposConfig = z.infer<typeof ReposConfigSchema>;
+
+declare module "../core/config" {
+  interface HostToolConfigMap {
+    repos: ReposConfig;
+  }
+}
+
+registerHostToolSchema("repos", ReposConfigSchema);
 
 const GIT = "/usr/bin/git";
 const GIT_TIMEOUT_MS = 10_000;
@@ -848,9 +871,9 @@ export async function runGitInspection(
   }
 }
 
-/** Registers the opt-in read-only `git_inspect` MCP tool when `relay.repos.enabled` and `allowed_roots` are set. */
+/** Registers the opt-in read-only `git_inspect` MCP tool when `host_tools.repos.enabled` and `roots` are set. */
 export function registerRepoTools(server: McpServer, ctx: HostToolContext): void {
-  const reposCfg = ctx.cfg.relay?.repos;
+  const reposCfg = ctx.cfg.host_tools.repos;
   if (!reposCfg?.enabled) return;
   if (reposCfg.allowed_roots.length === 0) return;
 

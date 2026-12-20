@@ -21,12 +21,13 @@ import {
 } from "./audit";
 import {
   type Config,
+  effectiveEgress,
   type EgressMode,
   isBlockedRelayEnv,
   loadConfig,
-  type Relay,
   type RelayEgress,
   type RelayMcpProxy,
+  type UpstreamConfig,
 } from "./config";
 import { egressBlockedError, resolveEgressMode, scrubText, scrubToolResult } from "./egress";
 import { redactSecret, relayTokenEnvName } from "./relay";
@@ -87,9 +88,9 @@ type AnyToolResult = {
 export function proxyEnv(
   env: Record<string, string | undefined>,
   passthrough: readonly string[] = [],
-  relay?: Relay,
+  upstream?: UpstreamConfig,
 ): Record<string, string> {
-  const extraBlocked = new Set([relayTokenEnvName(relay)]);
+  const extraBlocked = new Set([relayTokenEnvName(upstream)]);
   const out: Record<string, string> = {};
   for (const key of SAFE_BASE_ENV_KEYS) {
     const val = env[key];
@@ -106,8 +107,11 @@ export function proxyEnv(
   return out;
 }
 
-function collectSecretValues(env: Record<string, string | undefined>, relay?: Relay): string[] {
-  const extraBlocked = new Set([relayTokenEnvName(relay)]);
+function collectSecretValues(
+  env: Record<string, string | undefined>,
+  upstream?: UpstreamConfig,
+): string[] {
+  const extraBlocked = new Set([relayTokenEnvName(upstream)]);
   const secrets = new Set<string>();
   for (const [key, val] of Object.entries(env)) {
     if (!val || val.length < 4) continue;
@@ -282,7 +286,7 @@ export function createCoreRelayServer(opts: {
   const auditFile = mcpAuditPath(stateDir);
   const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const cfg = loadConfig(opts.primary);
-  const secrets = collectSecretValues(env, cfg.relay);
+  const secrets = collectSecretValues(env, cfg.upstream);
   const proxyConnect = opts.connectProxy ?? connectProxy;
 
   const recordAudit = (
@@ -320,7 +324,7 @@ export function createCoreRelayServer(opts: {
 
   const closeHandlers: Array<() => Promise<void>> = [];
   let closed = false;
-  const egress = cfg.relay?.egress;
+  const egress = effectiveEgress(cfg.node);
 
   const server = new McpServer({ name: "watch-relay", version: "1" });
   opts.registerTools?.({
@@ -351,7 +355,7 @@ export function createCoreRelayServer(opts: {
   };
   closeHandlers.push(closeProxyClients);
 
-  const proxies = cfg.relay?.mcp?.proxies ?? {};
+  const proxies = cfg.mcp_proxies;
   for (const [proxyName, proxyCfg] of Object.entries(proxies)) {
     const allowSet = new Set(proxyCfg.allow_tools);
 
@@ -359,7 +363,7 @@ export function createCoreRelayServer(opts: {
       if (closed) return Promise.reject(new Error("relay server is shutting down"));
       let pending = proxyClients.get(proxyName);
       if (!pending) {
-        const childEnv = proxyEnv(env, proxyCfg.env_passthrough, cfg.relay);
+        const childEnv = proxyEnv(env, proxyCfg.env_passthrough, cfg.upstream);
         const next = proxyConnect(proxyName, proxyCfg, childEnv).then(async (client) => {
           if (closed) {
             await client.close().catch(() => {});

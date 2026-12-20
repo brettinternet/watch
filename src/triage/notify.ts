@@ -1,5 +1,10 @@
 import { hostname } from "node:os";
-import { type Config, type Priority, rank, type Relay } from "../core/config";
+import {
+  type Priority,
+  rank,
+  type StandaloneTriageConfig,
+  type UpstreamConfig,
+} from "../core/config";
 import { clip } from "./llm";
 import { stripRelayEnv } from "../core/relay";
 
@@ -175,7 +180,7 @@ const TYPE: Record<Priority, string> = {
 
 export function tellArgv(
   root: string,
-  cfg: Config["notify"],
+  cfg: StandaloneTriageConfig["notify"],
   p: Priority,
   title: string,
   body: string,
@@ -204,10 +209,10 @@ export function tellArgv(
  */
 export async function notify(
   argv: string[],
-  opts?: { relay?: Relay },
+  opts?: { upstream?: UpstreamConfig },
 ): Promise<{ delivered: boolean; detail: string }> {
   const proc = Bun.spawn(argv, {
-    env: stripRelayEnv(process.env, opts?.relay),
+    env: stripRelayEnv(process.env, opts?.upstream),
     stdout: "pipe",
     stderr: "pipe",
   });

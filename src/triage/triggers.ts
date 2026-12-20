@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { minimalEnv, recordReplyTargets } from "./actions";
-import { type Config, inWorkHours, type Trigger, type TriggerWhen } from "../core/config";
+import {
+  inWorkHours,
+  type StandaloneTriageConfig,
+  type Trigger,
+  type TriggerWhen,
+} from "../core/config";
 import { clip } from "./llm";
 import { readState, type Signal, sourceId, writeState } from "../collectors/signal";
 
@@ -89,7 +94,7 @@ export function planTriggers(
   signals: readonly Signal[],
   triggered: Triggered,
   now: number,
-  workHours: Config["work_hours"],
+  workHours: StandaloneTriageConfig["work_hours"],
 ): TriggerPlan {
   const runs: TriggerRun[] = [];
   const alreadyConsumed = new Map<string, Signal>();
@@ -185,7 +190,7 @@ export async function executeTriggers(opts: {
   triggers: Record<string, Trigger>;
   signals: readonly Signal[];
   now: number;
-  workHours: Config["work_hours"];
+  workHours: StandaloneTriageConfig["work_hours"];
   dryRun: boolean;
   runner?: (root: string, run: TriggerRun, now: number) => Promise<string | undefined>;
 }): Promise<TriggerOutcome> {

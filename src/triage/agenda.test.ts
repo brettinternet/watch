@@ -172,15 +172,16 @@ test("runAgenda --dry-run --json supports --date (bypassing work_hours), --sourc
   const origLog = console.log;
   console.log = (m: string) => logs.push(m);
   try {
-    copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+    copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
     writeFileSync(
-      join(dir, "triage.local.yaml"),
+      join(dir, "relay.local.yaml"),
       [
-        "work_hours:",
-        "  days: [mon, tue, wed, thu, fri]",
-        "  start: 8",
-        "  end: 18",
-        "sources:",
+        "standalone_triage:",
+        "  work_hours:",
+        "    days: [mon, tue, wed, thu, fri]",
+        "    start: 8",
+        "    end: 18",
+        "collectors:",
         "  slack:",
         "    acme: {}",
         "    beta: {}",
@@ -279,7 +280,7 @@ test("runAgenda --dry-run --json supports --date (bypassing work_hours), --sourc
 });
 
 const LOCAL_CONFIG = (extra: string[] = []) =>
-  ["sources:", "  slack:", "    acme: {}", "    beta: {}", "    gamma: {}", ...extra].join("\n");
+  ["collectors:", "  slack:", "    acme: {}", "    beta: {}", "    gamma: {}", ...extra].join("\n");
 const SLACK_ENV = Object.fromEntries(
   ["ACME", "BETA", "GAMMA"].flatMap((n) => [
     [`SLACK_${n}_XOXC_TOKEN`, "xoxc-test"],
@@ -298,15 +299,15 @@ const BLOCKS: Block[] = [
 
 function tempRoot(local: string): string {
   const dir = mkdtempSync(join(tmpdir(), "watch-agenda-egress-"));
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
-  writeFileSync(join(dir, "triage.local.yaml"), local);
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
+  writeFileSync(join(dir, "relay.local.yaml"), local);
   return dir;
 }
 
 test("fetchAgenda applies per-source egress: block skips, metadata_only drops details, scrub_local redacts", async () => {
   const dir = tempRoot(
     LOCAL_CONFIG([
-      "relay:",
+      "node:",
       "  egress:",
       "    rules:",
       "      - { sources: [slack/acme], mode: block }",

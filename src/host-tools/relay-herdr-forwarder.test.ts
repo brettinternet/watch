@@ -12,12 +12,19 @@ function baseConfig(
   egressMode?: "allow" | "scrub_local" | "metadata_only",
 ) {
   return Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      host: "work-a",
+    schema_version: 2,
+    node: {
+      id: "work-a",
+      ...(egressMode
+        ? {
+            egress: {
+              default_mode: egressMode,
+              custom_patterns: ["SECRET-[0-9]+"],
+            },
+          }
+        : {}),
+    },
+    host_tools: {
       herdr: {
         enabled: true,
         session: "default",
@@ -30,14 +37,6 @@ function baseConfig(
           dwell: "60s",
         },
       },
-      ...(egressMode
-        ? {
-            egress: {
-              default_mode: egressMode,
-              custom_patterns: ["SECRET-[0-9]+"],
-            },
-          }
-        : {}),
     },
   });
 }

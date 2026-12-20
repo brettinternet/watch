@@ -125,7 +125,7 @@ test("doctor relayCheck reports standalone, active lease, and push config with s
   // Standalone
   expect(relayCheck(root, undefined, {}, now)).toEqual({
     status: "ok",
-    detail: "standalone (no relay config, no active lease)",
+    detail: "standalone (no upstream push, no active lease)",
   });
 
   // Active lease only
@@ -138,17 +138,13 @@ test("doctor relayCheck reports standalone, active lease, and push config with s
   // Push config with secret token set -> redacted, never leaks secret or query params
   const secretToken = "super-secret-relay-bearer-99999";
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "fyi" },
-    notify: {},
-    relay: {
-      enabled: true,
+    schema_version: 2,
+    upstream: {
       url: "http://192.0.2.10:8765/v1/watch/snapshot?leak=nope",
       token_env: "MY_RELAY_SECRET",
     },
   });
-  const withToken = relayCheck(root, cfg.relay, { MY_RELAY_SECRET: secretToken }, now);
+  const withToken = relayCheck(root, cfg.upstream, { MY_RELAY_SECRET: secretToken }, now);
   expect(withToken.status).toBe("ok");
   expect(withToken.detail).toContain("http://192.0.2.10:8765/v1/watch/snapshot");
   expect(withToken.detail).toContain("MY_RELAY_SECRET set (redacted)");
@@ -156,7 +152,7 @@ test("doctor relayCheck reports standalone, active lease, and push config with s
   expect(withToken.detail).not.toContain("leak=nope");
 
   // Push config with missing token -> warn (fails open)
-  const missingToken = relayCheck(root, cfg.relay, {}, now);
+  const missingToken = relayCheck(root, cfg.upstream, {}, now);
   expect(missingToken.status).toBe("warn");
   expect(missingToken.detail).toContain("MY_RELAY_SECRET not set");
 });

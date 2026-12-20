@@ -187,7 +187,7 @@ export function researchPrompt(
   context: Context,
   jsonSchema: object,
 ) {
-  const r = cfg.research!;
+  const r = cfg.standalone_triage.research!;
   const local = join(root, "triage.local.md");
   const about = [
     ...(existsSync(local) ? [readFileSync(local, "utf8").trim()] : []),
@@ -267,7 +267,7 @@ export async function research(
   pick: Pick,
   context: Context,
 ): Promise<{ signal?: Signal; brief?: ResearchBrief; log: ResearchLog }> {
-  const r = cfg.research!;
+  const r = cfg.standalone_triage.research!;
   const started = Date.now();
   const log: ResearchLog = { item: itemKey(pick.item), profile: pick.profile, ms: 0 };
   const jsonSchema = toJsonSchema(Brief);

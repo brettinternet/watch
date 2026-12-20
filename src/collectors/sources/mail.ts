@@ -184,7 +184,7 @@ export const resolveMail: Resolver = (want, item, cfg) => {
   if (want !== "mail") return [];
   const id = item.ids.findLast((id) => {
     const s = item.at(id);
-    return s?.kind === "mail" && cfg.sources.mail[s.source]?.client === "apple";
+    return s?.kind === "mail" && cfg.collectors.mail[s.source]?.client === "apple";
   });
   const signal = id && item.at(id);
   if (!id || !signal) return [];
@@ -195,7 +195,7 @@ export const resolveMail: Resolver = (want, item, cfg) => {
     {
       for: id,
       label: `mail of ${id}`,
-      fetch: () => fetchAppleMailBody(signal.source, messageId, cfg.max_text),
+      fetch: () => fetchAppleMailBody(signal.source, messageId, cfg.standalone_triage.max_text),
     },
   ];
 };

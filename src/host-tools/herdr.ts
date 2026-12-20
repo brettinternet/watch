@@ -14,7 +14,17 @@ import { basename, join, relative, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { appendAuditLog, type McpAuditEntry, mcpAuditPath } from "../core/audit";
-import { type Config, type EgressMode, isBlockedRelayEnv, loadConfig } from "../core/config";
+import {
+  type Config,
+  Duration,
+  effectiveEgress,
+  type EgressMode,
+  EnvVarName,
+  expand,
+  isBlockedRelayEnv,
+  loadConfig,
+  registerHostToolSchema,
+} from "../core/config";
 import {
   egressBlockedError,
   hasActiveEgress,
@@ -33,6 +43,100 @@ import { type EventSpool, openSpool } from "../core/spool";
 import type { ToolResult } from "../core/types";
 
 export { normalizeInboxEventsUrl };
+
+export const HERDR_AGENT_KINDS = ["pi", "claude", "codex"] as const;
+export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
+
+/** Opt-in Agent Inbox event forwarding for unfocused local blocked Herdr agents. */
+export const HerdrForwardSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    inbox_url: z
+      .url()
+      .refine(
+        (u) => /^https?:\/\//i.test(u),
+        "host_tools.herdr.forward.inbox_url must use http:// or https://",
+      )
+      .optional(),
+    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
+    dwell: Duration.prefault("60s"),
+    timeout: Duration.prefault("10s"),
+    read_lines: z.number().int().min(1).max(200).default(40),
+    forward_long_completions: z.boolean().default(false),
+    min_working: Duration.prefault("5m"),
+  })
+  .strict();
+export type HerdrForwardConfig = z.infer<typeof HerdrForwardSchema>;
+
+/** Opt-in, fail-closed native local Herdr supervision tools for the host relay MCP server. */
+export const HerdrConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    session: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, ., - or _")
+      .default("default"),
+    allowed_roots: z.array(z.string().min(1).transform(expand)).default([]),
+    allowed_kinds: z
+      .array(z.enum(HERDR_AGENT_KINDS))
+      .min(1)
+      .default([...HERDR_AGENT_KINDS]),
+    default_kind: z.enum(HERDR_AGENT_KINDS).default("pi"),
+    default_worktree: z.boolean().default(true),
+    ignore_focused: z.boolean().default(true),
+    allow_mutations: z.boolean().default(false),
+    forward_blocked: z.boolean().optional(),
+    forward_long_completions: z.boolean().optional(),
+    forward: HerdrForwardSchema.optional(),
+  })
+  .strict()
+  .superRefine((herdr, ctx) => {
+    if (!herdr.allowed_kinds.includes(herdr.default_kind)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["default_kind"],
+        message: "default_kind must be listed in allowed_kinds",
+      });
+    }
+  })
+  .transform((herdr) => {
+    const { forward_blocked, forward_long_completions, forward, ...rest } = herdr;
+    const hasShorthand = forward_blocked !== undefined || forward_long_completions !== undefined;
+    const mergedForward =
+      forward || hasShorthand
+        ? HerdrForwardSchema.parse({
+            ...(forward
+              ? {
+                  enabled: forward.enabled,
+                  ...(forward.inbox_url !== undefined ? { inbox_url: forward.inbox_url } : {}),
+                  token_env: forward.token_env,
+                  read_lines: forward.read_lines,
+                  forward_long_completions: forward.forward_long_completions,
+                }
+              : {}),
+            ...(forward_blocked !== undefined ? { enabled: forward_blocked } : {}),
+            ...(forward_long_completions !== undefined ? { forward_long_completions } : {}),
+          })
+        : undefined;
+    if (mergedForward && forward) {
+      mergedForward.dwell = forward.dwell;
+      mergedForward.timeout = forward.timeout;
+      mergedForward.min_working = forward.min_working;
+    }
+    return {
+      ...rest,
+      ...(mergedForward ? { forward: mergedForward } : {}),
+    };
+  });
+export type HerdrConfig = z.infer<typeof HerdrConfigSchema>;
+
+declare module "../core/config" {
+  interface HostToolConfigMap {
+    herdr: HerdrConfig;
+  }
+}
+
+registerHostToolSchema("herdr", HerdrConfigSchema);
 
 export type HerdrRunResult = { exitCode: number; stdout: string; stderr: string };
 export type HerdrRunner = (
@@ -171,16 +275,18 @@ export async function assertAllowedCwd(
 /** Child env for `herdr`: no relay/inbox tokens, no watch credentials, no ambient `HERDR_*` pane context. */
 export function herdrEnv(
   env: Record<string, string | undefined>,
-  relay?: Config["relay"],
+  cfg?: Pick<Config, "upstream" | "host_tools">,
 ): Record<string, string> {
+  const herdr = cfg?.host_tools?.herdr;
+  const presence = cfg?.host_tools?.presence as { token_env?: string } | undefined;
   const extra = new Set([
-    relayTokenEnvName(relay),
+    relayTokenEnvName(cfg?.upstream),
     "AGENT_INBOX_TOKEN",
-    ...(relay?.herdr?.forward?.token_env ? [relay.herdr.forward.token_env] : []),
-    ...(relay?.presence?.token_env ? [relay.presence.token_env] : []),
+    ...(herdr?.forward?.token_env ? [herdr.forward.token_env] : []),
+    ...(presence?.token_env ? [presence.token_env] : []),
   ]);
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(stripRelayEnv(env, relay))) {
+  for (const [k, v] of Object.entries(stripRelayEnv(env, cfg?.upstream))) {
     if (k.startsWith("HERDR_") || isBlockedRelayEnv(k, extra)) continue;
     out[k] = v;
   }
@@ -254,13 +360,13 @@ function okJson(data: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
-/** Registers native Herdr supervision tools when `relay.herdr.enabled` is true. */
+/** Registers native Herdr supervision tools when `host_tools.herdr.enabled` is true. */
 export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContext): void {
-  const herdr = ctx.cfg.relay?.herdr;
+  const herdr = ctx.cfg.host_tools.herdr;
   if (!herdr?.enabled) return;
-  const egress = ctx.cfg.relay?.egress;
+  const egress = effectiveEgress(ctx.cfg.node);
   const run = ctx.run ?? bunHerdrRunner;
-  const childEnv = herdrEnv(ctx.env, ctx.cfg.relay);
+  const childEnv = herdrEnv(ctx.env, ctx.cfg);
   const base = ["herdr", "--session", herdr.session];
   const roots = herdr.allowed_roots;
 
@@ -834,12 +940,14 @@ export function buildHerdrForwardPayload(opts: {
  * and opt-in BL-37 long-running completed events when away).
  */
 export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarderHandle {
-  const herdrCfg = opts.cfg.relay?.herdr;
+  const herdrCfg = opts.cfg.host_tools.herdr;
   const fwdCfg = herdrCfg?.forward;
   const env = opts.env ?? process.env;
-  const rawUrl = opts.inboxUrl ?? fwdCfg?.inbox_url ?? opts.cfg.relay?.inbox_url;
+  const rawUrl = opts.inboxUrl ?? fwdCfg?.inbox_url ?? opts.cfg.upstream.inbox_url;
   if (!rawUrl) {
-    throw new Error("Agent Inbox URL is required (relay.herdr.forward.inbox_url or --inbox-url)");
+    throw new Error(
+      "Agent Inbox URL is required (host_tools.herdr.forward.inbox_url, upstream.inbox_url, or --inbox-url)",
+    );
   }
   const endpoint = normalizeInboxEventsUrl(rawUrl);
   const tokenEnvName = fwdCfg?.token_env ?? "AGENT_INBOX_TOKEN";
@@ -851,8 +959,8 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
   const session = herdrCfg?.session ?? "default";
   const roots = herdrCfg?.allowed_roots ?? [];
   const ignoreFocused = herdrCfg?.ignore_focused ?? true;
-  const egress = opts.cfg.relay?.egress;
-  const host = relayHost(opts.cfg.relay);
+  const egress = effectiveEgress(opts.cfg.node);
+  const host = relayHost(opts.cfg.node);
   const dwellMs = Math.max(0, opts.dwellMs ?? fwdCfg?.dwell ?? 60_000);
   const forwardLongCompletions =
     opts.forwardLongCompletions ?? fwdCfg?.forward_long_completions ?? false;
@@ -867,17 +975,15 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
   const now = opts.now ?? Date.now;
   const onError =
     opts.onError ?? ((msg: string) => process.stderr.write(`[herdr-forward] ${msg}\n`));
-  const childEnv = herdrEnv(env, opts.cfg.relay);
+  const childEnv = herdrEnv(env, opts.cfg);
   const auditFile = mcpAuditPath(opts.stateDir);
   const base = ["herdr", "--session", session];
 
-  const useSpool = opts.useSpool ?? Boolean(opts.spool || opts.cfg.relay?.mode === "push");
+  const useSpool = opts.useSpool ?? Boolean(opts.spool || opts.cfg.upstream.mode === "push");
   const ownedSpool =
     useSpool && !opts.spool
       ? openSpool(join(opts.stateDir, "spool.sqlite"), {
-          ...(opts.cfg.relay?.spool_max_events !== undefined
-            ? { maxEvents: opts.cfg.relay.spool_max_events }
-            : {}),
+          maxEvents: opts.cfg.upstream.spool_max_events,
         })
       : undefined;
   const spool = opts.spool ?? ownedSpool;

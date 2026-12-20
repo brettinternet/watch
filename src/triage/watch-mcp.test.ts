@@ -52,11 +52,11 @@ function seedPrimary(): string {
   const dir = mkdtempSync(join(tmpdir(), "watch-mcp-test-"));
   const stateDir = join(dir, ".state");
   mkdirSync(stateDir, { recursive: true });
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
   writeFileSync(
-    join(dir, "triage.local.yaml"),
+    join(dir, "relay.local.yaml"),
     [
-      "sources:",
+      "collectors:",
       "  slack:",
       "    acme: {}",
       "  github:",
@@ -523,9 +523,9 @@ test("Slack tools are gated by tokens, --no-slack, and WATCH_MCP_SLACK=false", a
 test("multi-workspace routing, lazy startup, retry after failed start, and read-only env enforcement", async () => {
   const primary = seedPrimary();
   writeFileSync(
-    join(primary, "triage.local.yaml"),
+    join(primary, "relay.local.yaml"),
     [
-      "sources:",
+      "collectors:",
       "  slack:",
       "    acme: {}",
       "    beta: {}",
