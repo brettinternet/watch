@@ -76,7 +76,7 @@ function makeWatchRoot(opts: Record<string, unknown>): string {
 
 test("git_inspect fails closed when disabled or allowed_roots is empty", async () => {
   const d1 = makeWatchRoot({ repos: { enabled: false, allowed_roots: ["/tmp"] } });
-  const h1 = createRelayServer({ primary: d1, noSlack: true });
+  const h1 = await createRelayServer({ primary: d1, noSlack: true });
   const [ct1, st1] = InMemoryTransport.createLinkedPair();
   await h1.server.connect(st1);
   const c1 = new Client({ name: "t", version: "1" });
@@ -86,7 +86,7 @@ test("git_inspect fails closed when disabled or allowed_roots is empty", async (
   await h1.close();
 
   const d2 = makeWatchRoot({ repos: { enabled: true, allowed_roots: [] } });
-  const h2 = createRelayServer({ primary: d2, noSlack: true });
+  const h2 = await createRelayServer({ primary: d2, noSlack: true });
   const [ct2, st2] = InMemoryTransport.createLinkedPair();
   await h2.server.connect(st2);
   const c2 = new Client({ name: "t", version: "1" });
@@ -145,7 +145,7 @@ test("git_inspect routes through core egress scrubbing and mode-0600 audit loggi
     repos: { enabled: true, allowed_roots: [root] },
   });
 
-  const handle = createRelayServer({ primary: watchRoot, noSlack: true });
+  const handle = await createRelayServer({ primary: watchRoot, noSlack: true });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await handle.server.connect(st);
   const client = new Client({ name: "t", version: "1" });

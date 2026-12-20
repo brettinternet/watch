@@ -55,7 +55,7 @@ async function harness(herdrCfg: (root: string) => object, extra: object = {}) {
       { name: "busy", pane_id: "w1:p3", workspace_id: "w1", agent_status: "idle", cwd: root },
     ],
   };
-  const handle = createRelayServer({
+  const handle = await createRelayServer({
     primary: dir,
     noSlack: true,
     env: { PATH: "/bin", HERDR_PANE_ID: "w9:p9", SLACK_ACME_TOKEN: "xoxp-secret-1234" },
@@ -432,7 +432,7 @@ test("long-running Herdr tools return task handles to Tasks-capable 2026-07-28 c
   try {
     // 1. 2026-07-28 client with TasksClientExtension receives task handles for long-running tools
     {
-      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const handle = await createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
       const [c, s] = InMemoryTransport.createLinkedPair();
       const stdio = serveStdio(() => handle.server, { transport: s });
       const tasksClient = new TasksClientExtension();
@@ -507,7 +507,7 @@ test("long-running Herdr tools return task handles to Tasks-capable 2026-07-28 c
 
     // 2. 2026-07-28 client WITHOUT Tasks extension gets synchronous result
     {
-      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const handle = await createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
       const [c, s] = InMemoryTransport.createLinkedPair();
       const stdio = serveStdio(() => handle.server, { transport: s });
       const client = new Client(
@@ -531,7 +531,7 @@ test("long-running Herdr tools return task handles to Tasks-capable 2026-07-28 c
 
     // 3. Legacy 2025-era client gets synchronous result
     {
-      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const handle = await createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
       const [c, s] = InMemoryTransport.createLinkedPair();
       const stdio = serveStdio(() => handle.server, { transport: s });
       const client = new Client(

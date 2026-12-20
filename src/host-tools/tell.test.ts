@@ -45,7 +45,7 @@ test("tell validators reject unsafe URLs and flag-like Pushover tags", () => {
 
 test("tell_notify fails closed when disabled or --read-only, runs argv-only with egress scrubbing and 0600 audit", async () => {
   const disabledRoot = makeRoot({ tell: { enabled: false } });
-  const h1 = createRelayServer({ primary: disabledRoot, noSlack: true });
+  const h1 = await createRelayServer({ primary: disabledRoot, noSlack: true });
   const [ct1, st1] = InMemoryTransport.createLinkedPair();
   await h1.server.connect(st1);
   const c1 = new Client({ name: "t", version: "1" });
@@ -72,7 +72,7 @@ test("tell_notify fails closed when disabled or --read-only, runs argv-only with
   });
 
   // Read-only mode omits tell_notify.
-  const hRo = createRelayServer({
+  const hRo = await createRelayServer({
     primary: enabledRoot,
     noSlack: true,
     readOnly: true,
@@ -86,7 +86,7 @@ test("tell_notify fails closed when disabled or --read-only, runs argv-only with
   await cRo.close();
   await hRo.close();
 
-  const h2 = createRelayServer({ primary: enabledRoot, noSlack: true, hostRunner: runner });
+  const h2 = await createRelayServer({ primary: enabledRoot, noSlack: true, hostRunner: runner });
   const [ct2, st2] = InMemoryTransport.createLinkedPair();
   await h2.server.connect(st2);
   const c2 = new Client({ name: "t", version: "1" });

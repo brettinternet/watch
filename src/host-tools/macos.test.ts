@@ -46,7 +46,7 @@ async function openClient(
   primary: string,
   opts: { platform?: NodeJS.Platform; readOnly?: boolean; hostRunner?: CommandRunner } = {},
 ) {
-  const handle = createRelayServer({
+  const handle = await createRelayServer({
     primary,
     noSlack: true,
     ...opts,
