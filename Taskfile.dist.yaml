@@ -93,6 +93,43 @@ tasks:
         fi
       fi
 
+  relay:mcp:http:
+    desc: Serve scoped Streamable HTTP MCP over loopback/Tailscale (`mcp_http` in relay.local.yaml); `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      read_only=0
+      no_slack=0
+      case " {{.CLI_ARGS}} " in *" --read-only "*) read_only=1 ;; esac
+      case " {{.CLI_ARGS}} " in *" --no-slack "*) no_slack=1 ;; esac
+      [ "${WATCH_MCP_SLACK:-}" = "false" ] && no_slack=1
+      filter="WATCH_MCP_HTTP_*"
+      if [ "$no_slack" -eq 0 ]; then
+        filter="${filter},SLACK_*"
+      fi
+      if [ "$read_only" -eq 0 ]; then
+        filter="${filter},LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*"
+      fi
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- varlock run --no-redact-stdout --filter "$filter" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-server.ts "{{.PRIMARY}}" --http {{.CLI_ARGS}}
+        else
+          exec varlock run --no-redact-stdout --filter "$filter" \
+            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+            -- bun src/relay-server.ts "{{.PRIMARY}}" --http {{.CLI_ARGS}}
+        fi
+      else
+        if command -v mise >/dev/null 2>&1; then
+          exec mise exec -- bun src/relay-server.ts "{{.PRIMARY}}" --http {{.CLI_ARGS}}
+        else
+          exec bun src/relay-server.ts "{{.PRIMARY}}" --http {{.CLI_ARGS}}
+        fi
+      fi
+
   relay:herdr-forward:
     desc: Forward unfocused local Herdr blocked and long-running completion transitions (with dwell & focus/resume cancel) to Agent Inbox
     silent: true

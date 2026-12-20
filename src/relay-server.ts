@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import "./host-tools/registry";
 import { type Config, loadConfig } from "./core/config";
+import { type RelayHttpServerHandle, startRelayHttpServer } from "./core/relay-http";
 import {
   createCoreRelayServer,
   parseRelayMcpArgs,
@@ -31,6 +32,9 @@ export type HostRelayServerOptions = {
   now?: () => number;
   maxOutputBytes?: number;
   auditMaxBytes?: number;
+  client?: string;
+  allowTools?: ReadonlySet<string>;
+  enforceScrub?: boolean;
   connectProxy?: ProxyConnector;
   runHerdr?: HerdrRunner;
   hostRunner?: CommandRunner;
@@ -61,6 +65,9 @@ export function createHostRelayServer(opts: HostRelayServerOptions): RelayServer
     ...(opts.now !== undefined ? { now: opts.now } : {}),
     ...(opts.maxOutputBytes !== undefined ? { maxOutputBytes: opts.maxOutputBytes } : {}),
     ...(opts.auditMaxBytes !== undefined ? { auditMaxBytes: opts.auditMaxBytes } : {}),
+    ...(opts.client !== undefined ? { client: opts.client } : {}),
+    ...(opts.allowTools !== undefined ? { allowTools: opts.allowTools } : {}),
+    ...(opts.enforceScrub !== undefined ? { enforceScrub: opts.enforceScrub } : {}),
     ...(opts.connectProxy !== undefined ? { connectProxy: opts.connectProxy } : {}),
     registerTools: (rctx) => {
       opts.registerExtraTools?.(rctx);
@@ -135,58 +142,125 @@ export async function createRelayServer(opts: RelayServerOptions): Promise<Relay
   });
 }
 
+/**
+ * Starts the scoped Streamable HTTP MCP server for the unified host relay, composing host tools,
+ * allowlisted local MCP proxies, and (when enabled) dynamically loaded triage/collector tools.
+ * Each authenticated client receives only its allowlisted tools with mandatory egress scrubbing.
+ */
+export async function startHostRelayHttpServer(
+  opts: RelayServerOptions,
+): Promise<RelayHttpServerHandle> {
+  const initialCfg = loadConfig(opts.primary);
+  const triageMod = isTriageToolsEnabled(initialCfg, opts.noTriage)
+    ? await import("./triage/relay-triage")
+    : undefined;
+  const cfg = triageMod ? loadConfig(opts.primary) : initialCfg;
+  if (!cfg.mcp_http?.enabled) {
+    throw new Error(
+      "mcp_http.enabled must be true in relay.local.yaml to start the HTTP MCP server",
+    );
+  }
+  return startRelayHttpServer({
+    primary: opts.primary,
+    http: cfg.mcp_http,
+    ...(opts.env !== undefined ? { env: opts.env } : {}),
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    ...(opts.auditMaxBytes !== undefined ? { auditMaxBytes: opts.auditMaxBytes } : {}),
+    createServer: (client) =>
+      createHostRelayServer({
+        ...opts,
+        readOnly: Boolean(opts.readOnly || client.config.read_only),
+        noSlack: Boolean(opts.noSlack || client.config.no_slack),
+        client: client.name,
+        allowTools: client.allowTools,
+        enforceScrub: true,
+        ...(triageMod
+          ? {
+              registerExtraTools: (rctx) => triageMod.registerRelayTriageTools(rctx, opts),
+            }
+          : {}),
+      }),
+  });
+}
+
 if (import.meta.main) {
   const parsed = parseRelayMcpArgs(process.argv.slice(2), resolve(import.meta.dir, ".."));
   if ("error" in parsed) {
     console.error(parsed.error);
     process.exit(2);
   }
-  let initialCfg: Config;
-  try {
-    initialCfg = loadConfig(parsed.primary);
-  } catch (e) {
-    console.error(e instanceof Error ? e.message : String(e));
-    process.exit(1);
-  }
 
-  const triageMod = isTriageToolsEnabled(initialCfg, parsed.noTriage)
-    ? await import("./triage/relay-triage")
-    : undefined;
-  if (triageMod) {
+  if (parsed.http) {
+    let httpHandle: RelayHttpServerHandle;
     try {
-      // Re-validate collectors.* now that `collectors/registry` is registered.
-      loadConfig(parsed.primary);
+      httpHandle = await startHostRelayHttpServer(parsed);
     } catch (e) {
       console.error(e instanceof Error ? e.message : String(e));
       process.exit(1);
     }
+    console.error(
+      `relay-http: listening on ${httpHandle.url} (clients: ${httpHandle.clients.join(", ")})`,
+    );
+    let shuttingDown = false;
+    const shutdown = (code = 0) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void httpHandle.close().finally(() => {
+        process.exit(code);
+      });
+    };
+    process.once("SIGTERM", () => shutdown(0));
+    process.once("SIGINT", () => shutdown(0));
+  } else {
+    let initialCfg: Config;
+    try {
+      initialCfg = loadConfig(parsed.primary);
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
+
+    const triageMod = isTriageToolsEnabled(initialCfg, parsed.noTriage)
+      ? await import("./triage/relay-triage")
+      : undefined;
+    if (triageMod) {
+      try {
+        // Re-validate collectors.* now that `collectors/registry` is registered.
+        loadConfig(parsed.primary);
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        process.exit(1);
+      }
+    }
+
+    const handles = new Set<RelayServerHandle>();
+    const stdio = serveStdio(() => {
+      const handle = createHostRelayServer({
+        ...parsed,
+        ...(triageMod
+          ? {
+              registerExtraTools: (rctx) => triageMod.registerRelayTriageTools(rctx, {}),
+            }
+          : {}),
+      });
+      handles.add(handle);
+      return handle.server;
+    });
+
+    let shuttingDown = false;
+    const shutdown = (code = 0) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void Promise.allSettled([stdio.close(), ...[...handles].map((h) => h.close())]).finally(
+        () => {
+          process.exit(code);
+        },
+      );
+    };
+
+    process.stdin.once("end", () => shutdown(0));
+    process.stdin.once("close", () => shutdown(0));
+    process.once("SIGTERM", () => shutdown(0));
+    process.once("SIGINT", () => shutdown(0));
   }
-
-  const handles = new Set<RelayServerHandle>();
-  const stdio = serveStdio(() => {
-    const handle = createHostRelayServer({
-      ...parsed,
-      ...(triageMod
-        ? {
-            registerExtraTools: (rctx) => triageMod.registerRelayTriageTools(rctx, {}),
-          }
-        : {}),
-    });
-    handles.add(handle);
-    return handle.server;
-  });
-
-  let shuttingDown = false;
-  const shutdown = (code = 0) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    void Promise.allSettled([stdio.close(), ...[...handles].map((h) => h.close())]).finally(() => {
-      process.exit(code);
-    });
-  };
-
-  process.stdin.once("end", () => shutdown(0));
-  process.stdin.once("close", () => shutdown(0));
-  process.once("SIGTERM", () => shutdown(0));
-  process.once("SIGINT", () => shutdown(0));
 }
