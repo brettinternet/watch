@@ -53,6 +53,8 @@ export { normalizeInboxEventsUrl };
 export const HERDR_AGENT_KINDS = ["pi", "claude", "codex"] as const;
 export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
 
+const DEFAULT_MIN_WORKING_MS = 5 * 60_000;
+
 /** Opt-in Agent Inbox event forwarding for unfocused local blocked Herdr agents. */
 export const HerdrForwardSchema = z
   .object({
@@ -69,9 +71,27 @@ export const HerdrForwardSchema = z
     timeout: Duration.prefault("10s"),
     read_lines: z.number().int().min(1).max(200).default(40),
     forward_long_completions: z.boolean().default(false),
-    min_working: Duration.prefault("5m"),
+    min_working: Duration.optional(),
+    min_working_seconds: z.number().int().nonnegative().optional(),
   })
-  .strict();
+  .strict()
+  .transform((f) => {
+    const min_working =
+      f.min_working ??
+      (f.min_working_seconds !== undefined
+        ? f.min_working_seconds * 1_000
+        : DEFAULT_MIN_WORKING_MS);
+    return {
+      enabled: f.enabled,
+      ...(f.inbox_url !== undefined ? { inbox_url: f.inbox_url } : {}),
+      token_env: f.token_env,
+      dwell: f.dwell,
+      timeout: f.timeout,
+      read_lines: f.read_lines,
+      forward_long_completions: f.forward_long_completions,
+      min_working,
+    };
+  });
 export type HerdrForwardConfig = z.infer<typeof HerdrForwardSchema>;
 
 /** Opt-in, fail-closed native local Herdr supervision tools for the host relay MCP server. */
@@ -187,7 +207,6 @@ const MAX_CAPTURE_BYTES = 1024 * 1024;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const;
 const MAX_TAIL_CHARS = 2_000;
 const MAX_DETAILS_CHARS = 4_096;
-const DEFAULT_MIN_WORKING_MS = 5 * 60_000;
 
 export function assertValidAgentName(name: string): string {
   const trimmed = name.trim();
@@ -1276,6 +1295,9 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     for (const paneId of workingSince.keys()) {
       if (!liveByPane.has(paneId)) workingSince.delete(paneId);
     }
+    for (const paneId of emittedCompleted.keys()) {
+      if (!liveByPane.has(paneId)) emittedCompleted.delete(paneId);
+    }
     for (const [paneId, prev] of emittedBlocked) {
       if (!liveByPane.has(paneId)) {
         emittedBlocked.delete(paneId);
@@ -1297,6 +1319,7 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
       // BL-37: track continuous working duration and long-running completions when unfocused.
       if (live.agent_status === "working") {
         if (!workingSince.has(paneId)) workingSince.set(paneId, currentMs);
+        emittedCompleted.delete(paneId);
         cancelCompletion(paneId);
       } else if (live.agent_status === "done" || live.agent_status === "idle") {
         const startedAt = workingSince.get(paneId);
@@ -1517,6 +1540,8 @@ if (import.meta.main) {
   let root = process.cwd();
   let inboxUrl: string | undefined;
   let dwellMs: number | undefined;
+  let minWorkingMs: number | undefined;
+  let forwardLongCompletions: boolean | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--inbox-url" && args[i + 1]) {
@@ -1525,6 +1550,10 @@ if (import.meta.main) {
       inboxUrl = arg.slice("--inbox-url=".length);
     } else if (arg === "--dwell-seconds" && args[i + 1]) {
       dwellMs = Math.max(0, Number(args[++i]) * 1000);
+    } else if (arg === "--min-working-seconds" && args[i + 1]) {
+      minWorkingMs = Math.max(0, Number(args[++i]) * 1000);
+    } else if (arg === "--forward-long-completions") {
+      forwardLongCompletions = true;
     } else if (arg && !arg.startsWith("-")) {
       root = resolve(arg);
     }
@@ -1536,6 +1565,8 @@ if (import.meta.main) {
     stateDir: join(root, ".state"),
     inboxUrl,
     dwellMs,
+    minWorkingMs,
+    forwardLongCompletions,
   });
 
   const shutdown = () => {
