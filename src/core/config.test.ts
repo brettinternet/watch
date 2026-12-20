@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import "../collectors/registry";
 import "../host-tools/registry";
+import { cli as configCheckCli, runConfigCheck } from "../config-check";
 import { configCheck } from "../triage/doctor";
 import {
   afterWork,
@@ -534,4 +535,69 @@ test("betterstack and rootly sources validate filters and block credential passt
   ).toThrow();
   expect(isBlockedRelayEnv("BETTERSTACK_ACME_API_TOKEN")).toBe(true);
   expect(isBlockedRelayEnv("ROOTLY_ACME_API_KEY")).toBe(true);
+});
+
+test("config:check preflight validates primary checkout local config against branch loader without secrets", () => {
+  const shared = mkdtempSync(join(tmpdir(), "watch-preflight-shared-"));
+  const primary = mkdtempSync(join(tmpdir(), "watch-preflight-primary-"));
+  const repoRoot = resolve(import.meta.dir, "../..");
+
+  try {
+    writeFileSync(join(shared, "relay.yaml"), readFileSync(join(repoRoot, "relay.yaml"), "utf8"));
+
+    // 1. Primary without relay.local.yaml validates against shared relay.yaml cleanly.
+    expect(runConfigCheck(shared, primary)).toMatchObject({
+      schemaVersion: 2,
+      hasLocal: false,
+      collectors: 0,
+      proxies: 0,
+    });
+    expect(configCheckCli(["--shared", shared, primary])).toBe(0);
+
+    // 2. Primary with valid relay.local.yaml (and no .env.local / secrets) passes.
+    writeFileSync(
+      join(primary, "relay.local.yaml"),
+      [
+        "node:",
+        "  id: work-mac",
+        "collectors:",
+        "  github:",
+        "    acme:",
+        "      repos: [acme/api]",
+      ].join("\n"),
+    );
+    expect(runConfigCheck(shared, primary)).toMatchObject({
+      schemaVersion: 2,
+      hasLocal: true,
+      collectors: 1,
+      proxies: 0,
+    });
+    expect(configCheckCli(["--shared", shared, primary])).toBe(0);
+
+    // 3. Primary with unmigrated triage.local.yaml (no relay.local.yaml) fails closed.
+    rmSync(join(primary, "relay.local.yaml"));
+    writeFileSync(join(primary, "triage.local.yaml"), "version: 1\nsources: {}\n");
+    expect(() => runConfigCheck(shared, primary)).toThrow(/Unsupported v1 configuration/);
+    expect(configCheckCli(["--shared", shared, primary])).toBe(1);
+
+    // 4. Primary with invalid v1 key inside relay.local.yaml fails closed.
+    rmSync(join(primary, "triage.local.yaml"));
+    writeFileSync(join(primary, "relay.local.yaml"), "sources:\n  slack:\n    acme: {}\n");
+    expect(() => runConfigCheck(shared, primary)).toThrow(/Unsupported v1 configuration/);
+    expect(configCheckCli(["--shared", shared, primary])).toBe(1);
+  } finally {
+    rmSync(shared, { recursive: true, force: true });
+    rmSync(primary, { recursive: true, force: true });
+  }
+
+  // Taskfile defines secret-free config:check and AGENTS.md requires running it before breaking config merges.
+  const taskfile = readFileSync(join(repoRoot, "Taskfile.dist.yaml"), "utf8");
+  const configCheckBlock = taskfile.match(/^  config:check:\n(?:    .*\n)+/m)?.[0] ?? "";
+  expect(configCheckBlock).toContain("src/config-check.ts");
+  expect(configCheckBlock).not.toContain("varlock");
+  expect(configCheckBlock).not.toContain(".env.local");
+
+  const agentsMd = readFileSync(join(repoRoot, "AGENTS.md"), "utf8");
+  expect(agentsMd).toMatch(/task config:check/);
+  expect(agentsMd).toMatch(/breaking configuration change/i);
 });

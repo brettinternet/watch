@@ -5,7 +5,7 @@ jobs:
   triage:
     description: >
       Summarize new unread messages from configured sources and notify by priority. Outside
-      work_hours (triage.yaml), only urgent items notify and the rest waits for work hours.
+      work_hours (relay.yaml), only urgent items notify and the rest waits for work hours.
       Noop (78) means nothing new or nothing worth notifying.
     schedule: "${TRIAGE_SCHEDULE:-*/15 * * * *}"
     timeout: "${TRIAGE_TIMEOUT:-10m}"
@@ -18,7 +18,7 @@ jobs:
   agenda:
     description: >
       Notify today's meetings from the Outlook Calendar app's Home tab in Slack.
-      Noop (78) means no meetings today or not a work day (triage.yaml work_hours). A missed run catches up once on wake.
+      Noop (78) means no meetings today or not a work day (relay.yaml work_hours). A missed run catches up once on wake.
     schedule: "${AGENDA_SCHEDULE:-32 7 * * 1-5}"
     timeout: 5m
     overlap: skip

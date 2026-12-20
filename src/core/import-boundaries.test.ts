@@ -61,6 +61,19 @@ const COMPOSITION_ROOT_RULES: Readonly<Record<string, CompositionRootRule>> = {
       },
     },
   },
+  "config-check.ts": {
+    allowedModules: new Set<ModuleName>(["core"]),
+    exemptions: {
+      "collectors/registry": {
+        kinds: ["static-value"],
+        reason: "registers collector config schemas for secret-free config preflight",
+      },
+      "host-tools/registry": {
+        kinds: ["static-value"],
+        reason: "registers host-tool config schemas for secret-free config preflight",
+      },
+    },
+  },
 };
 
 /** External model-client SDKs that the zero-LLM kernel (and collectors/host-tools) must never import. */

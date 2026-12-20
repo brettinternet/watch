@@ -981,20 +981,32 @@ export function parseConfig(raw: unknown, label = CONFIG_FILES.join(" + ")): Con
   return parsed.data;
 }
 
-export function loadConfig(root: string): Config {
-  const presentV2 = CONFIG_FILES.filter((name) => existsSync(join(root, name)));
-  const presentLegacy = LEGACY_CONFIG_FILES.filter((name) => existsSync(join(root, name)));
+export function loadConfig(root: string, opts?: { localRoot?: string }): Config {
+  const localRoot = opts?.localRoot ?? root;
+  const sharedPath = join(root, "relay.yaml");
+  const localPath = join(localRoot, "relay.local.yaml");
+  const presentV2Paths: string[] = [];
+  if (existsSync(sharedPath)) presentV2Paths.push(sharedPath);
+  if (existsSync(localPath)) presentV2Paths.push(localPath);
 
-  if (presentV2.length === 0 && presentLegacy.length > 0) {
+  const legacyRoots = localRoot === root ? [root] : [root, localRoot];
+  const presentLegacy = [
+    ...new Set(
+      legacyRoots.flatMap((dir) =>
+        LEGACY_CONFIG_FILES.filter((name) => existsSync(join(dir, name))),
+      ),
+    ),
+  ];
+
+  if (presentV2Paths.length === 0 && presentLegacy.length > 0) {
     throw v1MigrationError(`found legacy file(s): ${presentLegacy.join(", ")}`);
   }
-  if (existsSync(join(root, "triage.local.yaml")) && !existsSync(join(root, "relay.local.yaml"))) {
+  if (existsSync(join(localRoot, "triage.local.yaml")) && !existsSync(localPath)) {
     throw v1MigrationError("found unmigrated triage.local.yaml without relay.local.yaml");
   }
 
   let raw: unknown = {};
-  for (const name of presentV2) {
-    const path = join(root, name);
+  for (const path of presentV2Paths) {
     raw = merge(raw, Bun.YAML.parse(readFileSync(path, "utf8")) ?? {});
   }
 
@@ -1026,7 +1038,7 @@ export function loadConfig(root: string): Config {
   // secrets), the home directory (its configs), or the temp directory (the MCP config).
   const holds = (dir: string, path: string) => path === dir || path.startsWith(`${dir}/`);
   const both = (p: string) => [resolve(p), existsSync(p) ? realpathSync(p) : resolve(p)];
-  const watch = both(root);
+  const watch = localRoot === root ? both(root) : [...both(root), ...both(localRoot)];
   const guarded = [...watch, ...both(homedir()), ...both(tmpdir())];
   for (const repo of st.research?.repos ?? []) {
     const dirs = both(expand(repo));
