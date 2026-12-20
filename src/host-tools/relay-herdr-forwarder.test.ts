@@ -4,8 +4,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "../core/config";
-import type { HerdrRunner } from "./relay-herdr";
-import { createHerdrForwarder, type InboxForwardPayload } from "./relay-herdr-forwarder";
+import { createHerdrForwarder, type HerdrRunner, type InboxForwardPayload } from "./herdr";
 import { type McpAuditEntry, mcpAuditPath } from "../core/relay-mcp";
 
 function baseConfig(
@@ -347,6 +346,144 @@ describe("createHerdrForwarder", () => {
       fwd.stop();
       for (const c of clients) c.destroy();
       server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("BL-37: tracks working duration, suppresses short turns, cancels on focus, and spools long completions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "watch-herdr-bl37-"));
+    const allowedDir = join(dir, "allowed");
+    const stateDir = join(dir, ".state");
+    mkdirSync(allowedDir, { recursive: true });
+
+    const posted: InboxForwardPayload[] = [];
+    const runner: HerdrRunner = async (argv) => {
+      if (argv.includes("read")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: { read: { pane_id: "w1:p9", text: "Build green; call 555-234-5678\n" } },
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [] } }), stderr: "" };
+    };
+
+    const fakeFetch: typeof fetch = (async (_input, init) => {
+      posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    }) as typeof fetch;
+
+    let clock = 1_700_000_000_000;
+    const fwd = createHerdrForwarder({
+      cfg: baseConfig([allowedDir], "scrub_local"),
+      stateDir,
+      env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
+      dwellMs: 40,
+      forwardLongCompletions: true,
+      minWorkingMs: 300_000,
+      useSpool: true,
+      now: () => clock,
+      run: runner,
+      fetch: fakeFetch,
+    });
+
+    try {
+      await fwd.start();
+
+      // 1. Short working turn (60s < 300s) -> suppressed (0 network calls).
+      await fwd.reconcile([
+        {
+          name: "short-job",
+          pane_id: "w1:p8",
+          agent_status: "working",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 1,
+        },
+      ]);
+      clock += 60_000;
+      await fwd.reconcile([
+        {
+          name: "short-job",
+          pane_id: "w1:p8",
+          agent_status: "done",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(70);
+      expect(posted).toHaveLength(0);
+
+      // 2. Long working turn (360s >= 300s), focused during dwell -> cancelled locally (0 network calls).
+      await fwd.reconcile([
+        {
+          name: "focus-job",
+          pane_id: "w1:p9",
+          agent_status: "working",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 10,
+        },
+      ]);
+      clock += 360_000;
+      await fwd.reconcile([
+        {
+          name: "focus-job",
+          pane_id: "w1:p9",
+          agent_status: "done",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 11,
+        },
+      ]);
+      await Bun.sleep(10);
+      await fwd.reconcile([
+        {
+          name: "focus-job",
+          pane_id: "w1:p9",
+          agent_status: "done",
+          focused: true,
+          cwd: allowedDir,
+          state_change_seq: 11,
+        },
+      ]);
+      await Bun.sleep(70);
+      expect(posted).toHaveLength(0);
+
+      // 3. Long working turn (400s >= 300s) while unfocused -> emits kind=completed through spool with scrubbed tail.
+      await fwd.reconcile([
+        {
+          name: "long-job",
+          pane_id: "w1:p9",
+          agent_status: "working",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 20,
+        },
+      ]);
+      clock += 400_000;
+      await fwd.reconcile([
+        {
+          name: "long-job",
+          pane_id: "w1:p9",
+          agent_status: "done",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 21,
+        },
+      ]);
+      await Bun.sleep(80);
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.kind).toBe("completed");
+      expect(posted[0]!.tags).toEqual(["agent_done", "herdr"]);
+      expect(posted[0]!.herdr.worked_seconds).toBe(400);
+      expect(posted[0]!.idempotency_key).toContain(":completed:21");
+      expect(posted[0]!.details).not.toContain("555-234-5678");
+    } finally {
+      fwd.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });

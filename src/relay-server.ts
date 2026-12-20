@@ -25,7 +25,11 @@ import {
   type RelayServerHandle,
 } from "./core/relay-mcp";
 import type { ToolResult } from "./core/types";
-import { type HerdrRunner, registerRelayHerdrTools } from "./host-tools/relay-herdr";
+import { type HerdrRunner, registerRelayHerdrTools } from "./host-tools/herdr";
+import { registerMacosTools } from "./host-tools/macos";
+import { registerRepoTools } from "./host-tools/repos";
+import type { CommandRunner } from "./host-tools/runner";
+import { registerTellTools } from "./host-tools/tell";
 import {
   loadReplyRecord,
   REPLIES_TTL_MS,
@@ -138,6 +142,8 @@ export function createRelayServer(opts: {
   runJira?: typeof jiraGet;
   sendNotify?: (argv: string[]) => Promise<{ delivered: boolean; detail: string }>;
   runHerdr?: HerdrRunner;
+  hostRunner?: CommandRunner;
+  platform?: NodeJS.Platform;
 }): RelayServerHandle {
   return createCoreRelayServer({
     primary: opts.primary,
@@ -212,6 +218,42 @@ export function createRelayServer(opts: {
         boundResult: rctx.boundResult,
         recordAudit: (tool, ok, durationMs, meta, error) =>
           rctx.recordAudit("herdr", tool, ok, durationMs, error, meta),
+        redactError: rctx.redactError,
+      });
+
+      registerMacosTools(rctx.server, {
+        cfg: rctx.cfg,
+        readOnly: rctx.readOnly,
+        env: rctx.env,
+        ...(opts.platform ? { platform: opts.platform } : {}),
+        ...(opts.hostRunner ? { runner: opts.hostRunner } : {}),
+        boundResult: rctx.boundResult,
+        recordAudit: (tool, ok, durationMs, meta, error) =>
+          rctx.recordAudit("macos", tool, ok, durationMs, error, meta),
+        redactError: rctx.redactError,
+      });
+
+      registerRepoTools(rctx.server, {
+        cfg: rctx.cfg,
+        readOnly: rctx.readOnly,
+        env: rctx.env,
+        ...(opts.platform ? { platform: opts.platform } : {}),
+        ...(opts.hostRunner ? { runner: opts.hostRunner } : {}),
+        boundResult: rctx.boundResult,
+        recordAudit: (tool, ok, durationMs, meta, error) =>
+          rctx.recordAudit("repos", tool, ok, durationMs, error, meta),
+        redactError: rctx.redactError,
+      });
+
+      registerTellTools(rctx.server, {
+        cfg: rctx.cfg,
+        readOnly: rctx.readOnly,
+        env: rctx.env,
+        ...(opts.platform ? { platform: opts.platform } : {}),
+        ...(opts.hostRunner ? { runner: opts.hostRunner } : {}),
+        boundResult: rctx.boundResult,
+        recordAudit: (tool, ok, durationMs, meta, error) =>
+          rctx.recordAudit("tell", tool, ok, durationMs, error, meta),
         redactError: rctx.redactError,
       });
     },

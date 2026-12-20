@@ -548,6 +548,8 @@ const RelayHerdrForward = z
     dwell: Duration.prefault("60s"),
     timeout: Duration.prefault("10s"),
     read_lines: z.number().int().min(1).max(200).default(40),
+    forward_long_completions: z.boolean().default(false),
+    min_working: Duration.prefault("5m"),
   })
   .strict();
 export type RelayHerdrForward = z.infer<typeof RelayHerdrForward>;
@@ -590,6 +592,63 @@ const RelayHerdr = z
   });
 export type RelayHerdr = z.infer<typeof RelayHerdr>;
 
+/** Opt-in, macOS-only JXA host tools (fail-closed: disabled by default per group). */
+const RelayMacos = z
+  .object({
+    enabled: z.boolean().default(false),
+    calendar: z.boolean().default(false),
+    reminders: z.boolean().default(false),
+    notes: z.boolean().default(false),
+    mail: z.boolean().default(false),
+    contacts: z.boolean().default(false),
+    imessage_read: z.boolean().default(false),
+    imessage_send: z.boolean().default(false),
+    allow_calendars: z.array(z.string().min(1)).default([]),
+    allow_reminder_lists: z.array(z.string().min(1)).default([]),
+    notes_vault_dir: z.string().min(1).transform(expand).optional(),
+    chat_db_path: z.string().min(1).transform(expand).optional(),
+  })
+  .strict();
+export type RelayMacos = z.infer<typeof RelayMacos>;
+
+/** Opt-in desk presence heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool. */
+const RelayPresence = z
+  .object({
+    enabled: z.boolean().default(false),
+    inbox_url: z
+      .url()
+      .refine(
+        (u) => /^https?:\/\//i.test(u),
+        "relay.presence.inbox_url must use http:// or https://",
+      )
+      .optional(),
+    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
+    interval: Duration.prefault("60s"),
+    idle_threshold: Duration.prefault("5m"),
+    ttl: Duration.prefault("3m"),
+    timeout: Duration.prefault("10s"),
+  })
+  .strict();
+export type RelayPresence = z.infer<typeof RelayPresence>;
+
+/** Opt-in read-only `git_inspect` scoped to allowlisted repository roots. */
+const RelayRepos = z
+  .object({
+    enabled: z.boolean().default(false),
+    allowed_roots: z.array(z.string().min(1).transform(expand)).default([]),
+  })
+  .strict();
+export type RelayRepos = z.infer<typeof RelayRepos>;
+
+/** Opt-in local Tell notification escalation tool. */
+const RelayTell = z
+  .object({
+    enabled: z.boolean().default(false),
+    default_level: z.enum(["low", "normal", "high", "critical"]).default("normal"),
+  })
+  .strict();
+export type RelayTell = z.infer<typeof RelayTell>;
+
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
@@ -616,6 +675,10 @@ const Relay = z
     actions: RelayActions.optional(),
     egress: RelayEgress.optional(),
     herdr: RelayHerdr.optional(),
+    macos: RelayMacos.optional(),
+    presence: RelayPresence.optional(),
+    repos: RelayRepos.optional(),
+    tell: RelayTell.optional(),
   })
   .strict()
   .superRefine((relay, ctx) => {
@@ -624,6 +687,14 @@ const Relay = z
         code: "custom",
         path: ["inbox_url"],
         message: "relay.inbox_url (or relay.url) is required when relay.mode is push",
+      });
+    }
+    if (relay.presence?.enabled && !relay.presence.inbox_url && !relay.inbox_url && !relay.url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["presence", "inbox_url"],
+        message:
+          "relay.presence.inbox_url (or relay.inbox_url) is required when relay.presence.enabled is true",
       });
     }
     for (const [proxyName, proxy] of Object.entries(relay.mcp?.proxies ?? {})) {

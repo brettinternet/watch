@@ -94,7 +94,7 @@ tasks:
       fi
 
   relay:herdr-forward:
-    desc: Forward unfocused local Herdr blocked-agent transitions (with dwell & focus/resume cancel) to Agent Inbox
+    desc: Forward unfocused local Herdr blocked and long-running completion transitions (with dwell & focus/resume cancel) to Agent Inbox
     silent: true
     vars:
       PRIMARY:
@@ -104,19 +104,69 @@ tasks:
         if command -v mise >/dev/null 2>&1; then
           exec mise exec -- varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/host-tools/herdr.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
           exec varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/host-tools/herdr.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       else
         if command -v mise >/dev/null 2>&1; then
-          exec mise exec -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec mise exec -- bun src/host-tools/herdr.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
-          exec bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec bun src/host-tools/herdr.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       fi
+
+  relay:daemon:
+    desc: Run the unified per-host relay daemon in the foreground (Herdr forwarder + desk presence heartbeat via SQLite spool)
+    silent: true
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: |
+      if [ -f "{{.PRIMARY}}/.env.local" ]; then
+        exec mise exec -- varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
+          -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
+          -- bun src/host-tools/relay-daemon.ts "{{.PRIMARY}}"
+      else
+        exec mise exec -- bun src/host-tools/relay-daemon.ts "{{.PRIMARY}}"
+      fi
+
+  relay:install:
+    desc: Install and start the LaunchAgent (macOS) or systemd user service (Linux) for the host relay daemon
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun scripts/relay-service.ts install "{{.PRIMARY}}"
+
+  relay:restart:
+    desc: Restart the installed LaunchAgent (macOS) or systemd user service (Linux) for the host relay daemon
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun scripts/relay-service.ts restart "{{.PRIMARY}}"
+
+  relay:status:
+    desc: Check status of the installed LaunchAgent (macOS) or systemd user service (Linux) for the host relay daemon
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun scripts/relay-service.ts status "{{.PRIMARY}}"
+
+  relay:uninstall:
+    desc: Stop and remove the LaunchAgent (macOS) or systemd user service (Linux) for the host relay daemon
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun scripts/relay-service.ts uninstall "{{.PRIMARY}}"
+
+  macos:permissions:
+    desc: Trigger and verify macOS TCC permissions (Automation, Full Disk Access, Files & Folders) for enabled relay.macos integrations
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun src/host-tools/macos-permissions.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
 
   mcp:
     desc: Serve watch MCP over stdio for agent sessions; `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools

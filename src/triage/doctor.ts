@@ -17,6 +17,7 @@ import {
   relayTokenEnvName,
   safeRelayUrl,
 } from "../core/relay";
+import { relayDaemonCheck } from "../core/relay-service";
 import { DEFAULT_SPOOL_MAX_EVENTS, openSpool, spoolPath } from "../core/spool";
 import { collectorRegistry, scopedCollectorEnv } from "../collectors/registry";
 import { readUsers } from "../collectors/sources/slack";
@@ -297,6 +298,8 @@ async function main() {
   report(pauseStatus.status, "pause", pauseStatus.detail);
   const relayStatus = relayCheck(root, cfg?.relay, process.env);
   report(relayStatus.status, "relay", relayStatus.detail);
+  const daemonStatus = relayDaemonCheck(root, cfg?.relay);
+  report(daemonStatus.status, "relay daemon", daemonStatus.detail);
   const egressStatus = egressCheck(cfg?.relay);
   report(egressStatus.status, "relay egress", egressStatus.detail);
   const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
