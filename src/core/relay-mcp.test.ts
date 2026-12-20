@@ -824,3 +824,38 @@ test("relay-server starts with only core and host-tools when triage tools are di
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("documented hub SSH command in README.md starts the relay MCP over stdio", async () => {
+  const repoRoot = resolve(import.meta.dir, "../..");
+  const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
+  const sshMatch = readme.match(/ssh[^\n]*-- home-server \\\n\s+'([^']+)'/);
+  expect(sshMatch?.[1]).toBeTruthy();
+
+  const remoteCmd = sshMatch![1]!;
+  expect(remoteCmd).toContain("src/relay-server.ts");
+  expect(remoteCmd).not.toContain("src/relay-mcp.ts");
+
+  let localCmd = remoteCmd.replace("~/dev/watch", JSON.stringify(repoRoot));
+  if (!Bun.which("mise")) {
+    localCmd = localCmd.replace(/\bmise exec bun --\s+/, "");
+  }
+  const transport = new StdioClientTransport({
+    command: "sh",
+    args: ["-c", localCmd],
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "",
+    },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "readme-ssh-hub-test", version: "1" });
+  try {
+    await client.connect(transport, { timeout: 10_000 });
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name);
+    expect(names).toContain("status");
+    expect(names).toContain("inbox_recent");
+  } finally {
+    await client.close().catch(() => {});
+  }
+});

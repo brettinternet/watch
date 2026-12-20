@@ -121,10 +121,10 @@ Sources are keyed by kind, then name. The name sets the env prefix (`slack/acme`
 
 Neither client stores credentials; both read what's already signed in.
 
-| Client    | Reads                                                            | `vips` match | Caveats                                                                                     |
-| --------- | ---------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------- |
-| `apple`   | Mail.app unified inbox via `scripts/mail-apple` (read-only JXA)  | yes          | asks once for Mail automation access                                                        |
-| `outlook` | rendered rows of an open Outlook web tab in Chrome over DevTools | no           | visible rows only; DOM changes may need `src/sources/mail.ts` tuning; Chrome must stay open |
+| Client    | Reads                                                            | `vips` match | Caveats                                                                                                |
+| --------- | ---------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------ |
+| `apple`   | Mail.app unified inbox via `scripts/mail-apple` (read-only JXA)  | yes          | asks once for Mail automation access                                                                   |
+| `outlook` | rendered rows of an open Outlook web tab in Chrome over DevTools | no           | visible rows only; DOM changes may need `src/collectors/sources/mail.ts` tuning; Chrome must stay open |
 
 ```sh
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
@@ -626,7 +626,7 @@ Pass `"--", "--read-only"` and/or `"--no-slack"` to `mcp` to restrict mutations 
 
 ### Host relay MCP gateway
 
-For multi-host setups where a hub agent connects over SSH (zero open ports, zero hub secrets on remote hosts), `task relay:mcp` — or directly `bun src/relay-mcp.ts <primary>` to avoid Taskfile banners so stdout stays strictly JSON-RPC — composes all `watch` MCP tools with lazily spawned, allowlisted local stdio MCP servers (`hum`, `noon`, `bl`, etc.) under deterministic `<proxy>_<tool>` names (`hum_status`, `noon_list`, `bl_show`):
+For multi-host setups where a hub agent connects over SSH (zero open ports, zero hub secrets on remote hosts), `task relay:mcp` — or directly `bun src/relay-server.ts <primary>` to avoid Taskfile banners so stdout stays strictly JSON-RPC — composes all `watch` MCP tools with lazily spawned, allowlisted local stdio MCP servers (`hum`, `noon`, `bl`, etc.) under deterministic `<proxy>_<tool>` names (`hum_status`, `noon_list`, `bl_show`):
 
 - **Fail-closed config**: `relay.mcp.proxies.<name>` requires an argv array `command` (never a shell string) and a non-empty exact `allow_tools` list (wildcards are rejected at config load).
 - **Secret isolation**: proxied children receive only a minimal safe base environment (`PATH`, `HOME`, `USER`, `TMPDIR`, `LC_*`, `XDG_*`, `HUM_RUNTIME_DIR`, `NOON_STATE_DIR`) plus explicit `env_passthrough`, and never inherit `SLACK_*`, `PUSHOVER_*`, `LINEAR_*`, `JIRA_*`, `GITHUB_TOKEN`, `WATCH_RELAY_TOKEN`, or `WATCH_HEARTBEAT_*`.
@@ -693,7 +693,7 @@ Invoke over hub-initiated SSH without opening any ports on `home-server`:
 
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=8 -T -- home-server \
-  'cd ~/dev/watch && mise exec bun -- bun src/relay-mcp.ts . --no-slack'
+  'cd ~/dev/watch && mise exec bun -- bun src/relay-server.ts . --no-slack'
 ```
 
 ## Development
@@ -701,11 +701,12 @@ ssh -o BatchMode=yes -o ConnectTimeout=8 -T -- home-server \
 ```sh
 task test
 task typecheck
-task ci:linux # reproduce Ubuntu CI in a Linux container (requires Docker/Colima)
+task config:check # validate primary checkout's local config against loader (secret-free)
+task ci:linux     # reproduce Ubuntu CI in a Linux container (requires Docker/Colima)
 task triage -- --dry-run
-task doctor   # setup, credentials, Noon and Tell readiness; no side effects
+task doctor       # setup, credentials, Noon and Tell readiness; no side effects
 ```
 
 `doctor` live-checks Slack (`xoxp`, and `xoxc`/`xoxd` via `webApi()` unless `SLACK_<NAME>_DIRECT_WEB_API=false`), Linear, Jira, Better Stack, and Rootly.
 
-To add a source kind: a schema in `src/config.ts`, a collector in `src/sources/` returning `Signal[]`, and an entry in `collectors` in `src/main.ts`.
+To add a source kind: a collector module in `src/collectors/sources/` (with its Zod schema and `CollectorModule` registration) and an entry in `src/collectors/registry.ts`.

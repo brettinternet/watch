@@ -213,6 +213,13 @@ tasks:
         mise exec -- bun src/triage/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
       fi
 
+  config:check:
+    desc: Validate the primary checkout's local configuration against this checkout's loader (secret-free)
+    vars:
+      PRIMARY:
+        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+    cmd: mise exec bun -- bun src/config-check.ts --shared "{{.ROOT_DIR}}" "{{.PRIMARY}}" {{.CLI_ARGS}}
+
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
     cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"
