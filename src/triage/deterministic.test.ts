@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import "../collectors/registry";
 import { Config } from "../core/config";
 import { deterministicTriage } from "./deterministic";
 import type { Signal } from "../collectors/signal";

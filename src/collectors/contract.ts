@@ -7,7 +7,7 @@
  * to a trust profile and labels.
  */
 import type { z } from "zod";
-import { registerSourceSchema, unregisterSourceSchema } from "../core/config";
+import { registerSourceSchema, reorderSourceSchemas, unregisterSourceSchema } from "../core/config";
 import type { HttpCache } from "../core/http";
 import { deriveSignalTags, deriveSignalUrgency } from "../core/relay";
 import { clip, minimalEnv, type Signal } from "../core/types";
@@ -217,6 +217,29 @@ export class CollectorRegistry {
       unregisterSourceSchema(kind, mod.secretEnvPrefix);
     }
     return true;
+  }
+
+  /** Reorders registered collectors so `kinds` appear first in canonical order, preserving any extra kinds after them. */
+  reorder(kinds: readonly string[]): this {
+    const ordered: [string, CollectorModule<any>][] = [];
+    const seen = new Set<string>();
+    for (const kind of kinds) {
+      if (seen.has(kind)) continue;
+      const mod = this.modules.get(kind);
+      if (mod) {
+        ordered.push([kind, mod]);
+        seen.add(kind);
+      }
+    }
+    for (const [kind, mod] of this.modules) {
+      if (!seen.has(kind)) ordered.push([kind, mod]);
+    }
+    this.modules.clear();
+    for (const [kind, mod] of ordered) this.modules.set(kind, mod);
+    if (this.syncConfigSchemas) {
+      reorderSourceSchemas(this.kinds());
+    }
+    return this;
   }
 
   get(kind: string): CollectorModule<any> | undefined {

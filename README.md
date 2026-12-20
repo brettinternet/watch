@@ -701,6 +701,7 @@ ssh -o BatchMode=yes -o ConnectTimeout=8 -T -- home-server \
 ```sh
 task test
 task typecheck
+task ci:linux # reproduce Ubuntu CI in a Linux container (requires Docker/Colima)
 task triage -- --dry-run
 task doctor   # setup, credentials, Noon and Tell readiness; no side effects
 ```

@@ -27,6 +27,9 @@ statuses:
 workflow:
   start: in-progress
   done: done
+defaults:
+  dod:
+    - "`task ci:linux` passed locally or GitHub CI is green on the branch/main"
 ready:
   statuses:
     - todo

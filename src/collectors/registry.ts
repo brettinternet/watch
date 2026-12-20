@@ -43,6 +43,10 @@ export const BUILTIN_COLLECTORS: readonly CollectorModule<any>[] = [
   commandCollector,
 ];
 
+// Normalize registration order so built-in collectors and config schemas have a
+// deterministic canonical order regardless of which module imported a source first.
+collectorRegistry.reorder(BUILTIN_COLLECTORS.map((collector) => collector.kind));
+
 export {
   type CollectorContext,
   type CollectorDoctorContext,
