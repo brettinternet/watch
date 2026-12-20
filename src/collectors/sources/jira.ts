@@ -252,7 +252,7 @@ const COMMENTS = 3; // latest comments looked up with an issue
 /** An issue asked for as "ABC-123", tried on each configured Jira site: its state and latest comments. */
 export const resolveJiraIssue: Resolver = (want, item, cfg) =>
   /^[A-Z][A-Z0-9]*-\d+$/.test(want)
-    ? Object.entries(cfg.sources.jira).map(([name, source]) => ({
+    ? Object.entries(cfg.collectors.jira).map(([name, source]) => ({
         for: item.ids[0]!,
         label: want,
         fetch: async ({ env }) => {

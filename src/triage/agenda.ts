@@ -6,7 +6,13 @@
  */
 import { resolve } from "node:path";
 import "../collectors/registry";
-import { type EgressMode, loadConfig, type RelayEgress, workDay } from "../core/config";
+import {
+  effectiveEgress,
+  type EgressMode,
+  loadConfig,
+  type RelayEgress,
+  workDay,
+} from "../core/config";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";
 import { clip } from "./llm";
@@ -319,7 +325,7 @@ export async function fetchAgenda(opts: FetchAgendaOptions = {}): Promise<Agenda
   }
   const dateStr = formatLocalDate(targetDate);
   const cfg = loadConfig(root);
-  const configured = Object.keys(cfg.sources.slack);
+  const configured = Object.keys(cfg.collectors.slack);
   const allowed = configured.filter((name) => directWebApiAllowed(name, env));
 
   let targetSources: string[];
@@ -340,7 +346,7 @@ export async function fetchAgenda(opts: FetchAgendaOptions = {}): Promise<Agenda
     targetSources = allowed;
   }
 
-  const egress = cfg.relay?.egress;
+  const egress = effectiveEgress(cfg.node);
   const modes = new Map<string, EgressMode>();
   if (hasActiveEgress(egress)) {
     targetSources = targetSources.filter((name) => {
@@ -398,10 +404,14 @@ export async function runAgenda(opts: {
   };
 
   // Explicit --date queries bypass work_hours so weekends/off-days can be inspected on demand.
-  if (!opts.date && cfg.work_hours && !workDay(cfg.work_hours, now)) {
+  if (
+    !opts.date &&
+    cfg.standalone_triage.work_hours &&
+    !workDay(cfg.standalone_triage.work_hours, now)
+  ) {
     return noop("not a work day; skipping");
   }
-  const sources = Object.keys(cfg.sources.slack);
+  const sources = Object.keys(cfg.collectors.slack);
   if (sources.length === 0 && !opts.source) return noop("no slack source; skipping");
 
   const allowed = sources.filter((name) => directWebApiAllowed(name, env));
@@ -435,7 +445,7 @@ export async function runAgenda(opts: {
   );
   if (json) console.log(JSON.stringify(list, null, 2));
   else console.log(`\n${title}\n${body}\n`);
-  const argv = tellArgv(root, cfg.notify, "low", title, body);
+  const argv = tellArgv(root, cfg.standalone_triage.notify, "low", title, body);
   if (dryRun) {
     if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
     return 0;

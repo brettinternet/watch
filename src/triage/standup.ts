@@ -7,10 +7,12 @@
 import { resolve } from "node:path";
 import {
   type Config,
+  effectiveEgress,
   type EgressMode,
   loadConfig,
   type RelayEgress,
   STANDUP_KINDS,
+  type StandaloneTriageConfig,
   workDay,
 } from "../core/config";
 import "../collectors/registry";
@@ -24,7 +26,7 @@ import { linearKey, linearQuery } from "../collectors/sources/linear";
 
 const NOOP = 78;
 type Env = Record<string, string | undefined>;
-type Activity = Config["standup"]["include"][number];
+type Activity = StandaloneTriageConfig["standup"]["include"][number];
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const within = (at: string | null | undefined, from: Date, to: Date) => {
@@ -73,7 +75,10 @@ export function consolidate(done: Line[], now: Line[]): { done: string[]; now: s
 }
 
 /** The previous work day's start through today's, so Monday also covers the weekend. */
-export function standupWindow(work: Config["work_hours"], now: Date): { from: Date; to: Date } {
+export function standupWindow(
+  work: StandaloneTriageConfig["work_hours"],
+  now: Date,
+): { from: Date; to: Date } {
   const to = new Date(now);
   to.setHours(0, 0, 0, 0);
   const from = new Date(to);
@@ -305,7 +310,7 @@ async function jiraIssues(
   jql: string,
   expand?: string,
 ): Promise<JiraIssue[]> {
-  const source = cfg.sources.jira[name]!;
+  const source = cfg.collectors.jira[name]!;
   const auth = jiraAuth(name, env);
   const issues: JiraIssue[] = [];
   let nextPageToken: string | undefined;
@@ -354,14 +359,18 @@ export function applyReportEgress(
 
 /** Reports per source, and the sources that couldn't be read. */
 async function collect(cfg: Config, from: Date, to: Date, env: Env) {
-  const egress = cfg.relay?.egress;
+  const egress = effectiveEgress(cfg.node);
   const active = hasActiveEgress(egress);
   const modeOf = (kind: string, source: string): EgressMode =>
     active ? resolveEgressMode(egress, { kind, source }) : "allow";
-  const picked = (cfg.standup.sources ?? STANDUP_KINDS.flatMap((k) => Object.keys(cfg.sources[k]).map((n) => `${k}/${n}`)))
+  const st = cfg.standalone_triage;
+  const picked = (
+    st.standup.sources ??
+    STANDUP_KINDS.flatMap((k) => Object.keys(cfg.collectors[k]).map((n) => `${k}/${n}`))
+  )
     .map((id) => id.split("/") as [(typeof STANDUP_KINDS)[number], string])
-    .filter(([k, n]) => modeOf(k, n) !== "block"); // prettier-ignore
-  const { include } = cfg.standup;
+    .filter(([k, n]) => modeOf(k, n) !== "block");
+  const { include } = st.standup;
   const tasks: [string, () => Promise<Report>][] = [];
   const prActivity: Activity[] = ["opened", "merged", "reviewed", "open"];
   const scoped = (kind: string, name: string, task: () => Promise<Report>) => async () =>
@@ -375,7 +384,7 @@ async function collect(cfg: Config, from: Date, to: Date, env: Env) {
   }
   if (include.some((a) => prActivity.includes(a)))
     for (const [mode, names] of githubModes) {
-      const repos = [...new Set(names.flatMap((n) => cfg.sources.github[n]!.repos))];
+      const repos = [...new Set(names.flatMap((n) => cfg.collectors.github[n]!.repos))];
       if (!repos.length) continue;
       tasks.push([
         "github",
@@ -487,10 +496,14 @@ export async function fetchStandup(opts: FetchStandupOptions = {}): Promise<Stan
     ...rest,
   });
 
-  if (!opts.ignoreWorkHours && cfg.work_hours && !workDay(cfg.work_hours, now)) {
+  if (
+    !opts.ignoreWorkHours &&
+    cfg.standalone_triage.work_hours &&
+    !workDay(cfg.standalone_triage.work_hours, now)
+  ) {
     return noop("not a work day");
   }
-  const { from, to } = standupWindow(cfg.work_hours, now);
+  const { from, to } = standupWindow(cfg.standalone_triage.work_hours, now);
   const window = { from: from.toISOString(), to: to.toISOString() };
   const {
     tasks,
@@ -545,7 +558,7 @@ export async function runStandup(opts: {
   );
   if (json) emitJson(result);
   else console.log(`\n${title}\n${body}\n`);
-  const argv = tellArgv(root, cfg.notify, "low", title!, body);
+  const argv = tellArgv(root, cfg.standalone_triage.notify, "low", title!, body);
   if (dryRun) {
     if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
     return failed.length ? 1 : 0;

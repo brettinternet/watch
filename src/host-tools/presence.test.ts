@@ -104,13 +104,9 @@ test("presence reporter pushes minimal payload through SQLite spool with idempot
   const token = "synthetic-presence-token-9876543210";
 
   const cfg = Config.parse({
-    version: 1,
-    llm: { agent: "claude" },
-    categories: { ops: "Ops" },
-    notify: {},
-    sources: {},
-    relay: {
-      host: "work-mac",
+    schema_version: 2,
+    node: { id: "work-mac" },
+    host_tools: {
       presence: {
         enabled: true,
         inbox_url: "https://agent.example.test",

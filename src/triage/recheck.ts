@@ -92,10 +92,10 @@ export async function recheck(
   ].join("\n\n");
   const out = Output.parse(
     agentJson(
-      cfg.llm.agent,
-      await run(cfg.llm, prompt, jsonSchema, {
+      cfg.standalone_triage.llm.agent,
+      await run(cfg.standalone_triage.llm, prompt, jsonSchema, {
         fast: true,
-        ...(cfg.relay ? { relay: cfg.relay } : {}),
+        upstream: cfg.upstream,
       }),
     ),
   );

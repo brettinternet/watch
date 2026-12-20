@@ -481,7 +481,7 @@ export function registerStateTools(server: McpServer, ctx: WatchMcpContext): voi
         const owners = readState<Partial<Owners>>(join(ctx.stateDir, "owners.json"));
         const cfg = loadConfig(ctx.primary);
         const repos = [
-          ...new Set(Object.values(cfg.sources.github).flatMap((g) => g.repos)),
+          ...new Set(Object.values(cfg.collectors.github).flatMap((g) => g.repos)),
         ].sort();
         const res = ok({
           login: owners.login ?? null,
@@ -646,7 +646,7 @@ function findItemSlackRef(primary: string, itemKey: string, signalKey?: string):
 export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): void {
   if (ctx.noSlack || ctx.env.WATCH_MCP_SLACK?.toLowerCase() === "false") return;
   const cfg = loadConfig(ctx.primary);
-  const configured = Object.keys(cfg.sources.slack);
+  const configured = Object.keys(cfg.collectors.slack);
   const active = configured.filter((name) => hasSlackTokens(name, ctx.env));
   if (!active.length) return;
 

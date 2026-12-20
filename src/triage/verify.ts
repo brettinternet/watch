@@ -164,11 +164,13 @@ export async function verify(
   briefs: Map<string, ResearchBrief>;
 }> {
   const { afterHours } = opts;
-  const minPriority = afterHours ?? cfg.notify.min_priority;
+  const minPriority = afterHours ?? cfg.standalone_triage.notify.min_priority;
   const wanted = lookups(cfg, fresh, first, minPriority);
   // An item already notified at its priority won't notify again, so researching it buys nothing.
   const fresher = flagged(fresh, first).filter((f) => !repeat(opts.sent, f.item));
-  const researched = cfg.research ? picks(cfg.research, fresher, minPriority, Date.now()) : [];
+  const researched = cfg.standalone_triage.research
+    ? picks(cfg.standalone_triage.research, fresher, minPriority, Date.now())
+    : [];
   const checked = new Map<string, string[]>();
   const briefs = new Map<string, ResearchBrief>();
   for (const l of wanted) {

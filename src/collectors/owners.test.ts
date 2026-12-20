@@ -42,7 +42,7 @@ test("refreshOwners batches CODEOWNERS lookups in one GraphQL call, keeps lookup
       });
     };
     const cfg = {
-      sources: {
+      collectors: {
         github: {
           work: {
             repos: ["acme/web", "acme/api", "acme/missing"],

@@ -214,7 +214,7 @@ export async function stageDraft(input: StageDraftInput): Promise<StageDraftResu
   try {
     const cfg = getConfig(input.primary);
     const res = await sendNotify(
-      tellArgv(input.primary, cfg.notify, "low", title, body, draft.url),
+      tellArgv(input.primary, cfg.standalone_triage.notify, "low", title, body, draft.url),
     );
     notified = res.delivered;
     if (!res.delivered) notifyError = res.detail;
@@ -288,7 +288,7 @@ async function defaultSendJira(
   getConfig: (root: string) => Config,
   draft: Extract<Draft, { kind: "jira" }>,
 ): Promise<string | undefined> {
-  const source = getConfig(primary).sources.jira[draft.source];
+  const source = getConfig(primary).collectors.jira[draft.source];
   if (!source) throw new Error(`Jira source ${draft.source} is not configured`);
   const res = await postJiraComment(
     { key: draft.target.key, source: draft.source },

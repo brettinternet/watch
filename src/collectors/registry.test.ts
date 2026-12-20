@@ -190,11 +190,8 @@ test("secret isolation: each collector instance receives only safe base vars and
   });
 
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "FYI" },
-    notify: {},
-    sources: {
+    schema_version: 2,
+    collectors: {
       slack: { acme: {}, beta: {} },
       linear: { acme: {} },
       weather: { home: { lat: 37, lon: -122 } },
@@ -387,12 +384,8 @@ test("collector runner centralizes prefilter, dedupe, cursor filtering/advanceme
     });
 
     const cfg = Config.parse({
-      version: 1,
-      llm: {},
-      categories: { ops: "Ops" },
-      notify: {},
-      sources: { slack: { acme: {} } },
-      relay: {
+      schema_version: 2,
+      node: {
         egress: {
           default_mode: "scrub_local",
           rules: [
@@ -401,6 +394,7 @@ test("collector runner centralizes prefilter, dedupe, cursor filtering/advanceme
           ],
         },
       },
+      collectors: { slack: { acme: {} } },
     });
 
     const cursorsFile = join(stateDir, "cursors.json");
@@ -506,24 +500,18 @@ test("adding a new collector requires only its module and one registry entry", a
   try {
     // Config validates the new collector's schema without touching src/core/config.ts.
     const cfg = Config.parse({
-      version: 1,
-      llm: {},
-      categories: { ops: "Ops" },
-      notify: {},
-      sources: {
+      schema_version: 2,
+      collectors: {
         smoke: { demo: { endpoint: "https://smoke.example.test/events" } },
       },
     });
-    expect((cfg.sources.smoke?.demo as z.infer<typeof smokeSchema>).min_level).toBe("warn");
+    expect((cfg.collectors.smoke?.demo as z.infer<typeof smokeSchema>).min_level).toBe("warn");
 
     // Rejects invalid fields via the module's own Zod schema.
     expect(() =>
       Config.parse({
-        version: 1,
-        llm: {},
-        categories: { ops: "Ops" },
-        notify: {},
-        sources: { smoke: { demo: { endpoint: "not-a-url" } } },
+        schema_version: 2,
+        collectors: { smoke: { demo: { endpoint: "not-a-url" } } },
       }),
     ).toThrow();
 
@@ -556,7 +544,7 @@ test("adding a new collector requires only its module and one registry entry", a
       root: tmpdir(),
       stateDir: tmpdir(),
       instance: "demo",
-      config: cfg.sources.smoke!.demo as z.infer<typeof smokeSchema>,
+      config: cfg.collectors.smoke!.demo as z.infer<typeof smokeSchema>,
       env: scopedCollectorEnv(smokeCollector, "demo", env),
     });
     expect(checks).toEqual([

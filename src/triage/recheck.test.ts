@@ -39,10 +39,8 @@ test("a recheck reads only the ask's own conversation, never unrelated channel c
 
 test("recheck records recheckedTs and skips unchanged threads on later runs", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: { agent: "claude" },
-    categories: { request: "x" },
-    notify: {},
+    schema_version: 2,
+    standalone_triage: { llm: { agent: "claude" }, categories: { request: "x" } },
   });
   const rows: Record<string, string>[] = [
     { Channel: "C1", MsgID: "100.0", Text: "can you deploy?", UserID: "U2" },
@@ -112,10 +110,8 @@ test("recheck records recheckedTs and skips unchanged threads on later runs", as
 
 test("recheck fetches Slack threads with bounded concurrency and keeps loop order deterministic", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: { agent: "claude" },
-    categories: { request: "x" },
-    notify: {},
+    schema_version: 2,
+    standalone_triage: { llm: { agent: "claude" }, categories: { request: "x" } },
   });
   const count = 6;
   let inFlight = 0;

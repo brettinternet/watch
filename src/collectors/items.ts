@@ -9,10 +9,10 @@ const higher = (a: Priority, b: Priority | undefined) => (b && rank(b) > rank(a)
  */
 export function floorOf(cfg: Config, s: Signal): Priority | undefined {
   const forOthers = s.kind === "slack" && (!s.to || s.to === "others");
-  const vip = s.email && !forOthers ? cfg.vips[s.email.toLowerCase()] : undefined;
+  const vip = s.email && !forOthers ? cfg.standalone_triage.vips[s.email.toLowerCase()] : undefined;
   const channel =
     s.kind === "slack"
-      ? cfg.sources.slack[s.source]?.priority_channels[s.channel.replace(/^#/, "")]
+      ? cfg.collectors.slack[s.source]?.priority_channels[s.channel.replace(/^#/, "")]
       : undefined;
   return vip ? higher(vip, channel) : channel;
 }

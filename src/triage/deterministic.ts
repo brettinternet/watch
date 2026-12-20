@@ -188,12 +188,12 @@ export function deterministicTriage(
     const s = fresh[i]!;
     if (sourcesById.get(sourceId(s))?.instructions) return undefined;
     const entry = synthesizeSignal(s, `m${i + 1}`);
-    if (!entry || !(entry.category in cfg.categories)) return undefined;
+    if (!entry || !(entry.category in cfg.standalone_triage.categories)) return undefined;
     entries.push(entry);
   }
 
-  if (cfg.research) {
-    const minPriority = afterHours ?? cfg.notify.min_priority;
+  if (cfg.standalone_triage.research) {
+    const minPriority = afterHours ?? cfg.standalone_triage.notify.min_priority;
     const flagged = entries.map((e) => ({
       ids: [e.id],
       item: {
@@ -204,7 +204,10 @@ export function deterministicTriage(
       } satisfies Item,
     }));
     const fresher = opts?.sent ? flagged.filter((f) => !repeat(opts.sent!, f.item)) : flagged;
-    if (picks(cfg.research, fresher, minPriority, opts?.now ?? Date.now()).length > 0) {
+    if (
+      picks(cfg.standalone_triage.research, fresher, minPriority, opts?.now ?? Date.now()).length >
+      0
+    ) {
       return undefined;
     }
   }

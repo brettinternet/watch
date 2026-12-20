@@ -112,7 +112,7 @@ export const SourceName = z
 
 /**
  * Type map augmented by each collector module (`declare module "../../core/config"`).
- * Keeps `src/core/config.ts` free of per-source imports while preserving typed `cfg.sources.<kind>`.
+ * Keeps `src/core/config.ts` free of per-source imports while preserving typed `cfg.collectors.<kind>`.
  */
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface SourceConfigMap {}
@@ -153,51 +153,119 @@ export function registeredSourceKinds(): string[] {
   return [...sourceSchemas.keys()];
 }
 
-const SourcesSchema = z
-  .record(z.string(), z.record(SourceName, z.unknown()))
-  .default({})
-  .transform((raw, ctx): SourcesConfig => {
-    const out: Record<string, Record<string, CommonSource>> = {};
-    for (const kind of sourceSchemas.keys()) out[kind] = {};
+const CollectorsSchema = z.preprocess(
+  (v) => (v === null ? {} : v),
+  z
+    .record(z.string(), z.record(SourceName, z.unknown()))
+    .default({})
+    .transform((raw, ctx): SourcesConfig => {
+      const out: Record<string, Record<string, CommonSource>> = {};
+      for (const kind of sourceSchemas.keys()) out[kind] = {};
 
-    for (const [kind, instances] of Object.entries(raw)) {
-      const schema = sourceSchemas.get(kind);
-      if (!schema) {
-        if (sourceSchemas.size > 0) {
-          ctx.addIssue({
-            code: "custom",
-            path: [kind],
-            message: `unknown source kind "${kind}"`,
-          });
+      for (const [kind, instances] of Object.entries(raw)) {
+        const schema = sourceSchemas.get(kind);
+        if (!schema) {
+          if (sourceSchemas.size > 0) {
+            ctx.addIssue({
+              code: "custom",
+              path: [kind],
+              message: `unknown collector kind "${kind}"`,
+            });
+            continue;
+          }
+          out[kind] = instances as Record<string, CommonSource>;
           continue;
         }
-        out[kind] = instances as Record<string, CommonSource>;
-        continue;
+        const parsedKind: Record<string, CommonSource> = {};
+        for (const [name, value] of Object.entries(instances)) {
+          const res = schema.safeParse(value);
+          if (!res.success) {
+            for (const issue of res.error.issues) {
+              ctx.addIssue({
+                code: "custom",
+                path: [kind, name, ...issue.path],
+                message: issue.message,
+              });
+            }
+          } else {
+            parsedKind[name] = res.data as CommonSource;
+          }
+        }
+        out[kind] = parsedKind;
       }
-      const parsedKind: Record<string, CommonSource> = {};
-      for (const [name, value] of Object.entries(instances)) {
+      return out as SourcesConfig;
+    }),
+);
+
+/**
+ * Type map augmented by each host-tool module (`declare module "../core/config"`).
+ * Keeps `src/core/config.ts` free of host-tool imports while preserving typed `cfg.host_tools.<name>`.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface HostToolConfigMap {}
+
+export type HostToolsConfig = {
+  [K in keyof HostToolConfigMap]?: HostToolConfigMap[K];
+} & Record<string, unknown>;
+
+const hostToolSchemas = new Map<string, z.ZodType>();
+
+/** Registers a host-tool module's Zod config schema for dynamic `host_tools.<name>` validation. */
+export function registerHostToolSchema(name: string, schema: z.ZodType): void {
+  hostToolSchemas.set(name, schema);
+}
+
+/** Removes a dynamically registered host-tool schema (intended for isolated tests). */
+export function unregisterHostToolSchema(name: string): void {
+  hostToolSchemas.delete(name);
+}
+
+export function registeredHostToolNames(): string[] {
+  return [...hostToolSchemas.keys()];
+}
+
+const HostToolsSchema = z.preprocess(
+  (v) => (v === null ? {} : v),
+  z
+    .record(Name, z.unknown())
+    .default({})
+    .transform((raw, ctx): HostToolsConfig => {
+      const out: Record<string, unknown> = {};
+      for (const [name, value] of Object.entries(raw)) {
+        const schema = hostToolSchemas.get(name);
+        if (!schema) {
+          if (hostToolSchemas.size > 0) {
+            ctx.addIssue({
+              code: "custom",
+              path: [name],
+              message: `unknown host tool "${name}"`,
+            });
+            continue;
+          }
+          out[name] = value;
+          continue;
+        }
         const res = schema.safeParse(value);
         if (!res.success) {
           for (const issue of res.error.issues) {
             ctx.addIssue({
               code: "custom",
-              path: [kind, name, ...issue.path],
+              path: [name, ...issue.path],
               message: issue.message,
             });
           }
         } else {
-          parsedKind[name] = res.data as CommonSource;
+          out[name] = res.data;
         }
       }
-      out[kind] = parsedKind;
-    }
-    return out as SourcesConfig;
-  });
+      return out as HostToolsConfig;
+    }),
+);
 
-/** Source kinds that can open follow-ups; see src/followups.ts. */
+/** Source kinds that can open follow-ups; see src/triage/followups.ts. */
 export const FOLLOWUP_KINDS = ["slack", "github", "linear", "jira", "mail"] as const;
 
-/** Source kinds and activity the morning standup reports; see src/standup.ts. */
+/** Source kinds and activity the morning standup reports; see src/triage/standup.ts. */
 export const STANDUP_KINDS = ["github", "linear", "jira"] as const;
 // Previous work day: opened, merged, reviewed PRs and issue status changes. Now: my open PRs and
 // in-progress issues.
@@ -353,7 +421,7 @@ const Research = z
   });
 export type Research = z.infer<typeof Research>;
 
-const EnvVarName = z
+export const EnvVarName = z
   .string()
   .regex(/^[A-Z_][A-Z0-9_]*$/, "use an environment variable name like WATCH_RELAY_TOKEN");
 
@@ -395,6 +463,7 @@ const RelayMcpProxy = z
     allow_tools: z
       .array(ExactToolName)
       .min(1, "allow_tools must list at least one exact tool name"),
+    read_only: z.boolean().default(false),
     env_passthrough: z.array(EnvVarName).default([]),
     timeout: Duration.prefault("20s"),
   })
@@ -423,30 +492,31 @@ const RelayMcpProxy = z
   });
 export type RelayMcpProxy = z.infer<typeof RelayMcpProxy>;
 
-const RelayMcp = z
-  .object({
-    proxies: z.record(Name, RelayMcpProxy).default({}),
-  })
-  .strict()
-  .superRefine((mcp, ctx) => {
-    const namespaced = new Map<string, string>();
-    for (const [proxyName, proxy] of Object.entries(mcp.proxies)) {
-      proxy.allow_tools.forEach((tool, i) => {
-        const key = `${proxyName}_${tool}`;
-        const prev = namespaced.get(key);
-        if (prev) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["proxies", proxyName, "allow_tools", i],
-            message: `namespaced tool "${key}" collides with ${prev}`,
-          });
-        } else {
-          namespaced.set(key, `${proxyName}.${tool}`);
-        }
-      });
-    }
-  });
-export type RelayMcp = z.infer<typeof RelayMcp>;
+const McpProxies = z.preprocess(
+  (v) => (v === null ? {} : v),
+  z
+    .record(Name, RelayMcpProxy)
+    .default({})
+    .superRefine((proxies, ctx) => {
+      const namespaced = new Map<string, string>();
+      for (const [proxyName, proxy] of Object.entries(proxies)) {
+        proxy.allow_tools.forEach((tool, i) => {
+          const key = `${proxyName}_${tool}`;
+          const prev = namespaced.get(key);
+          if (prev) {
+            ctx.addIssue({
+              code: "custom",
+              path: [proxyName, "allow_tools", i],
+              message: `namespaced tool "${key}" collides with ${prev}`,
+            });
+          } else {
+            namespaced.set(key, `${proxyName}.${tool}`);
+          }
+        });
+      }
+    }),
+);
+export type McpProxies = z.infer<typeof McpProxies>;
 
 export const ACTION_KINDS = ["slack", "github", "linear", "jira"] as const;
 export const ActionKind = z.enum(ACTION_KINDS);
@@ -523,214 +593,126 @@ export type RelayEgressRule = z.infer<typeof RelayEgressRule>;
 
 const RelayEgress = z
   .object({
-    default_mode: EgressMode.default("allow"),
+    default_mode: EgressMode.optional(),
     rules: z.array(RelayEgressRule).default([]),
     custom_patterns: z.array(RelayEgressCustomPattern).default([]),
   })
   .strict();
-export type RelayEgress = z.infer<typeof RelayEgress>;
 
-export const HERDR_AGENT_KINDS = ["pi", "claude", "codex"] as const;
-export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
+export type RelayEgress = {
+  default_mode: EgressMode;
+  rules: RelayEgressRule[];
+  custom_patterns: RelayEgressCustomPattern[];
+};
 
-/** Opt-in Agent Inbox event forwarding for unfocused local blocked Herdr agents. */
-const RelayHerdrForward = z
+export const NODE_EGRESS_MODES = ["standard", "strict"] as const;
+export const NodeEgressMode = z.enum(NODE_EGRESS_MODES);
+export type NodeEgressMode = z.infer<typeof NodeEgressMode>;
+
+const Node = z
   .object({
-    enabled: z.boolean().default(false),
-    inbox_url: z
-      .url()
-      .refine(
-        (u) => /^https?:\/\//i.test(u),
-        "relay.herdr.forward.inbox_url must use http:// or https://",
-      )
-      .optional(),
-    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
-    dwell: Duration.prefault("60s"),
-    timeout: Duration.prefault("10s"),
-    read_lines: z.number().int().min(1).max(200).default(40),
-    forward_long_completions: z.boolean().default(false),
-    min_working: Duration.prefault("5m"),
-  })
-  .strict();
-export type RelayHerdrForward = z.infer<typeof RelayHerdrForward>;
-
-/** Opt-in, fail-closed native local Herdr supervision tools for the host relay MCP server. */
-const RelayHerdr = z
-  .object({
-    enabled: z.boolean().default(false),
-    session: z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, ., - or _")
-      .default("default"),
-    allowed_roots: z.array(z.string().min(1).transform(expand)).default([]),
-    allowed_kinds: z
-      .array(z.enum(HERDR_AGENT_KINDS))
-      .min(1)
-      .default([...HERDR_AGENT_KINDS]),
-    default_kind: z.enum(HERDR_AGENT_KINDS).default("pi"),
-    default_worktree: z.boolean().default(true),
-    ignore_focused: z.boolean().default(true),
-    allow_mutations: z.boolean().default(false),
-    forward: RelayHerdrForward.optional(),
+    id: z.string().min(1).optional(),
+    egress_mode: NodeEgressMode.default("standard"),
+    egress: RelayEgress.optional(),
   })
   .strict()
-  .superRefine((herdr, ctx) => {
-    if (!herdr.allowed_kinds.includes(herdr.default_kind)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["default_kind"],
-        message: "default_kind must be listed in allowed_kinds",
-      });
-    }
-    if (herdr.forward?.enabled && !herdr.forward.inbox_url) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["forward", "inbox_url"],
-        message: "inbox_url is required when relay.herdr.forward.enabled is true",
-      });
-    }
+  .transform((node) => {
+    const egress: RelayEgress | undefined = node.egress
+      ? {
+          default_mode:
+            node.egress.default_mode ?? (node.egress_mode === "strict" ? "scrub_local" : "allow"),
+          rules: node.egress.rules,
+          custom_patterns: node.egress.custom_patterns,
+        }
+      : node.egress_mode === "strict"
+        ? { default_mode: "scrub_local", rules: [], custom_patterns: [] }
+        : undefined;
+    return {
+      ...(node.id !== undefined ? { id: node.id } : {}),
+      egress_mode: node.egress_mode,
+      ...(egress !== undefined ? { egress } : {}),
+    };
   });
-export type RelayHerdr = z.infer<typeof RelayHerdr>;
+export type NodeConfig = z.infer<typeof Node>;
 
-/** Opt-in, macOS-only JXA host tools (fail-closed: disabled by default per group). */
-const RelayMacos = z
-  .object({
-    enabled: z.boolean().default(false),
-    calendar: z.boolean().default(false),
-    reminders: z.boolean().default(false),
-    notes: z.boolean().default(false),
-    mail: z.boolean().default(false),
-    contacts: z.boolean().default(false),
-    imessage_read: z.boolean().default(false),
-    imessage_send: z.boolean().default(false),
-    allow_calendars: z.array(z.string().min(1)).default([]),
-    allow_reminder_lists: z.array(z.string().min(1)).default([]),
-    notes_vault_dir: z.string().min(1).transform(expand).optional(),
-    chat_db_path: z.string().min(1).transform(expand).optional(),
-  })
-  .strict();
-export type RelayMacos = z.infer<typeof RelayMacos>;
+/** Resolves the effective egress policy for a node (`strict` defaults to `scrub_local`). */
+export function effectiveEgress(node?: NodeConfig): RelayEgress | undefined {
+  return node?.egress;
+}
 
-/** Opt-in desk presence heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool. */
-const RelayPresence = z
+export const UPSTREAM_MODES = ["standalone", "push", "pull"] as const;
+export const UpstreamMode = z.enum(UPSTREAM_MODES);
+export type UpstreamMode = z.infer<typeof UpstreamMode>;
+
+export const UPSTREAM_TRANSPORTS = ["https", "ssh_pq"] as const;
+export const UpstreamTransport = z.enum(UPSTREAM_TRANSPORTS);
+export type UpstreamTransport = z.infer<typeof UpstreamTransport>;
+
+const Upstream = z
   .object({
-    enabled: z.boolean().default(false),
+    mode: UpstreamMode.default("standalone"),
     inbox_url: z
       .url()
-      .refine(
-        (u) => /^https?:\/\//i.test(u),
-        "relay.presence.inbox_url must use http:// or https://",
-      )
+      .refine((u) => /^https?:\/\//i.test(u), "upstream.inbox_url must use http:// or https://")
       .optional(),
-    token_env: EnvVarName.default("AGENT_INBOX_TOKEN"),
-    interval: Duration.prefault("60s"),
-    idle_threshold: Duration.prefault("5m"),
-    ttl: Duration.prefault("3m"),
-    timeout: Duration.prefault("10s"),
-  })
-  .strict();
-export type RelayPresence = z.infer<typeof RelayPresence>;
-
-/** Opt-in read-only `git_inspect` scoped to allowlisted repository roots. */
-const RelayRepos = z
-  .object({
-    enabled: z.boolean().default(false),
-    allowed_roots: z.array(z.string().min(1).transform(expand)).default([]),
-  })
-  .strict();
-export type RelayRepos = z.infer<typeof RelayRepos>;
-
-/** Opt-in local Tell notification escalation tool. */
-const RelayTell = z
-  .object({
-    enabled: z.boolean().default(false),
-    default_level: z.enum(["low", "normal", "high", "critical"]).default("normal"),
-  })
-  .strict();
-export type RelayTell = z.infer<typeof RelayTell>;
-
-const Relay = z
-  .object({
-    enabled: z.boolean().default(false),
-    mode: z.enum(["standalone", "push", "pull"]).optional(),
     url: z
       .url()
-      .refine((u) => /^https?:\/\//i.test(u), "relay.url must use http:// or https://")
+      .refine((u) => /^https?:\/\//i.test(u), "upstream.url must use http:// or https://")
       .optional(),
-    inbox_url: z
-      .url()
-      .refine((u) => /^https?:\/\//i.test(u), "relay.inbox_url must use http:// or https://")
-      .optional(),
+    transport: UpstreamTransport.default("https"),
     token_env: EnvVarName.default("WATCH_RELAY_TOKEN"),
-    host: z.string().min(1).optional(),
     timeout: Duration.prefault("8s"),
     passthrough_priority: Priority.default("emergency"),
     passthrough_after: Duration.optional(),
     passthrough_tell: z.boolean().optional(),
-    spool_max_events: z.number().int().positive().optional(),
-    standalone_triage: z.boolean().optional(),
+    spool_max_events: z.number().int().positive().default(5000),
     min_priority: Priority.default("low"),
     triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
-    mcp: RelayMcp.optional(),
     actions: RelayActions.optional(),
-    egress: RelayEgress.optional(),
-    herdr: RelayHerdr.optional(),
-    macos: RelayMacos.optional(),
-    presence: RelayPresence.optional(),
-    repos: RelayRepos.optional(),
-    tell: RelayTell.optional(),
   })
   .strict()
-  .superRefine((relay, ctx) => {
-    if (relay.mode === "push" && !relay.inbox_url && !relay.url) {
+  .superRefine((upstream, ctx) => {
+    if (upstream.mode === "push" && !upstream.inbox_url && !upstream.url) {
       ctx.addIssue({
         code: "custom",
         path: ["inbox_url"],
-        message: "relay.inbox_url (or relay.url) is required when relay.mode is push",
-      });
-    }
-    if (relay.presence?.enabled && !relay.presence.inbox_url && !relay.inbox_url && !relay.url) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["presence", "inbox_url"],
-        message:
-          "relay.presence.inbox_url (or relay.inbox_url) is required when relay.presence.enabled is true",
-      });
-    }
-    for (const [proxyName, proxy] of Object.entries(relay.mcp?.proxies ?? {})) {
-      proxy.env_passthrough.forEach((name, i) => {
-        if (name === relay.token_env) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["mcp", "proxies", proxyName, "env_passthrough", i],
-            message: `${name} matches relay.token_env and cannot be passed to proxied MCP children`,
-          });
-        }
+        message: "upstream.inbox_url (or upstream.url) is required when upstream.mode is push",
       });
     }
   });
-export type Relay = z.infer<typeof Relay>;
+export type UpstreamConfig = z.infer<typeof Upstream>;
 
-export const Config = z
+const StandaloneTriageLlm = z
   .object({
-    version: z.literal(1),
+    agent: z.enum(["claude", "pi", "command"]).default("claude"),
+    args: z.array(z.string()).default([]),
+    fast_args: z.array(z.string()).optional(),
+    command: Argv.optional(),
+    timeout: Duration.prefault("3m"),
+  })
+  .strict()
+  .refine((l) => l.agent !== "command" || l.command, {
+    message:
+      "standalone_triage.llm.command is required when standalone_triage.llm.agent is command",
+  });
+
+const StandaloneTriageNotify = z
+  .object({
+    min_priority: Priority.default("normal"),
+    after_hours_min_priority: Priority.default("high"),
+    args: z.partialRecord(Priority, z.array(z.string())).default({}),
+  })
+  .strict();
+
+const StandaloneTriage = z
+  .object({
+    enabled: z.boolean().optional(),
     max_age: Duration.prefault("24h"),
     max_text: z.number().int().positive().default(800),
     max_signals: z.number().int().positive().default(100),
     max_signals_per_channel: z.number().int().positive().default(25),
-    llm: z
-      .object({
-        agent: z.enum(["claude", "pi", "command"]).default("claude"),
-        args: z.array(z.string()).default([]),
-        fast_args: z.array(z.string()).optional(),
-        command: Argv.optional(),
-        timeout: Duration.prefault("3m"),
-      })
-      .strict()
-      .refine((l) => l.agent !== "command" || l.command, {
-        message: "llm.command is required when llm.agent is command",
-      }),
-    categories: z.record(Name, z.string().min(1)),
+    llm: StandaloneTriageLlm.prefault({}),
+    categories: z.record(Name, z.string().min(1)).default({}),
     // Outside these local hours only notify.after_hours_min_priority notifies; the rest is held
     // for the first run back in work hours. Omit to treat every hour as work hours.
     work_hours: z
@@ -744,14 +726,7 @@ export const Config = z
       .strict()
       .refine((w) => w.start < w.end, { message: "start must be before end" })
       .optional(),
-    notify: z
-      .object({
-        min_priority: Priority.default("normal"),
-        after_hours_min_priority: Priority.default("high"),
-        args: z.partialRecord(Priority, z.array(z.string())).default({}),
-      })
-      .strict(),
-    sources: SourcesSchema,
+    notify: StandaloneTriageNotify.prefault({}),
     // Email → minimum priority for messages from that person, in any source
     vips: floors(z.email(), (k) => k.toLowerCase()),
     // A clone drops a shared action by setting it to null.
@@ -771,7 +746,7 @@ export const Config = z
     research: Research.optional(),
     followups: z
       .object({
-        // kind/name of sources that open follow-ups; default every trackable source
+        // kind/name of sources that open follow-ups; see src/triage/followups.ts
         sources: z.array(z.string()).min(1).optional(),
         // Mirrors loud follow-ups to a todo app; see scripts/reminders for the protocol
         todo: Argv.optional(),
@@ -800,15 +775,59 @@ export const Config = z
       })
       .strict()
       .prefault({}),
-    // Optional upstream agent relay config (LAN push & suppression defaults; secrets stay in env).
-    relay: Relay.optional(),
   })
   .strict();
+export type StandaloneTriageConfig = z.infer<typeof StandaloneTriage>;
+
+export const Config = z
+  .object({
+    schema_version: z.literal(2),
+    node: Node.prefault({}),
+    upstream: Upstream.prefault({}),
+    collectors: CollectorsSchema,
+    host_tools: HostToolsSchema,
+    mcp_proxies: McpProxies,
+    standalone_triage: StandaloneTriage.prefault({}),
+  })
+  .strict()
+  .superRefine((cfg, ctx) => {
+    const presence = cfg.host_tools.presence as
+      { enabled?: boolean; inbox_url?: string } | undefined;
+    if (presence?.enabled && !presence.inbox_url && !cfg.upstream.inbox_url && !cfg.upstream.url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["host_tools", "presence", "inbox_url"],
+        message:
+          "host_tools.presence.inbox_url (or upstream.inbox_url) is required when host_tools.presence.enabled is true",
+      });
+    }
+    const herdr = cfg.host_tools.herdr as
+      { forward?: { enabled?: boolean; inbox_url?: string } } | undefined;
+    if (herdr?.forward?.enabled && !herdr.forward.inbox_url && !cfg.upstream.inbox_url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["host_tools", "herdr", "forward", "inbox_url"],
+        message:
+          "host_tools.herdr.forward.inbox_url (or upstream.inbox_url) is required when Herdr forwarding is enabled",
+      });
+    }
+    for (const [proxyName, proxy] of Object.entries(cfg.mcp_proxies)) {
+      proxy.env_passthrough.forEach((name, i) => {
+        if (name === cfg.upstream.token_env) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["mcp_proxies", proxyName, "env_passthrough", i],
+            message: `${name} matches upstream.token_env and cannot be passed to proxied MCP children`,
+          });
+        }
+      });
+    }
+  });
 export type Config = z.infer<typeof Config>;
 
-/** Every configured source keyed as kind/name, e.g. slack/acme. */
+/** Every configured collector keyed as kind/name, e.g. slack/acme. */
 export const sourceEntries = (cfg: Config) =>
-  Object.entries(cfg.sources).flatMap(([kind, instances]) =>
+  Object.entries(cfg.collectors).flatMap(([kind, instances]) =>
     Object.entries(instances).map(([name, source]) => [`${kind}/${name}`, source] as const),
   );
 
@@ -825,7 +844,10 @@ const localDate = (at: Date) =>
   `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
 
 /** Whether `at` falls on a work day: one of work_hours.days and not off. */
-export function workDay(work: NonNullable<Config["work_hours"]>, at: Date): boolean {
+export function workDay(
+  work: NonNullable<StandaloneTriageConfig["work_hours"]>,
+  at: Date,
+): boolean {
   const date = localDate(at);
   return (
     work.days.includes(DAYS[at.getDay()]!) &&
@@ -833,7 +855,7 @@ export function workDay(work: NonNullable<Config["work_hours"]>, at: Date): bool
   );
 }
 
-export function inWorkHours(work: Config["work_hours"], at: Date): boolean {
+export function inWorkHours(work: StandaloneTriageConfig["work_hours"], at: Date): boolean {
   if (!work) return true;
   const hour = at.getHours();
   return workDay(work, at) && hour >= work.start && hour < work.end;
@@ -844,7 +866,11 @@ const DAY_MS = 86_400_000;
 const MAX_WORK_SEARCH_DAYS = 365;
 
 /** The time `ms` of work hours after `from`; the clock stops outside them. */
-export function afterWork(work: Config["work_hours"], from: number, ms: number): number {
+export function afterWork(
+  work: StandaloneTriageConfig["work_hours"],
+  from: number,
+  ms: number,
+): number {
   if (!work) return from + ms;
   const limit = from + MAX_WORK_SEARCH_DAYS * DAY_MS;
   let at = from;
@@ -859,7 +885,7 @@ export function afterWork(work: Config["work_hours"], from: number, ms: number):
 }
 
 /** The start of the next work day after `from`'s, or the next midnight without work hours. */
-export function nextWorkStart(work: Config["work_hours"], from: number): number {
+export function nextWorkStart(work: StandaloneTriageConfig["work_hours"], from: number): number {
   const at = new Date(from);
   at.setHours(work?.start ?? 0, 0, 0, 0);
   for (let days = 0; days < MAX_WORK_SEARCH_DAYS; days++) {
@@ -871,7 +897,29 @@ export function nextWorkStart(work: Config["work_hours"], from: number): number 
   );
 }
 
-export const CONFIG_FILES = ["triage.yaml", "triage.local.yaml"];
+export const CONFIG_FILES = ["relay.yaml", "relay.local.yaml"] as const;
+export const LEGACY_CONFIG_FILES = ["triage.yaml", "triage.local.yaml"] as const;
+export const V1_MIGRATION_DOC = 'README.md ("Migrating from Config v1 to v2")';
+
+const V1_ONLY_KEYS = [
+  "version",
+  "sources",
+  "relay",
+  "llm",
+  "categories",
+  "work_hours",
+  "notify",
+  "vips",
+  "actions",
+  "triggers",
+  "research",
+  "followups",
+  "standup",
+  "max_age",
+  "max_text",
+  "max_signals",
+  "max_signals_per_channel",
+] as const;
 
 type Plain = Record<string, unknown>;
 const isPlain = (v: unknown): v is Plain =>
@@ -885,40 +933,73 @@ export function merge(base: unknown, over: unknown): unknown {
   return out;
 }
 
-export function loadConfig(root: string): Config {
-  let raw: unknown = {};
-  for (const name of CONFIG_FILES) {
-    const path = join(root, name);
-    if (!existsSync(path)) continue;
-    raw = merge(raw, Bun.YAML.parse(readFileSync(path, "utf8")) ?? {});
+function v1MigrationError(reason: string): Error {
+  return new Error(
+    `Unsupported v1 configuration (${reason}). Config v1 is no longer supported; migrate to schema_version: 2 (relay.yaml / relay.local.yaml) using the v1-to-v2 key mapping in ${V1_MIGRATION_DOC} and validate with \`task doctor\`.`,
+  );
+}
+
+function assertNotV1Raw(raw: unknown): void {
+  if (!isPlain(raw)) return;
+  if (raw.version === 1) throw v1MigrationError("found version: 1");
+  if (raw.schema_version === 1) throw v1MigrationError("found schema_version: 1");
+  const legacyKeys = V1_ONLY_KEYS.filter((k) => k in raw);
+  if (legacyKeys.length > 0) {
+    throw v1MigrationError(`found v1 top-level key(s): ${legacyKeys.join(", ")}`);
   }
-  // Sources used to be keyed by name with a kind field.
-  const sources = isPlain(raw) && isPlain(raw.sources) ? raw.sources : {};
-  const flat = Object.entries(sources).filter(([, s]) => isPlain(s) && "kind" in s);
-  if (flat.length) {
-    const moves = flat.map(([n, s]) => `sources.${n} → sources.${(s as Plain).kind}.${n}`);
-    throw new Error(`group sources by kind and drop kind: ${moves.join(", ")}`);
-  }
+}
+
+/** Validates an in-memory raw config object as Config v2, failing closed on v1 YAML. */
+export function parseConfig(raw: unknown, label = CONFIG_FILES.join(" + ")): Config {
+  assertNotV1Raw(raw);
   const parsed = Config.safeParse(raw);
   if (!parsed.success) {
     const issues = parsed.error.issues.map(
       (i) => `  ${i.path.join(".") || "(root)"}: ${i.message}`,
     );
-    throw new Error(`invalid config (${CONFIG_FILES.join(" + ")}):\n${issues.join("\n")}`);
+    throw new Error(`invalid config (${label}):\n${issues.join("\n")}`);
   }
+  return parsed.data;
+}
+
+export function loadConfig(root: string): Config {
+  const presentV2 = CONFIG_FILES.filter((name) => existsSync(join(root, name)));
+  const presentLegacy = LEGACY_CONFIG_FILES.filter((name) => existsSync(join(root, name)));
+
+  if (presentV2.length === 0 && presentLegacy.length > 0) {
+    throw v1MigrationError(`found legacy file(s): ${presentLegacy.join(", ")}`);
+  }
+  if (existsSync(join(root, "triage.local.yaml")) && !existsSync(join(root, "relay.local.yaml"))) {
+    throw v1MigrationError("found unmigrated triage.local.yaml without relay.local.yaml");
+  }
+
+  let raw: unknown = {};
+  for (const name of presentV2) {
+    const path = join(root, name);
+    raw = merge(raw, Bun.YAML.parse(readFileSync(path, "utf8")) ?? {});
+  }
+
+  const data = parseConfig(raw, CONFIG_FILES.join(" + "));
+  const st = data.standalone_triage;
+  const ids = sourceIds(data);
+
   const filters: readonly (readonly [string, { categories?: string[]; sources?: string[] }])[] = [
-    ...Object.entries(parsed.data.actions).map(([n, a]) => [`actions.${n}`, a.when] as const),
-    ...Object.entries(parsed.data.triggers).map(([n, t]) => [`triggers.${n}`, t.when] as const),
-    ...Object.entries(parsed.data.research?.profiles ?? {}).map(
-      ([n, p]) => [`research.profiles.${n}`, p.when] as const,
+    ...Object.entries(st.actions).map(
+      ([n, a]) => [`standalone_triage.actions.${n}`, a.when] as const,
+    ),
+    ...Object.entries(st.triggers).map(
+      ([n, t]) => [`standalone_triage.triggers.${n}`, t.when] as const,
+    ),
+    ...Object.entries(st.research?.profiles ?? {}).map(
+      ([n, p]) => [`standalone_triage.research.profiles.${n}`, p.when] as const,
     ),
   ];
   for (const [at, when] of filters) {
     for (const c of when.categories ?? []) {
-      if (!(c in parsed.data.categories)) throw new Error(`${at}: unknown category ${c}`);
+      if (!(c in st.categories)) throw new Error(`${at}: unknown category ${c}`);
     }
     for (const s of when.sources ?? []) {
-      if (!sourceIds(parsed.data).includes(s))
+      if (!ids.includes(s))
         throw new Error(`${at}: unknown source ${s}; use kind/name, e.g. slack/acme`);
     }
   }
@@ -928,26 +1009,26 @@ export function loadConfig(root: string): Config {
   const both = (p: string) => [resolve(p), existsSync(p) ? realpathSync(p) : resolve(p)];
   const watch = both(root);
   const guarded = [...watch, ...both(homedir()), ...both(tmpdir())];
-  for (const repo of parsed.data.research?.repos ?? []) {
+  for (const repo of st.research?.repos ?? []) {
     const dirs = both(expand(repo));
     if (dirs.some((d) => guarded.some((g) => holds(d, g)) || watch.some((w) => holds(w, d))))
       throw new Error(
-        `research.repos: ${repo} is or holds watch, the home directory, or the temp directory`,
+        `standalone_triage.research.repos: ${repo} is or holds watch, the home directory, or the temp directory`,
       );
   }
-  for (const s of parsed.data.followups.sources ?? []) {
+  for (const s of st.followups.sources ?? []) {
     const kind = s.split("/")[0] as (typeof FOLLOWUP_KINDS)[number];
-    if (!FOLLOWUP_KINDS.includes(kind) || !sourceIds(parsed.data).includes(s))
+    if (!FOLLOWUP_KINDS.includes(kind) || !ids.includes(s))
       throw new Error(
-        `followups.sources: unknown source ${s}; use a slack, github, linear, jira, or mail kind/name`,
+        `standalone_triage.followups.sources: unknown source ${s}; use a slack, github, linear, jira, or mail kind/name`,
       );
   }
-  for (const s of parsed.data.standup.sources ?? []) {
+  for (const s of st.standup.sources ?? []) {
     const kind = s.split("/")[0] as (typeof STANDUP_KINDS)[number];
-    if (!STANDUP_KINDS.includes(kind) || !sourceIds(parsed.data).includes(s))
+    if (!STANDUP_KINDS.includes(kind) || !ids.includes(s))
       throw new Error(
-        `standup.sources: unknown source ${s}; use a github, linear, or jira kind/name`,
+        `standalone_triage.standup.sources: unknown source ${s}; use a github, linear, or jira kind/name`,
       );
   }
-  return parsed.data;
+  return data;
 }

@@ -191,7 +191,7 @@ export function recordReplyTargets(
 
   const repoMap = new Map<string, { repo: string; source: string }>();
   if (cfg) {
-    for (const [source, s] of Object.entries(cfg.sources.github)) {
+    for (const [source, s] of Object.entries(cfg.collectors.github)) {
       for (const repo of s.repos) repoMap.set(repo.toLowerCase(), { repo, source });
     }
   }
@@ -230,16 +230,16 @@ export function recordReplyTargets(
             addGithub({
               repo: found.repo,
               number: n,
-              source: cfg.sources.github[s.source] ? s.source : found.source,
+              source: cfg.collectors.github[s.source] ? s.source : found.source,
             });
         } else {
           addGithub({ repo: s.channel, number: n, source: s.source });
         }
       }
     } else if (s.kind === "linear" && ISSUE_KEY.test(s.channel)) {
-      if (!cfg || cfg.sources.linear[s.source]) addLinear({ id: s.channel, source: s.source });
+      if (!cfg || cfg.collectors.linear[s.source]) addLinear({ id: s.channel, source: s.source });
     } else if (s.kind === "jira" && ISSUE_KEY.test(s.channel)) {
-      if (!cfg || cfg.sources.jira[s.source]) addJira({ key: s.channel, source: s.source });
+      if (!cfg || cfg.collectors.jira[s.source]) addJira({ key: s.channel, source: s.source });
     }
   }
 
@@ -257,24 +257,24 @@ export function recordReplyTargets(
       const linWithSource = /^linear:([^:]+):([A-Z][A-Z0-9]*-\d+)$/.exec(r);
       if (linWithSource) {
         const [, source, id] = linWithSource;
-        if (!cfg || cfg.sources.linear[source!]) addLinear({ id: id!, source: source! });
+        if (!cfg || cfg.collectors.linear[source!]) addLinear({ id: id!, source: source! });
         continue;
       }
       const linBare = /^linear:([A-Z][A-Z0-9]*-\d+)$/.exec(r);
       if (linBare && cfg) {
-        const sources = Object.keys(cfg.sources.linear);
+        const sources = Object.keys(cfg.collectors.linear);
         if (sources.length === 1) addLinear({ id: linBare[1]!, source: sources[0]! });
         continue;
       }
       const jiraWithSource = /^jira:([^:]+):([A-Z][A-Z0-9]*-\d+)$/.exec(r);
       if (jiraWithSource) {
         const [, source, key] = jiraWithSource;
-        if (!cfg || cfg.sources.jira[source!]) addJira({ key: key!, source: source! });
+        if (!cfg || cfg.collectors.jira[source!]) addJira({ key: key!, source: source! });
         continue;
       }
       const jiraBare = /^jira:([A-Z][A-Z0-9]*-\d+)$/.exec(r);
       if (jiraBare && cfg) {
-        const sources = Object.keys(cfg.sources.jira);
+        const sources = Object.keys(cfg.collectors.jira);
         if (sources.length === 1) addJira({ key: jiraBare[1]!, source: sources[0]! });
       }
     }
@@ -285,7 +285,7 @@ export function recordReplyTargets(
   const jira = [...jiraMap.values()];
 
   const path = join(stateDir, "replies.json");
-  const ttlMs = opts?.ttlMs ?? cfg?.relay?.actions?.reply_ttl ?? REPLIES_TTL_MS;
+  const ttlMs = opts?.ttlMs ?? cfg?.upstream.actions?.reply_ttl ?? REPLIES_TTL_MS;
   const replies = Object.fromEntries(
     Object.entries(readState<Replies>(path)).filter(([, r]) => now - r.at < ttlMs),
   );

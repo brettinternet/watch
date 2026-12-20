@@ -3,7 +3,7 @@
  * Never invokes a shell; enforces hard timeouts, bounded stdout/stderr capture,
  * secret-stripped child environments, core egress scrubbing, and mode-0600 audit logging.
  */
-import { type Config, type EgressMode, isBlockedRelayEnv } from "../core/config";
+import { type Config, effectiveEgress, type EgressMode, isBlockedRelayEnv } from "../core/config";
 import { egressBlockedError, resolveEgressMode, scrubToolResult } from "../core/egress";
 import { relayTokenEnvName, stripRelayEnv } from "../core/relay";
 import type { ToolResult } from "../core/types";
@@ -25,8 +25,8 @@ export interface CommandExecOptions {
   preserveUserEnv?: boolean;
   /** Explicit base env to sanitize instead of `process.env`. */
   env?: Record<string, string | undefined>;
-  /** Optional relay config so configured relay/forwarder token env vars are stripped. */
-  relay?: Config["relay"];
+  /** Optional config so configured upstream/forwarder token env vars are stripped. */
+  cfg?: Pick<Config, "upstream" | "host_tools">;
 }
 
 export interface CommandRunner {
@@ -75,14 +75,16 @@ export function buildHostCommandEnv(options: CommandExecOptions = {}): Record<st
     };
   }
 
+  const herdr = options.cfg?.host_tools?.herdr as { forward?: { token_env?: string } } | undefined;
+  const presence = options.cfg?.host_tools?.presence as { token_env?: string } | undefined;
   const extraBlocked = new Set([
-    relayTokenEnvName(options.relay),
+    relayTokenEnvName(options.cfg?.upstream),
     "AGENT_INBOX_TOKEN",
-    ...(options.relay?.herdr?.forward?.token_env ? [options.relay.herdr.forward.token_env] : []),
-    ...(options.relay?.presence?.token_env ? [options.relay.presence.token_env] : []),
+    ...(herdr?.forward?.token_env ? [herdr.forward.token_env] : []),
+    ...(presence?.token_env ? [presence.token_env] : []),
   ]);
 
-  const stripped = stripRelayEnv(sourceEnv, options.relay);
+  const stripped = stripRelayEnv(sourceEnv, options.cfg?.upstream);
   const out: Record<string, string> = {};
   for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME"]) {
     const val = stripped[key];
@@ -216,7 +218,7 @@ export async function runAuditedHostTool(
   opts: { blockOnMetadataOnly?: boolean } = {},
 ): Promise<ToolResult> {
   const started = Date.now();
-  const egress = ctx.cfg.relay?.egress;
+  const egress = effectiveEgress(ctx.cfg.node);
   const mode = resolveEgressMode(egress, { mcpTool: toolName });
   const egressMeta: { egress_mode?: EgressMode; redactions?: number } = egress
     ? { egress_mode: mode }

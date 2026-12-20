@@ -90,7 +90,7 @@ export async function refreshOwners(
   now: number,
   run: typeof gh = gh,
 ): Promise<void> {
-  const repos = [...new Set(Object.values(cfg.sources.github).flatMap((s) => s.repos))].sort();
+  const repos = [...new Set(Object.values(cfg.collectors.github).flatMap((s) => s.repos))].sort();
   const path = ownersPath(root);
   const cached = readState<Partial<Owners>>(path);
   if (!repos.length) return;

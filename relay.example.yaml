@@ -1,0 +1,174 @@
+# Per-clone relay config (Config v2). `task init` copies this to the gitignored relay.local.yaml.
+# Deep-merges over relay.yaml (lists replace). See README.md for full reference and v1-to-v2 mapping.
+schema_version: 2
+
+node:
+  id: work-mac
+  egress_mode: standard # standard | strict (scrub + field allowlist)
+  # Optional fine-grained per-source / per-channel / per-tool egress policy:
+  # egress:
+  #   default_mode: scrub_local # allow | scrub_local | metadata_only | block
+  #   rules:
+  #     - { sources: [slack/acme], channels: [phi-private], mode: block }
+  #   custom_patterns: []
+
+upstream:
+  mode: standalone # standalone | push | pull
+  # inbox_url: https://agent.example.test/v1/events
+  # transport: https # https | ssh_pq
+  # token_env: WATCH_RELAY_TOKEN
+  # passthrough_priority: emergency
+  # spool_max_events: 5000
+  # actions:
+  #   mode: disabled # disabled | draft_only | scoped_write
+
+# Grouped by collector kind, then instance name; the name sets the env prefix, e.g. SLACK_ACME_.
+collectors:
+  slack:
+    acme: { url: https://acme.slack.com } # task setup:slack -- acme
+    # side: { channel_types: dm, mentions_only: true }
+    # acme: { url: https://acme.slack.com, priority_channels: { incidents: high } }
+  # github:
+  #   acme: { repos: [acme/web], events: [merged, ready, review, ci_failed, feedback] }
+  # linear:
+  #   acme: {} # LINEAR_ACME_API_KEY
+  # jira:
+  #   acme: { url: https://acme.atlassian.net } # JIRA_ACME_EMAIL, JIRA_ACME_API_TOKEN
+  # betterstack:
+  #   acme: # BETTERSTACK_ACME_API_TOKEN
+  #     teams: [Platform]           # team names or IDs (e.g. t123)
+  #     apps: [api, checkout]       # monitor/app names, URLs, monitor IDs, or metadata values
+  #     # include_resolved: false
+  # rootly:
+  #   acme: # ROOTLY_ACME_API_KEY
+  #     teams: [platform]           # team names, slugs, or IDs
+  #     services: [payments-api]    # service (app) names, slugs, or IDs
+  #     # environments: [production]
+  #     # include_resolved: false
+  # mail:
+  #   personal: { client: apple } # Mail.app's inboxes (all accounts), read locally
+  #   work: { client: outlook } # inbox open in a Chrome signed in to Outlook on the web
+  #   # work: { client: outlook, url: https://outlook.cloud.microsoft/mail/, cdp: http://127.0.0.1:9222 }
+  # usps:
+  #   home: { trash: true } # Mail.app Informed Delivery digests with local Vision OCR; optionally trash after triage
+  #   # home: { mailbox: USPS, ocr: true, trash: true }
+  hackernews:
+    top: { min_points: 1000 }
+  feed:
+    githubstatus: { url: https://www.githubstatus.com/history.atom }
+    claudestatus: { url: https://status.claude.com/history.atom }
+    cloudflarestatus: { url: https://www.cloudflarestatus.com/history.atom }
+    # Any collector takes instructions for standalone triage and a cron schedule (default: every run).
+    # rust:
+    #   url: https://blog.rust-lang.org/feed.xml
+    #   instructions: Releases and security advisories are normal; skip everything else.
+    #   schedule: "0 9 * * 1-5"
+  kev:
+    mine: { match: [Apple, Chromium] }
+  # dependabot:
+  #   mine: { owners: [your-github-login] }
+  # earthquake:
+  #   home: { lat: 0.0, lon: 0.0, km: 150 }
+  # airquality:
+  #   home: { lat: 0.0, lon: 0.0 }
+  # weather:
+  #   home: { lat: 0.0, lon: 0.0 }
+  # traffic:
+  #   home: # TRAFFIC_HOME_API_KEY
+  #     url: https://511.example.gov
+  #     areas: [{ lat: 0.0, lon: 0.0, km: 10 }]
+  # command:
+  #   ci: # COMMAND_CI_* env vars only, plus WATCH_SOURCE and WATCH_SINCE
+  #     command: [scripts/check-ci] # argv array or shell command string; prints JSON Signal[]
+  #     # cwd: ~/dev/service
+  #     # timeout: 30s
+  #     # schedule: "*/30 * * * *"
+  #     # instructions: Failing main branch builds are high; flaky retries are low.
+
+# Opt-in host capabilities (each block is validated by its module under src/host-tools/).
+host_tools: {}
+  # herdr:
+  #   enabled: true
+  #   session: default
+  #   allowed_roots: [~/dev/acme]
+  #   allowed_kinds: [pi, claude, codex]
+  #   default_kind: pi
+  #   default_worktree: true
+  #   ignore_focused: true
+  #   allow_mutations: false
+  #   forward_blocked: true
+  #   forward_long_completions: true
+  # macos:
+  #   enabled: false
+  #   groups: [calendar, reminders, notes]
+  # presence:
+  #   enabled: false
+  #   interval_seconds: 60
+  # repos:
+  #   enabled: false
+  #   roots: [~/dev/acme]
+  # tell:
+  #   enabled: false
+  #   default_level: normal
+
+# Allowlisted local stdio MCP servers composed into `task relay:mcp`.
+mcp_proxies: {}
+  # hum:
+  #   command: [hum, mcp]
+  #   allow_tools: [status, list, logs]
+  #   timeout: 20s
+  # noon:
+  #   command: [noon, mcp]
+  #   allow_tools: [list, status]
+  # bl:
+  #   command: [mise, exec, backlog, --, bl, mcp]
+  #   cwd: ~/dev/ops
+  #   allow_tools: [list, show]
+  #   read_only: true
+
+# Only evaluated when upstream.mode is "standalone" (or when enabled: true alongside push).
+standalone_triage:
+  # enabled: true
+  llm:
+    agent: claude # claude | pi | command
+    # args: [--model, sonnet]      # pass 2 synthesis (and default when fast_args is unset)
+    # fast_args: [--model, haiku]  # pass 1 triage and follow-up recheck
+  # Always include messages from these people, at no less than this priority (empty means normal).
+  # vips:
+  #   sam@acme.com: high
+  # Pre-LLM deterministic triggers: evaluate on unseen signals before capSignals and LLM triage.
+  # triggers:
+  #   verify-staging:
+  #     when: { sources: [slack/acme], channels: ["#deploys"], bot: true, author: deploy-bot, text: now on staging }
+  #     run: noon -C ~/dev/service run smoke --detach --key "$TRIAGE_KEY" --data -
+  #     consume: true # exclude matched signals from LLM triage and advance cursors on success
+  #     quiet: true   # default true; set false to announce via Tell
+  #   shared-trigger: null # drop a shared trigger from relay.yaml
+  # actions:
+  #   investigate:
+  #     when: { categories: [incident], min_priority: high }
+  #     run: noon -C ~/dev/service run investigate --detach --key "$TRIAGE_KEY" --data -
+  #   verify-staging: # signal filters: channels, to, bot, text (case-insensitive regex)
+  #     when: { sources: [slack/acme], min_priority: low, channels: ["#deploys"], bot: true, text: now on staging }
+  #     run: scripts/verify-staging
+  #   clear: null # drop a shared built-in action from relay.yaml
+  # Research: an agent checks this host's read-only MCP tools and checkouts for matching items.
+  # research:
+  #   servers: [sentry] # user-scope servers in ~/.claude.json
+  #   tools: [mcp__sentry__get_issue_details, mcp__sentry__search_issues]
+  #   repos: [~/dev/api]
+  #   profiles:
+  #     incident:
+  #       when: { categories: [incident], min_priority: high }
+  #       ask: Find the failing service, the first error, and recent deploys or merges.
+  # Follow-ups: mirror loud ones to Apple Reminders, which then does the reminding.
+  # followups:
+  #   todo: [scripts/reminders, --list, Watch]
+  #   first: 4h
+  #   again: 12h
+  #   reminders: 2
+  #   digest: "0 9 * * 1-5" # or false
+  # Weekday-morning standup of the previous work day; default: every github, linear, and jira collector.
+  # standup:
+  #   sources: [github/acme, linear/acme]
+  #   include: [opened, merged, reviewed, issues, open, in_progress]

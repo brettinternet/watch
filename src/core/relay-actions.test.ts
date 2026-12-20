@@ -15,10 +15,7 @@ import { readState, writeState } from "../collectors/signal";
 import type { SlackConnector } from "../triage/watch-mcp";
 
 const BASE_CONFIG = {
-  version: 1 as const,
-  llm: {},
-  categories: { fyi: "fyi" },
-  notify: {},
+  schema_version: 2 as const,
 };
 
 const DRAFT_ONLY_TOOLS = [
@@ -46,8 +43,8 @@ function seedPrimary(localConfig: Record<string, unknown>): string {
   const dir = mkdtempSync(join(tmpdir(), "watch-relay-actions-"));
   dirs.push(dir);
   mkdirSync(join(dir, ".state"), { recursive: true });
-  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
-  writeFileSync(join(dir, "triage.local.yaml"), JSON.stringify(localConfig));
+  copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
+  writeFileSync(join(dir, "relay.local.yaml"), JSON.stringify(localConfig));
   return dir;
 }
 
@@ -142,9 +139,9 @@ const SAMPLE_RECORD: ReplyRecord = {
   jira: [{ key: "OPS-7", source: "acme" }],
 };
 
-test("relay.actions config defaults to disabled (fail-closed) and validates fields", () => {
-  const defaulted = Config.parse({ ...BASE_CONFIG, relay: { actions: {} } });
-  expect(defaulted.relay?.actions).toEqual({
+test("upstream.actions config defaults to disabled (fail-closed) and validates fields", () => {
+  const defaulted = Config.parse({ ...BASE_CONFIG, upstream: { actions: {} } });
+  expect(defaulted.upstream.actions).toEqual({
     mode: "disabled",
     allow_mark_read: true,
     reply_ttl: 7 * 86_400_000,
@@ -152,7 +149,7 @@ test("relay.actions config defaults to disabled (fail-closed) and validates fiel
 
   const configured = Config.parse({
     ...BASE_CONFIG,
-    relay: {
+    upstream: {
       actions: {
         mode: "scoped_write",
         allow_kinds: ["slack", "github"],
@@ -161,7 +158,7 @@ test("relay.actions config defaults to disabled (fail-closed) and validates fiel
       },
     },
   });
-  expect(configured.relay?.actions).toEqual({
+  expect(configured.upstream.actions).toEqual({
     mode: "scoped_write",
     allow_kinds: ["slack", "github"],
     allow_mark_read: false,
@@ -169,12 +166,12 @@ test("relay.actions config defaults to disabled (fail-closed) and validates fiel
   });
 
   const badCases = [
-    { relay: { actions: { mode: "unrestricted" } } },
-    { relay: { actions: { mode: "draft_only", allow_kinds: [] } } },
-    { relay: { actions: { mode: "draft_only", allow_kinds: ["slack", "slack"] } } },
-    { relay: { actions: { mode: "draft_only", allow_kinds: ["email"] } } },
-    { relay: { actions: { mode: "draft_only", reply_ttl: "forever" } } },
-    { relay: { actions: { mode: "draft_only", unknown_key: true } } },
+    { upstream: { actions: { mode: "unrestricted" } } },
+    { upstream: { actions: { mode: "draft_only", allow_kinds: [] } } },
+    { upstream: { actions: { mode: "draft_only", allow_kinds: ["slack", "slack"] } } },
+    { upstream: { actions: { mode: "draft_only", allow_kinds: ["email"] } } },
+    { upstream: { actions: { mode: "draft_only", reply_ttl: "forever" } } },
+    { upstream: { actions: { mode: "draft_only", unknown_key: true } } },
   ];
   for (const bad of badCases) {
     expect(() => Config.parse({ ...BASE_CONFIG, ...bad })).toThrow();
@@ -195,7 +192,7 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
   }
 
   // 2. Explicit mode: disabled -> zero action/draft tools
-  const dirDisabled = seedPrimary({ relay: { actions: { mode: "disabled" } } });
+  const dirDisabled = seedPrimary({ upstream: { actions: { mode: "disabled" } } });
   const hDisabled = await connectTestClient(
     createRelayServer({ primary: dirDisabled, noSlack: true, env: TEST_ENV, now: () => NOW }),
   );
@@ -207,7 +204,7 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
   }
 
   // 3. --read-only overrides scoped_write -> zero action/draft tools
-  const dirReadOnly = seedPrimary({ relay: { actions: { mode: "scoped_write" } } });
+  const dirReadOnly = seedPrimary({ upstream: { actions: { mode: "scoped_write" } } });
   const hReadOnly = await connectTestClient(
     createRelayServer({
       primary: dirReadOnly,
@@ -225,7 +222,7 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
   }
 
   // 4. draft_only registers draft + followup + slack_mark_read, and ZERO external write tools
-  const dirDraft = seedPrimary({ relay: { actions: { mode: "draft_only" } } });
+  const dirDraft = seedPrimary({ upstream: { actions: { mode: "draft_only" } } });
   const hDraft = await connectTestClient(
     createRelayServer({ primary: dirDraft, env: TEST_ENV, now: () => NOW }),
   );
@@ -239,7 +236,7 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
 
   // 5. draft_only with allow_mark_read: false omits slack_mark_read
   const dirNoMark = seedPrimary({
-    relay: { actions: { mode: "draft_only", allow_mark_read: false } },
+    upstream: { actions: { mode: "draft_only", allow_mark_read: false } },
   });
   const hNoMark = await connectTestClient(
     createRelayServer({ primary: dirNoMark, env: TEST_ENV, now: () => NOW }),
@@ -254,7 +251,7 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
 
   // 6. scoped_write registers all draft_only + scoped_write tools; allow_kinds filters external kinds
   const dirScoped = seedPrimary({
-    relay: { actions: { mode: "scoped_write", allow_kinds: ["slack", "github"] } },
+    upstream: { actions: { mode: "scoped_write", allow_kinds: ["slack", "github"] } },
   });
   const hScoped = await connectTestClient(
     createRelayServer({ primary: dirScoped, env: TEST_ENV, now: () => NOW }),
@@ -275,10 +272,10 @@ test("mode gating: disabled (default) and --read-only register zero action/draft
 
 test("strict target confinement rejects unknown/expired item_keys and unauthorized target widening across all sources", async () => {
   const dir = seedPrimary({
-    sources: {
+    collectors: {
       jira: { acme: { url: "https://acme.atlassian.net" } },
     },
-    relay: {
+    upstream: {
       actions: {
         mode: "scoped_write",
         reply_ttl: "2h",
@@ -464,10 +461,10 @@ test("strict target confinement rejects unknown/expired item_keys and unauthoriz
 
 test("draft_only supports staging, listing, discarding, follow-up dismiss/snooze, and safe slack_mark_read with isolated Slack env", async () => {
   const dir = seedPrimary({
-    sources: {
+    collectors: {
       slack: { acme: {}, corp: {} },
     },
-    relay: {
+    upstream: {
       actions: { mode: "draft_only", allow_mark_read: true },
     },
   });
@@ -648,11 +645,11 @@ test("draft_only supports staging, listing, discarding, follow-up dismiss/snooze
 
 test("scoped_write: atomic draft_send prevents concurrent & sequential double-send, settles follow-ups, and executes all write tools with per-source isolation and auditing", async () => {
   const dir = seedPrimary({
-    sources: {
+    collectors: {
       slack: { acme: {}, corp: {} },
       jira: { acme: { url: "https://acme.atlassian.net" } },
     },
-    relay: {
+    upstream: {
       actions: { mode: "scoped_write" },
     },
   });

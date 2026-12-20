@@ -68,11 +68,11 @@ export async function runBuiltins(
     );
   };
   let ledger = settleKeys(ctx.ledger, keysFor("dismiss"), now).ledger;
-  const until = nextWorkStart(cfg.work_hours, now);
+  const until = nextWorkStart(cfg.standalone_triage.work_hours, now);
   ledger = settleKeys(ledger, keysFor("snooze"), now, until).ledger;
 
   const marks = readUpTo(ctx.all, keysFor("mark_read"), (source, channel, count) => {
-    const s = cfg.sources.slack[source];
+    const s = cfg.collectors.slack[source];
     // mentions_only and excluded channels scan only some of a channel's messages.
     return (
       !!s &&
@@ -94,7 +94,7 @@ export async function runBuiltins(
       continue;
     }
     try {
-      const read = await lastRead(server.callText, cfg.sources.slack[source]);
+      const read = await lastRead(server.callText, cfg.collectors.slack[source]);
       const id = channelIds(stateDir, source);
       for (const m of ms) {
         const channel = id(m.channel);

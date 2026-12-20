@@ -1,5 +1,5 @@
 #!/usr/bin/osascript -l JavaScript
-// Follow-ups adapter for Apple Reminders, set as `followups.todo` in triage.local.yaml.
+// Follow-ups adapter for Apple Reminders, set as `standalone_triage.followups.todo` in relay.local.yaml.
 // Usage: scripts/reminders [--list <name>] add | done <id> | check <id>...
 //   add    reads a follow-up as JSON on stdin ({ id, ask, priority, url, due }), adds it to the
 //          list (default Watch, created when missing), and prints the reminder's id

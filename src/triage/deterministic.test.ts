@@ -5,20 +5,8 @@ import type { Signal } from "../collectors/signal";
 
 const baseConfig = (overrides: Record<string, unknown> = {}) =>
   Config.parse({
-    version: 1,
-    llm: {},
-    categories: {
-      incident: "Outage",
-      request: "Ask",
-      review: "Code review",
-      hazard: "Weather or hazard",
-      vulnerability: "Vulnerability",
-      news: "News",
-      fyi: "FYI",
-      noise: "Noise",
-    },
-    notify: { min_priority: "normal", after_hours_min_priority: "high" },
-    sources: {
+    schema_version: 2,
+    collectors: {
       github: { work: { repos: ["acme/app"], events: ["ready", "review", "merged"] } },
       weather: { home: { lat: 37.7, lon: -122.4 } },
       earthquake: { home: { lat: 37.7, lon: -122.4 } },
@@ -26,8 +14,22 @@ const baseConfig = (overrides: Record<string, unknown> = {}) =>
       dependabot: { me: { owners: ["acme"] } },
       kev: { stack: { match: ["apple"] } },
       slack: { acme: {} },
+      ...((overrides.collectors as Record<string, unknown>) ?? {}),
     },
-    ...overrides,
+    standalone_triage: {
+      categories: {
+        incident: "Outage",
+        request: "Ask",
+        review: "Code review",
+        hazard: "Weather or hazard",
+        vulnerability: "Vulnerability",
+        news: "News",
+        fyi: "FYI",
+        noise: "Noise",
+      },
+      notify: { min_priority: "normal", after_hours_min_priority: "high" },
+      ...((overrides.standalone_triage as Record<string, unknown>) ?? {}),
+    },
   });
 
 const sig = (partial: Partial<Signal> & Pick<Signal, "kind" | "source" | "text">): Signal => ({
@@ -263,7 +265,7 @@ describe("deterministicTriage", () => {
 
   test("falls back to LLM when a present deterministic source has custom instructions", () => {
     const cfg = baseConfig({
-      sources: {
+      collectors: {
         kev: { stack: { match: ["apple"], instructions: "Always rate Apple CVEs high" } },
         dependabot: { me: { owners: ["acme"] } },
       },
@@ -288,11 +290,13 @@ describe("deterministicTriage", () => {
 
   test("falls back to LLM when a research profile matches a synthesized item", () => {
     const cfg = baseConfig({
-      research: {
-        profiles: {
-          vulns: {
-            when: { categories: ["vulnerability"], min_priority: "high" },
-            ask: "Check if we use the affected code path",
+      standalone_triage: {
+        research: {
+          profiles: {
+            vulns: {
+              when: { categories: ["vulnerability"], min_priority: "high" },
+              ask: "Check if we use the affected code path",
+            },
           },
         },
       },

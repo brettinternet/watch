@@ -702,7 +702,7 @@ export async function prState(
 export const resolvePr: Resolver = (want, item, cfg) => {
   const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(want);
   if (!m) return [];
-  const scope = Object.entries(cfg.sources.github)
+  const scope = Object.entries(cfg.collectors.github)
     .flatMap(([source, s]) =>
       s.repos
         .filter((r) => r.toLowerCase() === m[1]!.toLowerCase())

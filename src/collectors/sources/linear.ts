@@ -224,7 +224,7 @@ export async function issueState(
 /** An issue asked for as "ABC-123", which names no workspace, so each configured one is tried. */
 export const resolveIssue: Resolver = (want, item, cfg) =>
   /^[A-Z][A-Z0-9]*-\d+$/.test(want)
-    ? Object.keys(cfg.sources.linear).map((name) => ({
+    ? Object.keys(cfg.collectors.linear).map((name) => ({
         for: item.ids[0]!,
         label: want,
         fetch: ({ env }) => issueState(name, want, env),

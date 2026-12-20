@@ -9,7 +9,9 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadConfig, type RelayMacos } from "../core/config";
+import { loadConfig } from "../core/config";
+import type { MacosConfig } from "./macos";
+import "./registry";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner";
 
 export type PermissionStatus = "granted" | "denied" | "missing" | "error";
@@ -68,7 +70,7 @@ const JXA_PROBES: Record<string, { app: string; label: string; script: string }>
 };
 
 export function buildMacosPermissionTargets(
-  config: Partial<RelayMacos> | undefined,
+  config: Partial<MacosConfig> | undefined,
   options: { includeAll?: boolean; chatDbPath?: string } = {},
 ): PermissionTarget[] {
   const includeAll = options.includeAll ?? false;
@@ -253,7 +255,7 @@ if (import.meta.main) {
   }
 
   const cfg = loadConfig(root);
-  const targets = buildMacosPermissionTargets(cfg.relay?.macos, { includeAll });
+  const targets = buildMacosPermissionTargets(cfg.host_tools.macos, { includeAll });
   if (targets.length === 0) {
     console.log("No relay.macos integrations enabled (pass --all to probe all macOS targets).");
     process.exit(0);

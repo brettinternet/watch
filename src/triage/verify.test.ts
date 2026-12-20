@@ -9,11 +9,9 @@ import { lookups, prResolved, verify } from "./verify";
 
 test("look-ups stay within configured sources and the items worth a second pass", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { request: "x" },
-    notify: {},
-    sources: { github: { work: { repos: ["Acme/API"] } }, linear: { acme: {} } },
+    schema_version: 2,
+    collectors: { github: { work: { repos: ["Acme/API"] } }, linear: { acme: {} } },
+    standalone_triage: { categories: { request: "x" } },
   });
   const msg = (kind: string, text: string): Signal => ({
     key: text,
@@ -69,11 +67,9 @@ test("look-ups stay within configured sources and the items worth a second pass"
 
 test("verify runs wanted lookups concurrently while preserving deterministic context order", async () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { request: "x" },
-    notify: {},
-    sources: { slack: { acme: {} } },
+    schema_version: 2,
+    collectors: { slack: { acme: {} } },
+    standalone_triage: { categories: { request: "x" } },
   });
   const fresh: Signal[] = [
     {
@@ -194,16 +190,14 @@ test("verify runs wanted lookups concurrently while preserving deterministic con
 
 test("mail look-up resolves only for configured apple mail sources", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { request: "x" },
-    notify: {},
-    sources: {
+    schema_version: 2,
+    collectors: {
       mail: {
         personal: { client: "apple" },
         work: { client: "outlook" },
       },
     },
+    standalone_triage: { categories: { request: "x" } },
   });
   const fresh: Signal[] = [
     {
@@ -303,11 +297,11 @@ test("prResolved skips research for review items whose looked-up PRs are all mer
 
 test("researchPrompt instructs early exit when Context already resolves the ask", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { review: "x" },
-    notify: {},
-    research: { profiles: {} },
+    schema_version: 2,
+    standalone_triage: {
+      categories: { review: "x" },
+      research: { profiles: {} },
+    },
   });
   const pick: Pick = {
     profile: "review",

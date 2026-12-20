@@ -437,7 +437,7 @@ export function probeRelayServiceStatus(opts: ServiceManageOptions): RelayServic
 /** Health check for `task doctor` verifying LaunchAgent / systemd relay daemon status. */
 export function relayDaemonCheck(
   root: string,
-  relay: Config["relay"],
+  hostTools: Config["host_tools"],
   opts: {
     platform?: NodeJS.Platform;
     home?: string;
@@ -445,7 +445,9 @@ export function relayDaemonCheck(
     runner?: ServiceCommandRunner;
   } = {},
 ): { status: "ok" | "warn"; detail: string } {
-  const wantDaemon = Boolean(relay?.herdr?.forward?.enabled || relay?.presence?.enabled);
+  const herdr = hostTools.herdr as { forward?: { enabled?: boolean } } | undefined;
+  const presence = hostTools.presence as { enabled?: boolean } | undefined;
+  const wantDaemon = Boolean(herdr?.forward?.enabled || presence?.enabled);
   const st = probeRelayServiceStatus({ root, ...opts });
 
   if (!wantDaemon && !st.installed && !st.running) {

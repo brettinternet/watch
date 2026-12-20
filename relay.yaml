@@ -1,0 +1,68 @@
+# Shared relay and triage defaults (Config v2).
+# Each clone adds node settings, upstream target, collectors, host_tools, mcp_proxies, and
+# standalone_triage overrides in the gitignored relay.local.yaml, which deep-merges over this
+# file (lists replace).
+schema_version: 2
+
+node:
+  # Optional node identifier (defaults to local hostname).
+  # id: work-mac
+  egress_mode: standard # standard | strict (scrub + field allowlist)
+
+upstream:
+  mode: standalone # standalone | push | pull
+  transport: https # https | ssh_pq
+  passthrough_priority: emergency
+  spool_max_events: 5000
+
+# Per-clone collectors (grouped by kind, then instance) live in relay.local.yaml.
+collectors: {}
+
+# Opt-in host capabilities (herdr, macos, presence, repos, tell) live in relay.local.yaml.
+host_tools: {}
+
+# Allowlisted local stdio MCP proxies live in relay.local.yaml.
+mcp_proxies: {}
+
+# Only evaluated when upstream.mode is "standalone" (or when explicitly enabled alongside push).
+standalone_triage:
+  llm:
+    agent: claude # claude | pi | command
+
+  categories:
+    incident: Production outage, alert, customer-facing breakage, or security issue
+    request: Someone is asking me directly for an answer, decision, or action
+    review: A code review, approval, or document is waiting on me
+    hazard: Severe weather or a traffic disruption near me
+    vulnerability: A vulnerability in my code or in software I use
+    news: A major news story or highly upvoted article
+    fyi: Useful context with no action needed from me
+    noise: Bots, chatter, and announcements I can skip
+
+  # Local time. After hours, only after_hours_min_priority notifies; everything else waits for the
+  # first run back in work hours, which summarizes it all.
+  work_hours:
+    days: [mon, tue, wed, thu, fri]
+    start: 8
+    end: 18
+    # Vacation and holidays, treated like weekend days. Set them in relay.local.yaml, e.g.
+    # off: [2026-12-24, 2026-12-28..2027-01-01]
+
+  notify:
+    min_priority: normal
+    after_hours_min_priority: high
+    # Extra tell notify arguments per overall priority.
+    args:
+      low: [--pushover-priority, low]
+      normal: [--pushover-priority, normal]
+      high: [--pushover-priority, high]
+      emergency: [--pushover-priority, emergency]
+
+  # Built-in actions; see README. A clone drops one with `<name>: null` under standalone_triage.actions.
+  actions:
+    clear: # trivial: mark read and close its follow-ups
+      when: { categories: [fyi, noise], min_priority: none, max_priority: low }
+      do: [mark_read, dismiss]
+    tomorrow: # late in the day and can wait: hold its reminders until the next workday
+      when: { categories: [request, review], min_priority: low, max_priority: normal, after: 15 }
+      do: [snooze]

@@ -39,16 +39,18 @@ const sig = (overrides: Partial<Signal> = {}): Signal => ({
 
 const parseTriggers = (triggers: Record<string, unknown>, workHours?: Record<string, unknown>) =>
   Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    ...(workHours ? { work_hours: workHours } : {}),
-    triggers,
+    schema_version: 2,
+    standalone_triage: {
+      ...(workHours ? { work_hours: workHours } : {}),
+      categories: { fyi: "x" },
+      triggers,
+    },
   });
 
 test("triggerSignalMatches checks sources, channels, to, bot, author regex/list, and text", () => {
-  const { triggers } = parseTriggers({
+  const {
+    standalone_triage: { triggers },
+  } = parseTriggers({
     by_regex: {
       when: {
         sources: ["slack/acme"],
@@ -116,11 +118,11 @@ test("planTriggers enforces work_hours_only and after, groups by stream, and pro
   // Saturday 15:00 local: work_only skipped, afternoon matches (hour 15 >= 14)
   const saturdayAfternoon = new Date(2026, 5, 6, 15, 0, 0).getTime();
   const sat = planTriggers(
-    cfg.triggers,
+    cfg.standalone_triage.triggers,
     [s1, s2, sOtherStream],
     {},
     saturdayAfternoon,
-    cfg.work_hours,
+    cfg.standalone_triage.work_hours,
   );
   expect(sat.runs.map((r) => [r.name, r.signals.map((s) => s.key)])).toEqual([
     ["afternoon", ["k1", "k2"]],
@@ -129,7 +131,13 @@ test("planTriggers enforces work_hours_only and after, groups by stream, and pro
 
   // Monday 10:00 local: work_only matches, afternoon skipped (hour 10 < 14)
   const mondayMorning = new Date(2026, 5, 8, 10, 0, 0).getTime();
-  const mon = planTriggers(cfg.triggers, [s1, s2], {}, mondayMorning, cfg.work_hours);
+  const mon = planTriggers(
+    cfg.standalone_triage.triggers,
+    [s1, s2],
+    {},
+    mondayMorning,
+    cfg.standalone_triage.work_hours,
+  );
   expect(mon.runs.map((r) => r.name)).toEqual(["work_only"]);
   expect(mon.runs[0]!.key).toMatch(/^trigger-[0-9a-f]{16}$/);
   expect(mon.runs[0]!.key).toBe(triggerKey("work_only", [s2, s1]));
@@ -164,7 +172,7 @@ test("executeTriggers dedupes via triggered.json (0o600, 7d TTL), handles resurf
     const failed = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [s1],
       now,
       workHours: undefined,
@@ -180,7 +188,7 @@ test("executeTriggers dedupes via triggered.json (0o600, 7d TTL), handles resurf
     const first = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [s1],
       now,
       workHours: undefined,
@@ -203,7 +211,7 @@ test("executeTriggers dedupes via triggered.json (0o600, 7d TTL), handles resurf
     const second = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [s1, s2],
       now: now + 60_000,
       workHours: undefined,
@@ -277,7 +285,7 @@ test("runTrigger passes minimalEnv (no secrets), JSON on stdin, and records repl
     const out = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [s],
       now,
       workHours: undefined,
@@ -331,7 +339,7 @@ test("executeTriggers --dry-run previews without spawning or writing state", asy
     const out = await executeTriggers({
       root,
       stateDir,
-      triggers: cfg.triggers,
+      triggers: cfg.standalone_triage.triggers,
       signals: [sig()],
       now: Date.UTC(2026, 5, 8, 15, 0, 0),
       workHours: undefined,

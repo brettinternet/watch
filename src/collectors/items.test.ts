@@ -19,12 +19,12 @@ const sig = (channel: string, author: string, text: string, email?: string): Sig
 
 test("VIPs and priority channels match regardless of case or #", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    vips: { "Sam@Acme.com": "high", "pat@acme.com": null },
-    sources: { slack: { acme: { priority_channels: { "#ops": "low" } } } },
+    schema_version: 2,
+    collectors: { slack: { acme: { priority_channels: { "#ops": "low" } } } },
+    standalone_triage: {
+      categories: { fyi: "x" },
+      vips: { "Sam@Acme.com": "high", "pat@acme.com": null },
+    },
   });
   const me = { to: "me" };
   expect(floorOf(cfg, { ...sig("#ops", "Sam", "hi", "sam@ACME.com"), ...me })).toBe("high");
@@ -35,12 +35,12 @@ test("VIPs and priority channels match regardless of case or #", () => {
 
 test("a VIP's floor skips Slack messages not addressed to me", () => {
   const cfg = Config.parse({
-    version: 1,
-    llm: {},
-    categories: { fyi: "x" },
-    notify: {},
-    vips: { "sam@acme.com": "high" },
-    sources: { slack: { acme: { priority_channels: { ops: "low" } } } },
+    schema_version: 2,
+    collectors: { slack: { acme: { priority_channels: { ops: "low" } } } },
+    standalone_triage: {
+      categories: { fyi: "x" },
+      vips: { "sam@acme.com": "high" },
+    },
   });
   const sam = (channel: string, to?: string) => ({
     ...sig(channel, "Sam", "thanks!", "sam@acme.com"),

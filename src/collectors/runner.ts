@@ -5,7 +5,7 @@
  * optional module prefiltering, stable signal deduplication, cursor filtering/advancement,
  * and `egress.ts` scrubbing.
  */
-import { type Config, rank, type RelayEgress } from "../core/config";
+import { type Config, effectiveEgress, rank, type RelayEgress } from "../core/config";
 import {
   mergeRedactions,
   type RedactionCounts,
@@ -213,17 +213,17 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
     skipped = new Set<string>(),
     prevSourceFailures = {},
     httpCache,
-    egress = cfg.relay?.egress,
+    egress = effectiveEgress(cfg.node),
     hooks,
   } = opts;
 
-  const vips = new Set(Object.keys(cfg.vips));
+  const vips = new Set(Object.keys(cfg.standalone_triage.vips));
   const ran = new Set<string>();
   const sourceFailed = new Map<string, string>();
 
   type Entry = { kind: string; instance: string; id: string; config: unknown };
   const entries: Entry[] = [];
-  for (const [kind, instances] of Object.entries(cfg.sources)) {
+  for (const [kind, instances] of Object.entries(cfg.collectors)) {
     for (const [instance, config] of Object.entries(instances)) {
       entries.push({ kind, instance, id: `${kind}/${instance}`, config });
     }

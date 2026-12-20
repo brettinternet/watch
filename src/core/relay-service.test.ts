@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "../core/config";
+import "../host-tools/registry";
 import {
   installRelayService,
   RELAY_LAUNCHD_LABEL,
@@ -99,18 +100,12 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
   expect(statSync(relayDaemonHealthPath(root)).mode & 0o777).toBe(0o600);
 
   const cfg = Config.parse({
-    version: 1,
-    llm: { agent: "claude" },
-    categories: { ops: "Ops" },
-    notify: {},
-    sources: {},
-    relay: {
-      inbox_url: "https://agent.example.test",
-      presence: { enabled: true },
-    },
+    schema_version: 2,
+    upstream: { inbox_url: "https://agent.example.test" },
+    host_tools: { presence: { enabled: true } },
   });
 
-  const okDoctor = relayDaemonCheck(root, cfg.relay, {
+  const okDoctor = relayDaemonCheck(root, cfg.host_tools, {
     platform: "darwin",
     home,
     uid: 501,
@@ -121,7 +116,7 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
   expect(okDoctor.detail).toContain("herdr-forward, presence");
 
   // Installed but stopped warns in task doctor.
-  const stoppedDoctor = relayDaemonCheck(root, cfg.relay, {
+  const stoppedDoctor = relayDaemonCheck(root, cfg.host_tools, {
     platform: "darwin",
     home,
     uid: 501,
@@ -134,7 +129,7 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
   expect(existsSync(macInstalled.unitPath)).toBe(false);
 
   // Enabled in config but not installed warns in task doctor.
-  const missingDoctor = relayDaemonCheck(root, cfg.relay, {
+  const missingDoctor = relayDaemonCheck(root, cfg.host_tools, {
     platform: "darwin",
     home,
     uid: 501,
@@ -173,7 +168,7 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
     ["systemctl", "--user", "restart", RELAY_SYSTEMD_UNIT],
   ]);
 
-  const linuxDoctor = relayDaemonCheck(root, cfg.relay, {
+  const linuxDoctor = relayDaemonCheck(root, cfg.host_tools, {
     platform: "linux",
     home,
     runner: linuxRunner,

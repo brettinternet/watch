@@ -10,7 +10,11 @@ import { type Signal, writeState } from "../collectors/signal";
 import type { JiraOutcome } from "../collectors/sources/jira";
 import type { Mine, SavedItem } from "../collectors/sources/slack";
 
-const work: Config["work_hours"] = { days: ["mon", "tue", "wed", "thu", "fri"], start: 8, end: 18 };
+const work: Config["standalone_triage"]["work_hours"] = {
+  days: ["mon", "tue", "wed", "thu", "fri"],
+  start: 8,
+  end: 18,
+};
 const at = (day: number, hour: number) => new Date(2026, 10, day, hour).getTime(); // Nov 2026, local
 const ts = (ms: number) => (ms / 1000).toFixed(6);
 
@@ -67,7 +71,7 @@ const item = (signals: Signal[], priority: Item["priority"], category: string): 
   reason: signals.at(-1)!.text,
   signals,
 });
-const settings = Config.shape.followups.parse({});
+const settings = Config.parse({ schema_version: 2 }).standalone_triage.followups;
 const opts = (now: number, notified = true, signals: Signal[] = []) =>
   ({
     notified,
@@ -90,13 +94,13 @@ const reason = (l: Followups) => Object.values(l)[0]!.closed?.reason;
 test("off days are weekend days: no work hours, and the next work start skips them", () => {
   const parse = (off: string[]) =>
     Config.safeParse({
-      version: 1,
-      llm: {},
-      categories: { fyi: "x" },
-      notify: {},
-      work_hours: { ...work, off },
+      schema_version: 2,
+      standalone_triage: {
+        categories: { fyi: "x" },
+        work_hours: { ...work, off },
+      },
     });
-  const off = parse(["2026-11-27..2026-11-30", "2026-12-02"]).data!.work_hours;
+  const off = parse(["2026-11-27..2026-11-30", "2026-12-02"]).data!.standalone_triage.work_hours;
   expect(inWorkHours(off, new Date(at(27, 10)))).toBe(false);
   expect(inWorkHours(off, new Date(at(26, 10)))).toBe(true);
   expect(nextWorkStart(off, at(26, 16))).toBe(new Date(2026, 11, 1, 8).getTime());
@@ -322,7 +326,10 @@ test("with reminders off, a digest lists what still waits and keeps it open unti
   const later = at(24, 9);
   const dm = slack("can you approve the rollout?", asked);
   const quiet = slack("got a sec?", asked, { channel: "@kim", key: "acme:@kim:1" });
-  const cfg = Config.shape.followups.parse({ reminders: 0 });
+  const cfg = Config.parse({
+    schema_version: 2,
+    standalone_triage: { followups: { reminders: 0 } },
+  }).standalone_triage.followups;
   const opened = { ...opts(asked), first: cfg.first };
   const ledger = track({}, [item([dm], "normal", "request")], [dm, quiet], opened);
   const unread = evidence(later, [dm, quiet], []);

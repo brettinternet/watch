@@ -56,19 +56,17 @@ function makeTempRepo(): { root: string; repo: string; outside: string } {
   return { root, repo, outside };
 }
 
-function makeWatchRoot(relay: Record<string, unknown>): string {
+function makeWatchRoot(opts: Record<string, unknown>): string {
   const dir = mkdtempSync(join(tmpdir(), "watch-repos-cfg-"));
   cleanup.push(dir);
+  const { egress, ...host_tools } = opts;
   writeFileSync(
-    join(dir, "triage.yaml"),
+    join(dir, "relay.yaml"),
     JSON.stringify(
       {
-        version: 1,
-        llm: { agent: "claude" },
-        categories: { ops: "Ops" },
-        notify: {},
-        sources: {},
-        relay,
+        schema_version: 2,
+        ...(egress ? { node: { egress } } : {}),
+        host_tools,
       },
       null,
       2,
