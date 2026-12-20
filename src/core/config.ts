@@ -36,14 +36,14 @@ const Floor = z
   .nullable()
   .transform((p) => p ?? "normal");
 /** Keys normalized with `key`, so lookups need no case or prefix handling. */
-const floors = (keys: z.ZodString | z.ZodEmail, key: (k: string) => string) =>
+export const floors = (keys: z.ZodString | z.ZodEmail, key: (k: string) => string) =>
   z
     .record(keys, Floor)
     .default({})
     .transform((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [key(k), v])));
 
 /** A 5-field cron expression or nickname, in local time. */
-const Cron = z.string().refine(
+export const Cron = z.string().refine(
   (s) => {
     try {
       return Bun.cron.parse(s) !== null;
@@ -55,19 +55,28 @@ const Cron = z.string().refine(
 );
 
 /** Cron schedule, or `false` to run on every triage pass (clearing a source's default). */
-const Schedule = z.union([Cron, z.literal(false)]).transform((s) => (s === false ? undefined : s));
+export const Schedule = z
+  .union([Cron, z.literal(false)])
+  .transform((s) => (s === false ? undefined : s));
 
-/** Fields every source accepts. */
-const Common = {
+/** Fields every collector source accepts. */
+export const CommonSourceFields = {
   // Trusted guidance for triaging this source's signals, e.g. what to look for or skip
   instructions: z.string().min(1).optional(),
   // Collect at the first run after each occurrence instead of every run
   schedule: Schedule.optional(),
 };
 
-const Name = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/, "use lowercase letters, digits, - or _");
-const Argv = z.array(z.string().min(1)).min(1);
-const Regex = z
+export type CommonSource = {
+  instructions?: string;
+  schedule?: string;
+};
+
+export const Name = z
+  .string()
+  .regex(/^[a-z][a-z0-9_-]{0,31}$/, "use lowercase letters, digits, - or _");
+export const Argv = z.array(z.string().min(1)).min(1);
+export const Regex = z
   .string()
   .min(1)
   .transform((s, ctx) => {
@@ -78,7 +87,7 @@ const Regex = z
       return z.NEVER;
     }
   });
-const Channels = z
+export const Channels = z
   .array(
     z
       .string()
@@ -90,206 +99,100 @@ const Channels = z
 /** A configured path with `~` for the home directory, made absolute. */
 export const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
 
-const SlackSource = z
-  .object({
-    url: z.url().optional(), // workspace URL, e.g. https://acme.slack.com; enables message links
-    channel_types: z.enum(["all", "dm", "group_dm", "partner", "internal"]).default("all"),
-    mentions_only: z.boolean().default(false),
-    thread_mentions: z.boolean().default(true), // also collect thread replies that mention me or are in my threads
-    max_channels: z.number().int().positive().default(30),
-    max_messages_per_channel: z.number().int().positive().default(10),
-    exclude_channels: z
-      .array(
-        z
-          .string()
-          .transform((c) => c.replace(/^#/, ""))
-          .pipe(z.string().min(1)),
-      )
-      .default([]),
-    // Channel name (with or without #) → minimum priority for its messages
-    priority_channels: floors(z.string().min(1), (k) => k.replace(/^#/, "")),
-    // Track Slack "Later" (saved) messages as explicit follow-ups (requires xoxc/xoxd tokens)
-    saved: z.boolean().default(false),
-    ...Common,
-  })
-  .strict();
-export type SlackSource = z.infer<typeof SlackSource>;
-
-const GithubSource = z
-  .object({
-    repos: z.array(z.string().regex(/^[^/\s]+\/[^/\s]+$/, "use owner/repo")).min(1),
-    author: z.string().min(1).default("@me"),
-    events: z
-      .array(z.enum(["merged", "ready", "review", "ci_failed", "feedback"]))
-      .min(1)
-      .default(["merged"]),
-    ...Common,
-  })
-  .strict();
-export type GithubSource = z.infer<typeof GithubSource>;
-
-const LinearSource = z.object(Common).strict();
-
-const JiraSource = z
-  .object({
-    url: z.url(), // Jira Cloud site, e.g. https://acme.atlassian.net
-    ...Common,
-  })
-  .strict();
-export type JiraSource = z.infer<typeof JiraSource>;
-
-// Better Stack Uptime/Incidents; filter by team names/IDs and/or app/monitor names, URLs, IDs, or metadata.
-const BetterstackSource = z
-  .object({
-    teams: z.array(z.string().min(1)).min(1).optional(),
-    apps: z.array(z.string().min(1)).min(1).optional(),
-    include_resolved: z.boolean().default(false),
-    ...Common,
-  })
-  .strict();
-export type BetterstackSource = z.infer<typeof BetterstackSource>;
-
-// Rootly incidents; filter by team, service (app), and/or environment names, slugs, or IDs.
-const RootlySource = z
-  .object({
-    teams: z.array(z.string().min(1)).min(1).optional(),
-    services: z.array(z.string().min(1)).min(1).optional(),
-    environments: z.array(z.string().min(1)).min(1).optional(),
-    include_resolved: z.boolean().default(false),
-    ...Common,
-  })
-  .strict();
-export type RootlySource = z.infer<typeof RootlySource>;
-
-const Point = { lat: z.number().min(-90).max(90), lon: z.number().min(-180).max(180) };
-
-// National Weather Service alerts at a point (US only)
-const WeatherSource = z.object({ ...Point, ...Common }).strict();
-export type WeatherSource = z.infer<typeof WeatherSource>;
-
-const HackernewsSource = z
-  .object({ min_points: z.number().int().positive().default(1000), ...Common })
-  .strict();
-export type HackernewsSource = z.infer<typeof HackernewsSource>;
-
-const FeedSource = z.object({ url: z.url(), ...Common }).strict(); // RSS or Atom
-export type FeedSource = z.infer<typeof FeedSource>;
-
-// Per-clone local command returning a JSON array of signals on stdout
-const CommandSource = z
-  .object({
-    command: z.union([z.string().min(1), Argv]),
-    timeout: Duration.prefault("30s"),
-    cwd: z.string().min(1).transform(expand).optional(),
-    ...Common,
-  })
-  .strict();
-export type CommandSource = z.infer<typeof CommandSource>;
-
-// Email in a mailbox. `apple` reads Mail.app's inboxes locally; `outlook` reads the inbox
-// rendered in a Chrome already signed in to Outlook on the web, over its DevTools protocol.
-const MailCommon = {
-  unread_only: z.boolean().default(true), // only unread mail; bounds how much is read each run
-  max_messages: z.number().int().positive().default(30),
-  ...Common,
+export const Point = {
+  lat: z.number().min(-90).max(90),
+  lon: z.number().min(-180).max(180),
 };
-const AppleMailSource = z.object({ client: z.literal("apple"), ...MailCommon }).strict();
-export type AppleMailSource = z.infer<typeof AppleMailSource>;
-const OutlookMailSource = z
-  .object({
-    client: z.literal("outlook"),
-    url: z.url().default("https://outlook.cloud.microsoft/mail/"), // the signed-in tab to read
-    cdp: z.url().default("http://127.0.0.1:9222"), // Chrome DevTools endpoint
-    ...MailCommon,
-  })
-  .strict();
-export type OutlookMailSource = z.infer<typeof OutlookMailSource>;
-const MailSource = z.discriminatedUnion("client", [AppleMailSource, OutlookMailSource]);
-export type MailSource = z.infer<typeof MailSource>;
-
-// USPS Informed Delivery Daily Digest emails in Apple Mail.app, with local Vision OCR on inline
-// mailpiece scan images and an optional post-triage move to Trash.
-const UspsSource = z
-  .object({
-    mailbox: z.string().min(1).optional(), // default: Mail.app unified inbox
-    unread_only: z.boolean().default(false),
-    max_messages: z.number().int().positive().default(5),
-    ocr: z.boolean().default(true),
-    trash: z.boolean().default(false),
-    ...Common,
-  })
-  .strict();
-export type UspsSource = z.infer<typeof UspsSource>;
-
-const TrafficSource = z
-  .object({
-    url: z.url(), // 511 site with the IBI developer API (/api/v2/get/event)
-    areas: z.array(z.object({ ...Point, km: z.number().positive().default(10) }).strict()).min(1),
-    ...Common,
-  })
-  .strict();
-export type TrafficSource = z.infer<typeof TrafficSource>;
-
-const EarthquakeSource = z
-  .object({
-    ...Point,
-    km: z.number().positive().default(150),
-    min_magnitude: z.number().positive().default(4),
-    ...Common,
-  })
-  .strict();
-export type EarthquakeSource = z.infer<typeof EarthquakeSource>;
-
-// US AQI 48h forecast from Open-Meteo; defaults to 3x/day (override with schedule or false)
-const AirQualitySource = z
-  .object({ ...Point, ...Common, schedule: Schedule.prefault("0 6,12,18 * * *") })
-  .strict();
-export type AirQualitySource = z.infer<typeof AirQualitySource>;
-
-// GitHub Dependabot alerts; defaults to every 2 hours (override with schedule or false)
-const DependabotSource = z
-  .object({
-    owners: z.array(z.string().min(1)).min(1),
-    ...Common,
-    schedule: Schedule.prefault("0 */2 * * *"),
-  })
-  .strict();
-export type DependabotSource = z.infer<typeof DependabotSource>;
-
-// CISA Known Exploited Vulnerabilities; defaults to 3x/day (override with schedule or false)
-const KevSource = z
-  .object({
-    match: z.array(z.string().min(1)).min(1),
-    ...Common,
-    schedule: Schedule.prefault("0 8,14,20 * * *"),
-  })
-  .strict();
-export type KevSource = z.infer<typeof KevSource>;
 
 // No separators: a name is also the SLACK_<NAME>_ (LINEAR_, JIRA_) env prefix, which must not
 // overlap. Names are unique per kind, so one workspace can share a name across kinds.
-const SourceName = z.string().regex(/^[a-z][a-z0-9]{0,31}$/, "use lowercase letters and digits");
-const byName = <T extends z.ZodType>(source: T) => z.record(SourceName, source).default({});
+export const SourceName = z
+  .string()
+  .regex(/^[a-z][a-z0-9]{0,31}$/, "use lowercase letters and digits");
 
-export const KINDS = [
-  "slack",
-  "github",
-  "linear",
-  "jira",
-  "betterstack",
-  "rootly",
-  "mail",
-  "usps",
-  "weather",
-  "traffic",
-  "earthquake",
-  "airquality",
-  "dependabot",
-  "kev",
-  "hackernews",
-  "feed",
-  "command",
-] as const;
+/**
+ * Type map augmented by each collector module (`declare module "../../core/config"`).
+ * Keeps `src/core/config.ts` free of per-source imports while preserving typed `cfg.sources.<kind>`.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface SourceConfigMap {}
+
+export type SourcesConfig = {
+  [K in keyof SourceConfigMap]: Record<string, SourceConfigMap[K]>;
+} & Record<string, Record<string, CommonSource>>;
+
+const sourceSchemas = new Map<string, z.ZodType>();
+const registeredSecretPrefixes = new Map<string, number>();
+
+/** Registers a collector's Zod config schema (and optional secret env prefix) for dynamic Config validation. */
+export function registerSourceSchema(
+  kind: string,
+  schema: z.ZodType,
+  opts?: { secretEnvPrefix?: string },
+): void {
+  sourceSchemas.set(kind, schema);
+  if (opts?.secretEnvPrefix) {
+    registeredSecretPrefixes.set(
+      opts.secretEnvPrefix,
+      (registeredSecretPrefixes.get(opts.secretEnvPrefix) ?? 0) + 1,
+    );
+  }
+}
+
+/** Removes a dynamically registered source schema (intended for isolated tests). */
+export function unregisterSourceSchema(kind: string, secretEnvPrefix?: string): void {
+  sourceSchemas.delete(kind);
+  if (secretEnvPrefix) {
+    const next = (registeredSecretPrefixes.get(secretEnvPrefix) ?? 0) - 1;
+    if (next <= 0) registeredSecretPrefixes.delete(secretEnvPrefix);
+    else registeredSecretPrefixes.set(secretEnvPrefix, next);
+  }
+}
+
+export function registeredSourceKinds(): string[] {
+  return [...sourceSchemas.keys()];
+}
+
+const SourcesSchema = z
+  .record(z.string(), z.record(SourceName, z.unknown()))
+  .default({})
+  .transform((raw, ctx): SourcesConfig => {
+    const out: Record<string, Record<string, CommonSource>> = {};
+    for (const kind of sourceSchemas.keys()) out[kind] = {};
+
+    for (const [kind, instances] of Object.entries(raw)) {
+      const schema = sourceSchemas.get(kind);
+      if (!schema) {
+        if (sourceSchemas.size > 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: [kind],
+            message: `unknown source kind "${kind}"`,
+          });
+          continue;
+        }
+        out[kind] = instances as Record<string, CommonSource>;
+        continue;
+      }
+      const parsedKind: Record<string, CommonSource> = {};
+      for (const [name, value] of Object.entries(instances)) {
+        const res = schema.safeParse(value);
+        if (!res.success) {
+          for (const issue of res.error.issues) {
+            ctx.addIssue({
+              code: "custom",
+              path: [kind, name, ...issue.path],
+              message: issue.message,
+            });
+          }
+        } else {
+          parsedKind[name] = res.data as CommonSource;
+        }
+      }
+      out[kind] = parsedKind;
+    }
+    return out as SourcesConfig;
+  });
 
 /** Source kinds that can open follow-ups; see src/followups.ts. */
 export const FOLLOWUP_KINDS = ["slack", "github", "linear", "jira", "mail"] as const;
@@ -471,7 +374,11 @@ const BLOCKED_RELAY_ENV_NAMES = new Set(["GITHUB_TOKEN", "GH_TOKEN", "WATCH_RELA
 /** Whether an environment variable name is a watch credential that proxied MCP children must never inherit. */
 export function isBlockedRelayEnv(name: string, extraBlocked?: ReadonlySet<string>): boolean {
   if (BLOCKED_RELAY_ENV_NAMES.has(name) || extraBlocked?.has(name)) return true;
-  return BLOCKED_RELAY_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+  if (BLOCKED_RELAY_ENV_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
+  for (const prefix of registeredSecretPrefixes.keys()) {
+    if (name.startsWith(prefix)) return true;
+  }
+  return false;
 }
 
 const ExactToolName = z
@@ -773,28 +680,7 @@ export const Config = z
         args: z.partialRecord(Priority, z.array(z.string())).default({}),
       })
       .strict(),
-    sources: z
-      .object({
-        slack: byName(SlackSource),
-        github: byName(GithubSource),
-        linear: byName(LinearSource),
-        jira: byName(JiraSource),
-        betterstack: byName(BetterstackSource),
-        rootly: byName(RootlySource),
-        mail: byName(MailSource),
-        usps: byName(UspsSource),
-        weather: byName(WeatherSource),
-        traffic: byName(TrafficSource),
-        earthquake: byName(EarthquakeSource),
-        airquality: byName(AirQualitySource),
-        dependabot: byName(DependabotSource),
-        kev: byName(KevSource),
-        hackernews: byName(HackernewsSource),
-        feed: byName(FeedSource),
-        command: byName(CommandSource),
-      })
-      .strict()
-      .prefault({}),
+    sources: SourcesSchema,
     // Email → minimum priority for messages from that person, in any source
     vips: floors(z.email(), (k) => k.toLowerCase()),
     // A clone drops a shared action by setting it to null.
@@ -851,8 +737,8 @@ export type Config = z.infer<typeof Config>;
 
 /** Every configured source keyed as kind/name, e.g. slack/acme. */
 export const sourceEntries = (cfg: Config) =>
-  KINDS.flatMap((kind) =>
-    Object.entries(cfg.sources[kind]).map(([name, source]) => [`${kind}/${name}`, source] as const),
+  Object.entries(cfg.sources).flatMap(([kind, instances]) =>
+    Object.entries(instances).map(([name, source]) => [`${kind}/${name}`, source] as const),
   );
 
 export const sourceIds = (cfg: Config): string[] => sourceEntries(cfg).map(([id]) => id);

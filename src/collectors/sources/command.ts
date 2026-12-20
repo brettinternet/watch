@@ -3,11 +3,29 @@
  * environment and parses its stdout JSON array into Signals. Output is untrusted and validated
  * strictly with Zod.
  */
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { Argv, CommonSourceFields, Duration, expand, Priority } from "../../core/config";
 import { minimalEnv } from "../../core/types";
-import { type CommandSource, Priority } from "../../core/config";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const commandConfigSchema = z
+  .object({
+    command: z.union([z.string().min(1), Argv]),
+    timeout: Duration.prefault("30s"),
+    cwd: z.string().min(1).transform(expand).optional(),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type CommandSource = z.infer<typeof commandConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    command: CommandSource;
+  }
+}
 
 const DEFAULT_CWD = resolve(import.meta.dir, "../../..");
 
@@ -182,3 +200,42 @@ export async function collectCommand(
   }
   return parseCommandOutput(name, stdout.text(), now);
 }
+
+export const commandCollector: CollectorModule<CommandSource> = {
+  kind: "command",
+  configSchema: commandConfigSchema,
+  secretEnvPrefix: "COMMAND_",
+  async collect(ctx) {
+    const signals = await collectCommand(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `command/${ctx.instance}`;
+    const issues: string[] = [];
+    if (ctx.config.cwd) {
+      if (!existsSync(ctx.config.cwd)) issues.push(`cwd not found: ${ctx.config.cwd}`);
+      else if (!statSync(ctx.config.cwd).isDirectory())
+        issues.push(`cwd is not a directory: ${ctx.config.cwd}`);
+    }
+    if (Array.isArray(ctx.config.command)) {
+      const bin = ctx.config.command[0]!;
+      const found = bin.includes("/")
+        ? existsSync(resolve(ctx.config.cwd ?? ctx.root, bin))
+        : Boolean(Bun.which(bin));
+      if (!found) issues.push(`executable not found: ${bin}`);
+    }
+    if (issues.length) return [{ status: "fail", name, detail: issues.join("; ") }];
+    const what = Array.isArray(ctx.config.command) ? ctx.config.command[0]! : "shell";
+    return [
+      { status: "ok", name, detail: ctx.config.cwd ? `${what} · cwd ${ctx.config.cwd}` : what },
+    ];
+  },
+};
+
+collectorRegistry.register(commandCollector);

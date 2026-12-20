@@ -6,7 +6,8 @@
  */
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ghEnv, type ReplyTarget } from "./actions";
-import type { JiraSource, SlackSource } from "../core/config";
+import type { JiraSource } from "../collectors/sources/jira";
+import type { SlackSource } from "../collectors/sources/slack";
 import { gh } from "../collectors/sources/github";
 import { jiraAuth, jiraGet } from "../collectors/sources/jira";
 import { linearKey, linearQuery } from "../collectors/sources/linear";

@@ -213,6 +213,7 @@ export function updateSourceFailures(opts: {
   ran: ReadonlySet<string>;
   failed: ReadonlyMap<string, string>;
   skipped: ReadonlySet<string>;
+  isNonCritical?: (kind: string) => boolean;
 }): { next: SourceFailures; hard: string[]; transient: string[] } {
   const next: SourceFailures = {};
   for (const [id, count] of Object.entries(opts.previous)) {
@@ -221,12 +222,13 @@ export function updateSourceFailures(opts: {
   const hard: string[] = [];
   const transient: string[] = [];
   const singleFailure = opts.failed.size === 1;
+  const checkNonCritical = opts.isNonCritical ?? ((kind: string) => NON_CRITICAL_KINDS.has(kind));
   for (const [id, detail] of opts.failed) {
     const count = (opts.previous[id] ?? 0) + 1;
     next[id] = count;
     const kind = id.split("/")[0] ?? "";
     const msg = `source ${id}: ${detail}`;
-    if (singleFailure && NON_CRITICAL_KINDS.has(kind) && count < 2) {
+    if (singleFailure && checkNonCritical(kind) && count < 2) {
       transient.push(`${msg} (transient 1/2)`);
     } else {
       hard.push(msg);

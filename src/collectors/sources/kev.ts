@@ -1,6 +1,25 @@
-import type { KevSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, Schedule } from "../../core/config";
 import { fetchConditional, type RetryOptions } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const KEV_DEFAULT_SCHEDULE = "0 8,14,20 * * *";
+
+export const kevConfigSchema = z
+  .object({
+    match: z.array(z.string().min(1)).min(1),
+    ...CommonSourceFields,
+    schedule: Schedule.prefault(KEV_DEFAULT_SCHEDULE),
+  })
+  .strict();
+export type KevSource = z.infer<typeof kevConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    kev: KevSource;
+  }
+}
 
 export const KEV_URL =
   "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
@@ -61,3 +80,18 @@ export function vulnsToSignals(name: string, source: KevSource, vulns: Vuln[]): 
       };
     });
 }
+
+export const kevCollector: CollectorModule<KevSource> = {
+  kind: "kev",
+  configSchema: kevConfigSchema,
+  defaultSchedule: KEV_DEFAULT_SCHEDULE,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectKev(ctx.instance, ctx.config, {
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(kevCollector);

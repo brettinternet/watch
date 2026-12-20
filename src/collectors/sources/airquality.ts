@@ -1,6 +1,25 @@
-import type { AirQualitySource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, Point, Schedule } from "../../core/config";
 import { fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { Signal } from "../signal";
+
+export const AIRQUALITY_DEFAULT_SCHEDULE = "0 6,12,18 * * *";
+
+export const airqualityConfigSchema = z
+  .object({
+    ...Point,
+    ...CommonSourceFields,
+    schedule: Schedule.prefault(AIRQUALITY_DEFAULT_SCHEDULE),
+  })
+  .strict();
+export type AirQualitySource = z.infer<typeof airqualityConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    airquality: AirQualitySource;
+  }
+}
 
 const UNHEALTHY = 151;
 const level = (aqi: number) =>
@@ -56,3 +75,16 @@ export function forecastToSignals(name: string, f: Forecast, now: number): Signa
     };
   });
 }
+
+export const airqualityCollector: CollectorModule<AirQualitySource> = {
+  kind: "airquality",
+  configSchema: airqualityConfigSchema,
+  defaultSchedule: AIRQUALITY_DEFAULT_SCHEDULE,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectAirQuality(ctx.instance, ctx.config);
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(airqualityCollector);

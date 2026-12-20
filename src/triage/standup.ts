@@ -13,6 +13,7 @@ import {
   STANDUP_KINDS,
   workDay,
 } from "../core/config";
+import "../collectors/registry";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";
 import { clip } from "./llm";

@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { UspsSource } from "../../core/config";
 import type { Signal } from "../signal";
-import { digestToSignals, parseUspsBody, uspsMessageId, uspsMessageIds } from "./usps";
+import {
+  digestToSignals,
+  parseUspsBody,
+  uspsMessageId,
+  uspsMessageIds,
+  type UspsSource,
+} from "./usps";
 
 const SAMPLE_BODY = `
 COMING TO YOU SOON

@@ -15,9 +15,8 @@ import {
   type Config,
   Duration,
   type EgressMode,
-  type JiraSource,
   type RelayActionMode,
-  type SlackSource,
+  type SourceConfigMap,
 } from "./config";
 import {
   egressBlockedError,
@@ -175,7 +174,7 @@ export type RelayActionsDeps = {
     opts: {
       getClient: (source: string) => Promise<Client>;
       env: Record<string, string | undefined>;
-      slackSource?: SlackSource;
+      slackSource?: SourceConfigMap["slack"];
       webApiFn?: unknown;
     },
   ) => Promise<unknown>;
@@ -200,7 +199,7 @@ export type RelayActionsDeps = {
   postJiraComment: (
     target: { key: string; source: string },
     text: string,
-    jiraSrc: JiraSource,
+    jiraSrc: SourceConfigMap["jira"],
     env: Record<string, string | undefined>,
     runJira: unknown,
   ) => Promise<{ url: string; message: string }>;

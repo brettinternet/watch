@@ -1,6 +1,23 @@
-import type { TrafficSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, Point } from "../../core/config";
 import { credentials, fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const trafficConfigSchema = z
+  .object({
+    url: z.url(), // 511 site with the IBI developer API (/api/v2/get/event)
+    areas: z.array(z.object({ ...Point, km: z.number().positive().default(10) }).strict()).min(1),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type TrafficSource = z.infer<typeof trafficConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    traffic: TrafficSource;
+  }
+}
 
 /** One event from an IBI 511 developer API; times are Unix seconds. */
 export type Event = {
@@ -97,3 +114,31 @@ export function eventsToSignals(
       };
     });
 }
+
+export const trafficCollector: CollectorModule<TrafficSource> = {
+  kind: "traffic",
+  configSchema: trafficConfigSchema,
+  secretEnvPrefix: "TRAFFIC_",
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectTraffic(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `traffic/${ctx.instance}`;
+    try {
+      const events = await trafficEvents(ctx.instance, ctx.config, ctx.env);
+      return [{ status: "ok", name, detail: `${events.length} events @ ${ctx.config.url}` }];
+    } catch (e) {
+      return [{ status: "fail", name, detail: (e as Error).message }];
+    }
+  },
+};
+
+collectorRegistry.register(trafficCollector);

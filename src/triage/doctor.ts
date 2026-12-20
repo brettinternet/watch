@@ -18,24 +18,9 @@ import {
   safeRelayUrl,
 } from "../core/relay";
 import { DEFAULT_SPOOL_MAX_EVENTS, openSpool, spoolPath } from "../core/spool";
+import { collectorRegistry, scopedCollectorEnv } from "../collectors/registry";
+import { readUsers } from "../collectors/sources/slack";
 import { probe } from "./research";
-import {
-  BETTERSTACK_API,
-  betterstackGet,
-  type BetterstackPage,
-  betterstackToken,
-} from "../collectors/sources/betterstack";
-import { jiraAuth, jiraGet } from "../collectors/sources/jira";
-import { linearKey, linearQuery } from "../collectors/sources/linear";
-import { ROOTLY_API, rootlyGet, rootlyKey, type RootlyPage } from "../collectors/sources/rootly";
-import {
-  directWebApiAllowed,
-  readChannels,
-  readUsers,
-  serverEnv,
-  webApi,
-} from "../collectors/sources/slack";
-import { trafficEvents } from "../collectors/sources/traffic";
 
 const root = resolve(import.meta.dir, "../..");
 let failed = false;
@@ -61,65 +46,6 @@ const ago = (ms: number) => {
   const m = Math.round(ms / 60_000);
   return m < 120 ? `${m}m ago` : `${Math.round(m / 60)}h ago`;
 };
-
-async function slackAuth(name: string) {
-  let env: Record<string, string>;
-  try {
-    env = serverEnv(name, process.env, "");
-  } catch (e) {
-    return report("fail", `slack/${name}`, (e as Error).message);
-  }
-  const xoxp = env.SLACK_MCP_XOXP_TOKEN;
-  if (!xoxp) {
-    if (!directWebApiAllowed(name, process.env)) {
-      return report(
-        "warn",
-        `slack/${name}`,
-        `xoxc/xoxd not live-tested; SLACK_${name.toUpperCase()}_DIRECT_WEB_API=false disables non-custom-TLS calls`,
-      );
-    }
-    try {
-      const body = (await webApi(name, process.env)("auth.test")) as {
-        user?: string;
-        team?: string;
-      };
-      report("ok", `slack/${name}`, `${body.user} @ ${body.team} (direct web API)`);
-    } catch (e) {
-      report(
-        "fail",
-        `slack/${name}`,
-        `${(e as Error).message}; re-run: task setup:slack -- ${name}`,
-      );
-    }
-    return;
-  }
-  try {
-    const res = await fetch("https://slack.com/api/auth.test", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${xoxp}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    const body = (await res.json()) as {
-      ok: boolean;
-      error?: string;
-      user?: string;
-      team?: string;
-    };
-    if (body.ok) report("ok", `slack/${name}`, `${body.user} @ ${body.team}`);
-    else report("fail", `slack/${name}`, `${body.error}; re-run: task setup:slack -- ${name}`);
-  } catch (e) {
-    report("fail", `slack/${name}`, `auth.test: ${(e as Error).message}`);
-  }
-}
-
-/** A read-only identity request with the source's own credentials. */
-async function whoami(label: string, check: () => Promise<string>) {
-  try {
-    report("ok", label, await check());
-  } catch (e) {
-    report("fail", label, (e as Error).message);
-  }
-}
 
 export function heartbeatCheck(
   env: Record<string, string | undefined>,
@@ -276,70 +202,43 @@ async function main() {
   const tools = ["tell", "noon"];
   if (cfg) tools.push(cfg.llm.agent === "command" ? cfg.llm.command![0]! : cfg.llm.agent);
   if (cfg?.research && !tools.includes("claude")) tools.push("claude");
-  if (Object.keys(sources?.slack ?? {}).length) tools.push("slack-mcp-server");
-  const usesGh = Object.keys({ ...sources?.github, ...sources?.dependabot }).length > 0;
-  if (usesGh) tools.push("gh");
+  for (const [kind, instances] of Object.entries(sources ?? {})) {
+    if (Object.keys(instances).length === 0) continue;
+    for (const tool of collectorRegistry.get(kind)?.requiredTools ?? []) {
+      if (!tools.includes(tool)) tools.push(tool);
+    }
+  }
   const missing = tools.filter((t) => !Bun.which(t));
   if (missing.length) report("fail", "tools", `not on PATH: ${missing.join(", ")}`);
   else report("ok", "tools", tools.join(", "));
 
-  await Promise.all([
-    ...Object.keys(sources?.slack ?? {}).map(slackAuth),
-    ...Object.keys(sources?.linear ?? {}).map((name) =>
-      whoami(`linear/${name}`, async () => {
-        const { viewer } = await linearQuery<{ viewer: { name: string } }>(
-          linearKey(name, process.env),
-          "{ viewer { name } }",
-        );
-        return viewer.name;
-      }),
-    ),
-    ...Object.entries(sources?.jira ?? {}).map(([name, s]) =>
-      whoami(`jira/${name}`, async () => {
-        const auth = jiraAuth(name, process.env);
-        const me = await jiraGet<{ displayName: string }>(s, auth, "/rest/api/2/myself");
-        return `${me.displayName} @ ${s.url}`;
-      }),
-    ),
-    ...Object.entries(sources?.betterstack ?? {}).map(([name, s]) =>
-      whoami(`betterstack/${name}`, async () => {
-        const token = betterstackToken(name, process.env);
-        const query = new URLSearchParams({ per_page: "1" });
-        if (s.teams?.length === 1 && /^t[1-9]\d*$/.test(s.teams[0]!))
-          query.set("team_id", s.teams[0]!);
-        const page = await betterstackGet<BetterstackPage>(`${BETTERSTACK_API}?${query}`, token);
-        const count = page.pagination?.total_count ?? page.data.length;
-        return `authenticated (${count} incidents)`;
-      }),
-    ),
-    ...Object.keys(sources?.rootly ?? {}).map((name) =>
-      whoami(`rootly/${name}`, async () => {
-        const key = rootlyKey(name, process.env);
-        try {
-          const me = await rootlyGet<{
-            data?: { attributes?: { full_name?: string; email?: string } };
-          }>("https://api.rootly.com/v1/users/me", key);
-          const who = me.data?.attributes?.full_name || me.data?.attributes?.email;
-          if (who) return who;
-        } catch (e) {
-          // Team/org API keys may not have a user identity on /v1/users/me; fall back to incidents.
-          if (!(e instanceof Error) || !/HTTP (403|404)\b/.test(e.message)) throw e;
-        }
-        const page = await rootlyGet<RootlyPage>(`${ROOTLY_API}?page%5Bsize%5D=1`, key);
-        return `authenticated (${page.data.length} recent incident sample)`;
-      }),
-    ),
-    ...Object.entries(sources?.traffic ?? {}).map(([name, s]) =>
-      whoami(`traffic/${name}`, async () => {
-        const events = await trafficEvents(name, s, process.env);
-        return `${events.length} events @ ${s.url}`;
-      }),
-    ),
-  ]);
-  if (usesGh) {
-    const gh = run(["gh", "auth", "status"]);
-    if (gh.code === 0) report("ok", "gh", "authenticated");
-    else report("fail", "gh", gh.out.split("\n")[0] ?? `exit ${gh.code}`);
+  // Collector doctor checks: each registered collector runs with its fail-closed scoped env.
+  const stateDir = join(root, ".state");
+  const vips = Object.keys(cfg?.vips ?? {});
+  const collectorCheckTasks: Promise<import("../collectors/registry").DoctorCheck[]>[] = [];
+  for (const [kind, instances] of Object.entries(sources ?? {})) {
+    const mod = collectorRegistry.get(kind);
+    if (!mod?.doctorChecks) continue;
+    for (const [instance, config] of Object.entries(instances)) {
+      collectorCheckTasks.push(
+        mod.doctorChecks({
+          root,
+          stateDir,
+          instance,
+          config,
+          env: scopedCollectorEnv(mod, instance, process.env),
+          vips,
+        }),
+      );
+    }
+  }
+  const seenCheckNames = new Set<string>();
+  for (const checks of await Promise.all(collectorCheckTasks)) {
+    for (const c of checks) {
+      if (seenCheckNames.has(c.name)) continue;
+      seenCheckNames.add(c.name);
+      report(c.status, c.name, c.detail);
+    }
   }
 
   // Research: what its restricted agent gets on this host, so a server that needs signing in again
@@ -367,53 +266,9 @@ async function main() {
     }
   }
 
-  // Command sources: read-only executable and cwd checks (never execute user commands).
-  for (const [name, s] of Object.entries(sources?.command ?? {})) {
-    const label = `command/${name}`;
-    const issues: string[] = [];
-    if (s.cwd) {
-      if (!existsSync(s.cwd)) issues.push(`cwd not found: ${s.cwd}`);
-      else if (!statSync(s.cwd).isDirectory()) issues.push(`cwd is not a directory: ${s.cwd}`);
-    }
-    if (Array.isArray(s.command)) {
-      const bin = s.command[0]!;
-      const found = bin.includes("/")
-        ? existsSync(resolve(s.cwd ?? root, bin))
-        : Boolean(Bun.which(bin));
-      if (!found) issues.push(`executable not found: ${bin}`);
-    }
-    if (issues.length) {
-      report("fail", label, issues.join("; "));
-    } else {
-      const what = Array.isArray(s.command) ? s.command[0]! : "shell";
-      report("ok", label, s.cwd ? `${what} · cwd ${s.cwd}` : what);
-    }
-  }
-
-  // Mail: apple reads Mail.app locally; outlook needs a reachable DevTools endpoint with the tab open.
-  for (const [name, s] of Object.entries(sources?.mail ?? {})) {
-    const label = `mail/${name}`;
-    if (s.client === "apple") {
-      report("ok", label, "apple · reads Mail.app inboxes");
-      continue;
-    }
-    try {
-      const res = await fetch(`${s.cdp}/json/version`, { signal: AbortSignal.timeout(3_000) });
-      if (res.ok) report("ok", label, `outlook · DevTools at ${s.cdp}`);
-      else report("warn", label, `outlook · ${s.cdp} HTTP ${res.status}`);
-    } catch {
-      report(
-        "warn",
-        label,
-        `outlook · ${s.cdp} not reachable; start Chrome with --remote-debugging-port and open ${s.url}`,
-      );
-    }
-  }
-
-  // VIPs and configured Slack channels, checked against the Slack caches the last run synced
-  const slackCache = (name: string) => join(root, ".state", "slack", name);
+  // VIPs cross-checked against the Slack caches the last run synced
+  const slackCache = (name: string) => join(stateDir, "slack", name);
   const slackNames = Object.keys(sources?.slack ?? {});
-  const vips = Object.keys(cfg?.vips ?? {});
   if (vips.length && slackNames.length) {
     const emails = new Set(
       slackNames.flatMap((n) =>
@@ -430,23 +285,6 @@ async function main() {
         `not in any Slack workspace (typo, or Linear/Jira only): ${unknown.join(", ")}`,
       );
     else report("ok", "vips", `${vips.length} found in Slack`);
-  }
-  for (const name of slackNames) {
-    const slack = sources!.slack[name]!;
-    const checks: [string, string[]][] = [
-      ["priority_channels", Object.keys(slack.priority_channels)],
-      ["exclude_channels", slack.exclude_channels],
-    ];
-    if (checks.every(([, wanted]) => !wanted.length)) continue;
-    const known = new Set(readChannels(slackCache(name)).map((c) => c.name.replace(/^#/, "")));
-    for (const [field, wanted] of checks) {
-      if (!wanted.length) continue;
-      const label = `slack/${name} ${field}`;
-      const unknown = wanted.filter((c) => !known.has(c));
-      if (!known.size) report("warn", label, "not checked; no channel cache before the first run");
-      else if (unknown.length) report("warn", label, `unknown: ${unknown.join(", ")}`);
-      else report("ok", label, wanted.join(", "));
-    }
   }
 
   // State

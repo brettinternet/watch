@@ -1,6 +1,19 @@
-import type { HackernewsSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const hackernewsConfigSchema = z
+  .object({ min_points: z.number().int().positive().default(1000), ...CommonSourceFields })
+  .strict();
+export type HackernewsSource = z.infer<typeof hackernewsConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    hackernews: HackernewsSource;
+  }
+}
 
 type Hit = {
   objectID: string;
@@ -44,3 +57,21 @@ export async function collectHackernews(
     url: `https://news.ycombinator.com/item?id=${h.objectID}`,
   }));
 }
+
+export const hackernewsCollector: CollectorModule<HackernewsSource> = {
+  kind: "hackernews",
+  configSchema: hackernewsConfigSchema,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectHackernews(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(hackernewsCollector);

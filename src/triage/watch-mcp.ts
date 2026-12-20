@@ -14,6 +14,7 @@ import { z } from "zod";
 import { channelIds } from "./actions";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
 import { type FetchStandupOptions, fetchStandup, type StandupJson } from "./standup";
+import "../collectors/registry";
 import { type EgressMode, loadConfig, Priority, type RelayEgress, sourceIds } from "../core/config";
 import {
   applyEgressToInboxItem,

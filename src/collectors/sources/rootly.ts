@@ -1,6 +1,25 @@
-import type { RootlySource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { credentials, fetchJson, type RetryOptions } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const rootlyConfigSchema = z
+  .object({
+    teams: z.array(z.string().min(1)).min(1).optional(),
+    services: z.array(z.string().min(1)).min(1).optional(),
+    environments: z.array(z.string().min(1)).min(1).optional(),
+    include_resolved: z.boolean().default(false),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type RootlySource = z.infer<typeof rootlyConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    rootly: RootlySource;
+  }
+}
 
 export const ROOTLY_API = "https://api.rootly.com/v1/incidents";
 const MAX_PAGES = 10;
@@ -266,3 +285,46 @@ export function incidentsToSignals(
     ];
   });
 }
+
+export const rootlyCollector: CollectorModule<RootlySource> = {
+  kind: "rootly",
+  configSchema: rootlyConfigSchema,
+  secretEnvPrefix: "ROOTLY_",
+  async collect(ctx) {
+    const signals = await collectRootly(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `rootly/${ctx.instance}`;
+    try {
+      const key = rootlyKey(ctx.instance, ctx.env);
+      try {
+        const me = await rootlyGet<{
+          data?: { attributes?: { full_name?: string; email?: string } };
+        }>("https://api.rootly.com/v1/users/me", key);
+        const who = me.data?.attributes?.full_name || me.data?.attributes?.email;
+        if (who) return [{ status: "ok", name, detail: who }];
+      } catch (e) {
+        if (!(e instanceof Error) || !/HTTP (403|404)\b/.test(e.message)) throw e;
+      }
+      const page = await rootlyGet<RootlyPage>(`${ROOTLY_API}?page%5Bsize%5D=1`, key);
+      return [
+        {
+          status: "ok",
+          name,
+          detail: `authenticated (${page.data.length} recent incident sample)`,
+        },
+      ];
+    } catch (e) {
+      return [{ status: "fail", name, detail: (e as Error).message }];
+    }
+  },
+};
+
+collectorRegistry.register(rootlyCollector);

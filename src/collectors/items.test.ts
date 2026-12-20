@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Config } from "../core/config";
+import "./registry";
 import { floorOf, record, repeat, retentionFrom, toItems } from "./items";
 import type { Triage } from "../triage/llm";
 import type { Signal } from "./signal";

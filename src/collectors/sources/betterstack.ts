@@ -1,6 +1,24 @@
-import type { BetterstackSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { credentials, fetchJson, type RetryOptions } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const betterstackConfigSchema = z
+  .object({
+    teams: z.array(z.string().min(1)).min(1).optional(),
+    apps: z.array(z.string().min(1)).min(1).optional(),
+    include_resolved: z.boolean().default(false),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type BetterstackSource = z.infer<typeof betterstackConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    betterstack: BetterstackSource;
+  }
+}
 
 export const BETTERSTACK_API = "https://incidents.betterstack.com/api/v8/incidents";
 const MAX_PAGES = 10;
@@ -210,3 +228,35 @@ export function incidentsToSignals(
     ];
   });
 }
+
+export const betterstackCollector: CollectorModule<BetterstackSource> = {
+  kind: "betterstack",
+  configSchema: betterstackConfigSchema,
+  secretEnvPrefix: "BETTERSTACK_",
+  async collect(ctx) {
+    const signals = await collectBetterstack(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `betterstack/${ctx.instance}`;
+    try {
+      const token = betterstackToken(ctx.instance, ctx.env);
+      const query = new URLSearchParams({ per_page: "1" });
+      if (ctx.config.teams?.length === 1 && TEAM_ID_RE.test(ctx.config.teams[0]!))
+        query.set("team_id", ctx.config.teams[0]!);
+      const page = await betterstackGet<BetterstackPage>(`${BETTERSTACK_API}?${query}`, token);
+      const count = page.pagination?.total_count ?? page.data.length;
+      return [{ status: "ok", name, detail: `authenticated (${count} incidents)` }];
+    } catch (e) {
+      return [{ status: "fail", name, detail: (e as Error).message }];
+    }
+  },
+};
+
+collectorRegistry.register(betterstackCollector);

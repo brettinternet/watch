@@ -4,8 +4,28 @@
  * emails to Mail.app's Trash after triage succeeds. Message and OCR text are untrusted.
  */
 import { resolve } from "node:path";
-import type { UspsSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const uspsConfigSchema = z
+  .object({
+    mailbox: z.string().min(1).optional(), // default: Mail.app unified inbox
+    unread_only: z.boolean().default(false),
+    max_messages: z.number().int().positive().default(5),
+    ocr: z.boolean().default(true),
+    trash: z.boolean().default(false),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type UspsSource = z.infer<typeof uspsConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    usps: UspsSource;
+  }
+}
 
 const USPS_SCRIPT = resolve(import.meta.dir, "../../../scripts/usps-apple");
 const USPS_TIMEOUT = 60_000;
@@ -295,3 +315,21 @@ export async function trashUspsMessages(
     ? (JSON.parse(out) as { trashed: string[]; skipped: string[] })
     : { trashed: [], skipped: [...messageIds] };
 }
+
+export const uspsCollector: CollectorModule<UspsSource> = {
+  kind: "usps",
+  configSchema: uspsConfigSchema,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectUsps(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(uspsCollector);

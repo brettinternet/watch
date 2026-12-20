@@ -1,6 +1,24 @@
-import type { EarthquakeSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, Point } from "../../core/config";
 import { fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const earthquakeConfigSchema = z
+  .object({
+    ...Point,
+    km: z.number().positive().default(150),
+    min_magnitude: z.number().positive().default(4),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type EarthquakeSource = z.infer<typeof earthquakeConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    earthquake: EarthquakeSource;
+  }
+}
 
 type Quake = {
   id: string;
@@ -54,3 +72,21 @@ export async function collectEarthquake(
     url: q.url,
   }));
 }
+
+export const earthquakeCollector: CollectorModule<EarthquakeSource> = {
+  kind: "earthquake",
+  configSchema: earthquakeConfigSchema,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectEarthquake(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(earthquakeCollector);
