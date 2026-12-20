@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Config } from "../core/config";
-import { assertSafePositional, assertValidBranchName, herdrEnv } from "./relay-herdr";
+import { assertSafePositional, assertValidBranchName, herdrEnv } from "./herdr";
 import { createRelayServer } from "../relay-server";
 
 const BASE_CONFIG = {

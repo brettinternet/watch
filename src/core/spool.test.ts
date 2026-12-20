@@ -12,7 +12,7 @@ import {
   deriveSignalTags,
   deriveSignalUrgency,
 } from "./relay";
-import { createHerdrForwarder, type ForwarderAgentInfo } from "../host-tools/relay-herdr-forwarder";
+import { createHerdrForwarder, type ForwarderAgentInfo } from "../host-tools/herdr";
 import type { Signal } from "../collectors/signal";
 import { computeBackoffMs, openSpool, spoolPath } from "./spool";
 import type { RunLog } from "../triage/stats";
