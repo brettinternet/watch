@@ -12,9 +12,12 @@ import net from "node:net";
 import { join, relative, resolve } from "node:path";
 import { type Config, type EgressMode, loadConfig } from "./config";
 import { resolveEgressMode, scrubText } from "./egress";
-import { redactSecret, relayHost } from "./relay";
+import { normalizeInboxEventsUrl, redactSecret, relayHost } from "./relay";
 import { bunHerdrRunner, type HerdrRunner, herdrEnv } from "./relay-herdr";
 import { appendAuditLog, type McpAuditEntry, mcpAuditPath } from "./relay-mcp";
+import { type EventSpool, openSpool } from "./spool";
+
+export { normalizeInboxEventsUrl };
 
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const;
 const MAX_TAIL_CHARS = 2_000;
@@ -35,6 +38,8 @@ export type ForwarderAgentInfo = {
 
 export type InboxForwardPayload = {
   kind: "blocked" | "resolved";
+  node_id: string;
+  tags: string[];
   urgency: "high" | "low";
   summary: string;
   details: string;
@@ -59,6 +64,8 @@ export type HerdrForwarderOptions = {
   timeoutMs?: number;
   readLines?: number;
   socketPath?: string;
+  useSpool?: boolean;
+  spool?: EventSpool;
   run?: HerdrRunner;
   fetch?: typeof fetch;
   now?: () => number;
@@ -86,22 +93,6 @@ type EmittedBlocked = {
 
 function sanitizeSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._:/-]+/g, "_").slice(0, 48) || "unknown";
-}
-
-export function normalizeInboxEventsUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid Agent Inbox URL: "${rawUrl}"`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Agent Inbox URL must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  parsed.pathname = cleanPath.endsWith("/v1/events") ? cleanPath : `${cleanPath}/v1/events`;
-  return parsed.toString();
 }
 
 async function isInsideRoots(path: string, roots: readonly string[]): Promise<boolean> {
@@ -187,6 +178,8 @@ export function buildHerdrForwardPayload(opts: {
 
   return {
     kind: opts.kind,
+    node_id: opts.host,
+    tags: opts.kind === "blocked" ? ["agent_blocked", "herdr"] : ["agent_resolved", "herdr"],
     urgency: opts.kind === "blocked" ? "high" : "low",
     summary,
     details,
@@ -236,6 +229,17 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
   const childEnv = herdrEnv(env, opts.cfg.relay);
   const auditFile = mcpAuditPath(opts.stateDir);
   const base = ["herdr", "--session", session];
+
+  const useSpool = opts.useSpool ?? Boolean(opts.spool || opts.cfg.relay?.mode === "push");
+  const ownedSpool =
+    useSpool && !opts.spool
+      ? openSpool(join(opts.stateDir, "spool.sqlite"), {
+          ...(opts.cfg.relay?.spool_max_events !== undefined
+            ? { maxEvents: opts.cfg.relay.spool_max_events }
+            : {}),
+        })
+      : undefined;
+  const spool = opts.spool ?? ownedSpool;
 
   let stopped = true;
   let socket: net.Socket | null = null;
@@ -340,6 +344,24 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     meta: { egressMode?: EgressMode; redactions?: number } = {},
   ): Promise<boolean> => {
     const started = now();
+    if (spool) {
+      spool.enqueue(payload, started);
+      const res = await spool.drain({
+        endpoint,
+        token,
+        timeoutMs,
+        now: started,
+        fetchImpl: fetchImpl as (input: string, init?: RequestInit) => Promise<Response>,
+      });
+      if (res.failed) {
+        const msg = res.error ?? "spool drain failed";
+        audit(payload.kind, false, now() - started, meta, msg);
+        onError(msg);
+        return false;
+      }
+      audit(payload.kind, true, now() - started, meta);
+      return true;
+    }
     try {
       const response = await fetchImpl(endpoint, {
         method: "POST",
@@ -596,6 +618,7 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     reconcile,
     stop() {
       stopped = true;
+      ownedSpool?.close();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

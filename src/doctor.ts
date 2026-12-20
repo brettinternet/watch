@@ -10,7 +10,14 @@ import { dirname, join, resolve } from "node:path";
 import { type Config, expand, loadConfig, sourceIds } from "./config";
 import { formatLease, readLease } from "./lease";
 import { formatPause, readPause } from "./pause";
-import { relayToken, relayTokenEnvName, safeRelayUrl } from "./relay";
+import {
+  isSpoolPushActive,
+  relayInboxUrl,
+  relayToken,
+  relayTokenEnvName,
+  safeRelayUrl,
+} from "./relay";
+import { DEFAULT_SPOOL_MAX_EVENTS, openSpool, spoolPath } from "./spool";
 import { probe } from "./research";
 import {
   BETTERSTACK_API,
@@ -157,6 +164,37 @@ export function relayCheck(
 ): { status: "ok" | "warn"; detail: string } {
   const lease = readLease(root, now, { cleanup: false });
   const leasePart = lease ? formatLease(lease, now) : undefined;
+
+  if (isSpoolPushActive(relay, lease)) {
+    const inboxUrl = relayInboxUrl(relay);
+    const target = inboxUrl ? safeRelayUrl(inboxUrl) : "[unconfigured]";
+    const tokenEnv = relayTokenEnvName(relay);
+    const hasToken = Boolean(relayToken(relay, env));
+    const maxEvents = relay?.spool_max_events ?? DEFAULT_SPOOL_MAX_EVENTS;
+    const sideBySide = relay?.standalone_triage ? ", standalone_triage on" : "";
+    let pendingSuffix = "";
+    const dbFile = spoolPath(root);
+    if (existsSync(dbFile)) {
+      const spool = openSpool(dbFile, { maxEvents });
+      try {
+        const s = spool.stats();
+        pendingSuffix = `, spool ${s.pending} pending/${s.delivered} delivered (max ${maxEvents})`;
+      } finally {
+        spool.close();
+      }
+    }
+    const suffix = leasePart ? `; ${leasePart}` : "";
+    if (!hasToken) {
+      return {
+        status: "warn",
+        detail: `spool push ${target} · ${tokenEnv} not set${sideBySide}${pendingSuffix}${suffix}`,
+      };
+    }
+    return {
+      status: "ok",
+      detail: `spool push ${target} · ${tokenEnv} set (redacted), passthrough >= ${relay?.passthrough_priority ?? "emergency"}${sideBySide}${pendingSuffix}${suffix}`,
+    };
+  }
 
   if (relay?.enabled && relay.url) {
     const target = safeRelayUrl(relay.url);
