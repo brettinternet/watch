@@ -481,8 +481,237 @@ describe("createHerdrForwarder", () => {
       expect(posted[0]!.herdr.worked_seconds).toBe(400);
       expect(posted[0]!.idempotency_key).toContain(":completed:21");
       expect(posted[0]!.details).not.toContain("555-234-5678");
+
+      // 4. Non-working interruption (working -> blocked -> working -> done) resets continuous duration.
+      await fwd.reconcile([
+        {
+          name: "reset-job",
+          pane_id: "w1:p10",
+          agent_status: "working",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 30,
+        },
+      ]);
+      clock += 250_000;
+      await fwd.reconcile([
+        {
+          name: "reset-job",
+          pane_id: "w1:p10",
+          agent_status: "blocked",
+          focused: true,
+          cwd: allowedDir,
+          state_change_seq: 31,
+        },
+      ]);
+      clock += 10_000;
+      await fwd.reconcile([
+        {
+          name: "reset-job",
+          pane_id: "w1:p10",
+          agent_status: "working",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 32,
+        },
+      ]);
+      clock += 200_000;
+      await fwd.reconcile([
+        {
+          name: "reset-job",
+          pane_id: "w1:p10",
+          agent_status: "done",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 33,
+        },
+      ]);
+      await Bun.sleep(70);
+      expect(posted).toHaveLength(1);
+
+      // 5. Focused at completion then blurred later -> never emits.
+      await fwd.reconcile([
+        {
+          name: "watched-job",
+          pane_id: "w1:p11",
+          agent_status: "working",
+          focused: true,
+          cwd: allowedDir,
+          state_change_seq: 40,
+        },
+      ]);
+      clock += 350_000;
+      await fwd.reconcile([
+        {
+          name: "watched-job",
+          pane_id: "w1:p11",
+          agent_status: "done",
+          focused: true,
+          cwd: allowedDir,
+          state_change_seq: 41,
+        },
+      ]);
+      await fwd.reconcile([
+        {
+          name: "watched-job",
+          pane_id: "w1:p11",
+          agent_status: "done",
+          focused: false,
+          cwd: allowedDir,
+          state_change_seq: 41,
+        },
+      ]);
+      await Bun.sleep(70);
+      expect(posted).toHaveLength(1);
     } finally {
       fwd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("BL-37: honors min_working_seconds config across Herdr socket transitions and cancels on socket pane.focused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "watch-herdr-bl37-sock-"));
+    const allowedDir = join(dir, "allowed");
+    mkdirSync(allowedDir, { recursive: true });
+    const sockPath = join(dir, "herdr.sock");
+
+    const cfg = Config.parse({
+      schema_version: 2,
+      node: { id: "work-a" },
+      host_tools: {
+        herdr: {
+          enabled: true,
+          session: "default",
+          allowed_roots: [allowedDir],
+          ignore_focused: true,
+          forward: {
+            enabled: true,
+            inbox_url: "https://inbox.example.com",
+            dwell: "60s",
+            forward_long_completions: true,
+            min_working_seconds: 120,
+          },
+        },
+      },
+    });
+    expect(cfg.host_tools.herdr?.forward?.min_working).toBe(120_000);
+
+    const clients: net.Socket[] = [];
+    const server = net.createServer((sock) => {
+      clients.push(sock);
+      sock.on("data", (buf) => {
+        for (const line of buf.toString("utf8").split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const req = JSON.parse(trimmed) as { id: string };
+          sock.write(
+            `${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`,
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    let agentState = {
+      name: "builder",
+      pane_id: "w1:p1",
+      agent_status: "working",
+      focused: false,
+      cwd: allowedDir,
+      state_change_seq: 1,
+    };
+    const posted: InboxForwardPayload[] = [];
+    const runner: HerdrRunner = async (argv) => {
+      if (argv.includes("list")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ result: { agents: [agentState] } }),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          result: { read: { pane_id: "w1:p1", text: "All tests pass\n" } },
+        }),
+        stderr: "",
+      };
+    };
+
+    const fakeFetch: typeof fetch = (async (_input, init) => {
+      posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    }) as typeof fetch;
+
+    let clock = 1_700_000_000_000;
+    const fwd = createHerdrForwarder({
+      cfg,
+      stateDir: join(dir, ".state"),
+      env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
+      dwellMs: 50,
+      socketPath: sockPath,
+      now: () => clock,
+      run: runner,
+      fetch: fakeFetch,
+    });
+
+    try {
+      await fwd.start();
+      const subDeadline = Date.now() + 2000;
+      while (clients.length === 0 && Date.now() < subDeadline) {
+        await Bun.sleep(10);
+      }
+      await Bun.sleep(30);
+
+      // Socket event while still working preserves continuous working start time.
+      clock += 70_000;
+      for (const c of clients) {
+        c.write(`${JSON.stringify({ event: "pane.focused", data: { pane_id: "w1:p2" } })}\n`);
+      }
+      await Bun.sleep(20);
+
+      // Transition to done after 130s total (>= 120s), then focus via socket before 50ms dwell elapses.
+      clock += 60_000;
+      agentState = { ...agentState, agent_status: "done", state_change_seq: 2 };
+      for (const c of clients) {
+        c.write(
+          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
+        );
+      }
+      await Bun.sleep(15);
+      agentState = { ...agentState, focused: true };
+      for (const c of clients) {
+        c.write(`${JSON.stringify({ event: "pane.focused", data: { pane_id: "w1:p1" } })}\n`);
+      }
+      await Bun.sleep(80);
+      expect(posted).toHaveLength(0);
+
+      // Second long turn without focus -> emits kind=completed after dwell.
+      agentState = { ...agentState, agent_status: "working", focused: false, state_change_seq: 3 };
+      for (const c of clients) {
+        c.write(
+          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
+        );
+      }
+      await Bun.sleep(20);
+      clock += 125_000;
+      agentState = { ...agentState, agent_status: "done", focused: false, state_change_seq: 4 };
+      for (const c of clients) {
+        c.write(
+          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
+        );
+      }
+      const postDeadline = Date.now() + 2000;
+      while (posted.length === 0 && Date.now() < postDeadline) {
+        await Bun.sleep(10);
+      }
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.kind).toBe("completed");
+      expect(posted[0]!.herdr.worked_seconds).toBe(125);
+    } finally {
+      fwd.stop();
+      for (const c of clients) c.destroy();
+      server.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
