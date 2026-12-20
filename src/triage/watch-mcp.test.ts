@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { AgendaResult, FetchAgendaOptions } from "./agenda";
 import { type Followups, ledgerPath } from "./followups";
 import { type Inbox, inboxPath, writeInbox } from "./inbox";
@@ -901,6 +901,61 @@ test("standup_report is read-only, defaults ignore_work_hours to true, and forwa
     expect(seen[0]?.now?.getTime()).toBe(NOW);
   } finally {
     await conn.close();
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+test("watch-mcp serves server/discover and 2026-07-28 requests alongside legacy 2025-era clients", async () => {
+  const primary = seedPrimary();
+  const watchScript = resolve(import.meta.dir, "watch-mcp.ts");
+  const baseEnv = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" };
+
+  try {
+    // Modern 2026-07-28
+    const modernClient = new Client(
+      { name: "watch-2026-test", version: "1" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+    );
+    const modernTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [watchScript, primary, "--no-slack"],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await modernClient.connect(modernTransport, { timeout: 10_000 });
+      const discovered = modernClient.getDiscoverResult();
+      expect(modernClient.getServerVersion()?.name).toBe("watch");
+      expect(discovered?.supportedVersions).toContain("2026-07-28");
+
+      const res = await modernClient.callTool({ name: "status", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse(textOf(res))).toHaveProperty("openFollowups");
+    } finally {
+      await modernClient.close().catch(() => {});
+    }
+
+    // Legacy 2025-era
+    const legacyClient = new Client(
+      { name: "watch-legacy-test", version: "1" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    const legacyTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [watchScript, primary, "--no-slack"],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await legacyClient.connect(legacyTransport, { timeout: 10_000 });
+      expect(legacyClient.getServerVersion()?.name).toBe("watch");
+      const res = await legacyClient.callTool({ name: "status", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse(textOf(res))).toHaveProperty("openFollowups");
+    } finally {
+      await legacyClient.close().catch(() => {});
+    }
+  } finally {
     rmSync(primary, { recursive: true, force: true });
   }
 });

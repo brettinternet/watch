@@ -11,9 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  CLIENT_INFO_META_KEY,
+  Client,
+  InMemoryTransport,
+  PROTOCOL_VERSION_META_KEY,
+} from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { Config } from "./config";
 import { createRelayServer } from "../relay-server";
 import {
@@ -32,8 +38,8 @@ const BASE_CONFIG = {
 
 const FAKE_MCP_CHILD_SOURCE = `
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 
 const args = process.argv.slice(2);
@@ -360,10 +366,10 @@ test("relay MCP composes watch + proxied tools with lazy spawn, allowlist, secre
     expect(JSON.parse(textOf(second)).pid).toBe(payload.pid);
     expect(readFileSync(humSpawnLog, "utf8").trim().split("\n")).toHaveLength(1);
 
-    // 4. Allowlist enforcement: unallowlisted tool is rejected
-    const forbidden = await client.callTool({ name: "hum_forbidden", arguments: {} });
-    expect(forbidden.isError).toBe(true);
-    expect(textOf(forbidden)).toContain("hum_forbidden");
+    // 4. Allowlist enforcement: unallowlisted tool is rejected with -32602 ProtocolError
+    await expect(client.callTool({ name: "hum_forbidden", arguments: {} })).rejects.toThrow(
+      /hum_forbidden/,
+    );
 
     // 5. Output bounding: 32 KiB response is capped at <= 16 KiB with truncation notice
     const big = await client.callTool({ name: "hum_big", arguments: { bytes: 32_768 } });
@@ -571,5 +577,93 @@ test("relay standup_report honors mcp_tools block rules and scrubs results under
     await blocked.close();
     rmSync(scrubbed.dir, { recursive: true, force: true });
     rmSync(blocked.dir, { recursive: true, force: true });
+  }
+});
+
+test("relay-mcp serves server/discover and stateless 2026-07-28 requests alongside legacy 2025-era clients", async () => {
+  const dir = seedPrimary("");
+  const relayScript = resolve(import.meta.dir, "../relay-server.ts");
+  const baseEnv = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" };
+
+  try {
+    // 1. Modern 2026-07-28 over real stdio (server/discover + tools/call)
+    const modernClient = new Client(
+      { name: "relay-2026-test", version: "1" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+    );
+    const modernTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [relayScript, dir, "--no-slack"],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await modernClient.connect(modernTransport, { timeout: 10_000 });
+      const discovered = modernClient.getDiscoverResult();
+      expect(modernClient.getServerVersion()?.name).toBe("watch-relay");
+      expect(discovered?.supportedVersions).toContain("2026-07-28");
+      expect(discovered?.capabilities.extensions?.["io.modelcontextprotocol/tasks"]).toBeDefined();
+
+      const res = await modernClient.callTool({ name: "status", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse(textOf(res))).toHaveProperty("openFollowups");
+    } finally {
+      await modernClient.close().catch(() => {});
+    }
+
+    // 2. Stateless 2026-07-28 tools/call as the very first message (no prior discover/initialize)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const handle = createRelayServer({ primary: dir, noSlack: true, env: {} });
+    const stdio = serveStdio(() => handle.server, { transport: serverTransport });
+    try {
+      const reply = new Promise<Record<string, unknown>>((resolveMsg) => {
+        clientTransport.onmessage = (msg) => resolveMsg(msg as unknown as Record<string, unknown>);
+      });
+      await clientTransport.start();
+      await clientTransport.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "status",
+          arguments: {},
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "stateless-test", version: "1" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      });
+      const response = await reply;
+      expect(response.id).toBe(1);
+      expect(response.error).toBeUndefined();
+      const result = response.result as { content?: Array<{ type: string; text?: string }> };
+      expect(JSON.parse(result.content?.[0]?.text ?? "{}")).toHaveProperty("openFollowups");
+    } finally {
+      await Promise.allSettled([clientTransport.close(), stdio.close(), handle.close()]);
+    }
+
+    // 3. Legacy 2025-era over real stdio (initialize handshake + tools/call)
+    const legacyClient = new Client(
+      { name: "relay-legacy-test", version: "1" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    const legacyTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [relayScript, dir, "--no-slack"],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await legacyClient.connect(legacyTransport, { timeout: 10_000 });
+      expect(legacyClient.getServerVersion()?.name).toBe("watch-relay");
+      const res = await legacyClient.callTool({ name: "status", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse(textOf(res))).toHaveProperty("openFollowups");
+    } finally {
+      await legacyClient.close().catch(() => {});
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

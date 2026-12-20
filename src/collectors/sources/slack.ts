@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { z } from "zod";
 import { CommonSourceFields, floors } from "../../core/config";
 import { agentCacheDir, serverEnv } from "../../core/slack-env";
@@ -198,9 +198,7 @@ export async function callText(
   args: Record<string, unknown>,
 ): Promise<string> {
   for (let attempt = 0; ; attempt++) {
-    const result = await client.callTool({ name: tool, arguments: args }, undefined, {
-      timeout: TIMEOUT_MS,
-    });
+    const result = await client.callTool({ name: tool, arguments: args }, { timeout: TIMEOUT_MS });
     const text = (result.content as { type: string; text?: string }[])
       .flatMap((c) => (c.type === "text" && c.text ? [c.text] : []))
       .join("");

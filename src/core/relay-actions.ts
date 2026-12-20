@@ -6,8 +6,8 @@
  * Every invocation enforces strict target confinement against `.state/replies.json`, isolates
  * per-workspace credentials, and logs structured audit entries to `.state/mcp-audit.jsonl`.
  */
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Client } from "@modelcontextprotocol/client";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
   ACTION_KINDS,

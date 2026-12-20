@@ -7,9 +7,9 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Client } from "@modelcontextprotocol/client";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { channelIds } from "./actions";
 import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
@@ -1121,6 +1121,5 @@ if (import.meta.main) {
     console.error(parsed.error);
     process.exit(2);
   }
-  const server = createWatchServer(parsed);
-  await server.connect(new StdioServerTransport());
+  serveStdio(() => createWatchServer(parsed));
 }

@@ -4,7 +4,7 @@
  * relay MCP (`relay-actions.ts`). Every helper operates strictly on a pre-validated target from
  * `.state/replies.json` and uses only that source's isolated credentials.
  */
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { Client } from "@modelcontextprotocol/client";
 import { ghEnv, type ReplyTarget } from "./actions";
 import type { JiraSource } from "../collectors/sources/jira";
 import type { SlackSource } from "../collectors/sources/slack";

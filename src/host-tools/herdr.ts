@@ -11,7 +11,13 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import net from "node:net";
 import { basename, join, relative, resolve } from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
+import {
+  declaresTasksExtension,
+  type InMemoryTaskStore,
+  type TasksExtension,
+  type TaskToolResult,
+} from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
 import { appendAuditLog, type McpAuditEntry, mcpAuditPath } from "../core/audit";
 import {
@@ -148,6 +154,8 @@ export type RelayHerdrContext = {
   cfg: Config;
   env: Record<string, string | undefined>;
   run?: HerdrRunner;
+  tasks?: TasksExtension;
+  taskStore?: InMemoryTaskStore;
   boundResult: (result: ToolResult) => ToolResult;
   recordAudit: (
     tool: string,
@@ -551,6 +559,32 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     return pane;
   };
 
+  const execLongRunningTool = async (
+    tool: string,
+    reqCtx: ServerContext,
+    fn: () => Promise<unknown>,
+    opts: { mutating?: boolean } = {},
+  ): Promise<ToolResult | TaskToolResult> => {
+    if (ctx.tasks && ctx.taskStore && declaresTasksExtension(reqCtx)) {
+      const created = await ctx.tasks.create(reqCtx, { context: { tool } });
+      const handle = ctx.taskStore.handle(created.taskId);
+      void (async () => {
+        try {
+          await handle.status(`Running ${tool}`);
+          const result = await execTool(tool, fn, opts);
+          await handle.complete(result);
+        } catch (e) {
+          await handle.fail({
+            code: -32603,
+            message: ctx.redactError(e instanceof Error ? e.message : String(e)),
+          });
+        }
+      })();
+      return created;
+    }
+    return execTool(tool, fn, opts);
+  };
+
   server.registerTool(
     "herdr_open",
     {
@@ -564,9 +598,10 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
         branch: z.string().min(1).max(128).optional(),
       },
     },
-    async (args) =>
-      execTool(
+    async (args, reqCtx) =>
+      execLongRunningTool(
         "herdr_open",
+        reqCtx,
         async () => {
           const cwd = await assertAllowedCwd(args.cwd, roots);
           const label = args.label ? assertSafePositional(args.label, "label") : undefined;
@@ -618,9 +653,10 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
         branch: z.string().min(1).max(128).optional(),
       },
     },
-    async (args) =>
-      execTool(
+    async (args, reqCtx) =>
+      execLongRunningTool(
         "herdr_agent_start",
+        reqCtx,
         async () => {
           const name = assertValidAgentName(args.name);
           const kind = args.kind ?? herdr.default_kind;
@@ -709,9 +745,10 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
         prompt: z.string().min(1).max(8000),
       },
     },
-    async (args) =>
-      execTool(
+    async (args, reqCtx) =>
+      execLongRunningTool(
         "herdr_agent_prompt",
+        reqCtx,
         async () => {
           const snap = await snapshot();
           const target = resolveTarget(snap, args);

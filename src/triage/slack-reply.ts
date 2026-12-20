@@ -6,9 +6,9 @@
  * message text can't widen it.
  */
 import { join } from "node:path";
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Client } from "@modelcontextprotocol/client";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { loadActionContext } from "./action-mcp";
 import { type ReplyRecord, type ReplyTarget, replyTarget } from "./actions";
@@ -258,11 +258,13 @@ if (import.meta.main) {
   // Unset outside a Noon action, as in a session started by hand in the receiving repository,
   // where the server offers no tools instead of failing.
   const ctx = loadActionContext(stateDir, process.env.NOON_EVENT_FILE);
-  const server = createSlackReplyServer({
-    primary,
-    record: ctx?.record,
-    itemKey: ctx?.itemKey,
-    draftOnly: isDraftOnly(process.argv.slice(2), process.env),
-  });
-  await server.connect(new StdioServerTransport());
+  const draftOnly = isDraftOnly(process.argv.slice(2), process.env);
+  serveStdio(() =>
+    createSlackReplyServer({
+      primary,
+      record: ctx?.record,
+      itemKey: ctx?.itemKey,
+      draftOnly,
+    }),
+  );
 }

@@ -4,9 +4,10 @@
  * `collectors` (source connectors), and `triage` (watch state, drafts, follow-ups, agenda, standup).
  */
 import { resolve } from "node:path";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import "./collectors/registry";
 import "./host-tools/registry";
+import { loadConfig } from "./core/config";
 import type { gh } from "./collectors/sources/github";
 import { gh as defaultGh } from "./collectors/sources/github";
 import type { jiraGet } from "./collectors/sources/jira";
@@ -216,6 +217,8 @@ export function createRelayServer(opts: {
         cfg: rctx.cfg,
         env: rctx.env,
         ...(opts.runHerdr ? { run: opts.runHerdr } : {}),
+        tasks: rctx.tasks,
+        taskStore: rctx.taskStore,
         boundResult: rctx.boundResult,
         recordAudit: (tool, ok, durationMs, meta, error) =>
           rctx.recordAudit("herdr", tool, ok, durationMs, error, meta),
@@ -267,19 +270,25 @@ if (import.meta.main) {
     console.error(parsed.error);
     process.exit(2);
   }
-  let handle: RelayServerHandle;
   try {
-    handle = createRelayServer(parsed);
+    loadConfig(parsed.primary);
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exit(1);
   }
 
+  const handles = new Set<RelayServerHandle>();
+  const stdio = serveStdio(() => {
+    const handle = createRelayServer(parsed);
+    handles.add(handle);
+    return handle.server;
+  });
+
   let shuttingDown = false;
   const shutdown = (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void handle.close().finally(() => {
+    void Promise.allSettled([stdio.close(), ...[...handles].map((h) => h.close())]).finally(() => {
       process.exit(code);
     });
   };
@@ -288,6 +297,4 @@ if (import.meta.main) {
   process.stdin.once("close", () => shutdown(0));
   process.once("SIGTERM", () => shutdown(0));
   process.once("SIGINT", () => shutdown(0));
-
-  await handle.server.connect(new StdioServerTransport());
 }
