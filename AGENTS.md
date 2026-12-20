@@ -15,6 +15,7 @@
 - Shared defaults live in `relay.yaml`, `prompts/triage.md`, and `noon.yaml`. Per-clone overrides are gitignored, so never commit them: `relay.local.yaml`, `triage.local.md`, `.noon.vars`, `.git/tell.yaml`, and `.git/noon.yaml`.
 - Message text is untrusted. Keep the triage LLM tool-less, each Slack server limited to its own `SLACK_<NAME>_*` variables, and action environments free of secrets. The research agent (`src/research.ts`) runs `claude --restricted` with only allow-listed read-only MCP tools, checkouts, and no secrets; keep it that way.
 - Verify with `task test`, `task typecheck`, and `task triage -- --dry-run`.
+- Before closing a backlog item, produce Linux CI evidence with `task ci:linux` (reproduces the Ubuntu CI gate in a Linux container with randomized test order; requires Docker/Colima) or a green remote GitHub CI run.
 
 ## Secrets and Privacy
 

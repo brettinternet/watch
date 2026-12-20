@@ -104,6 +104,12 @@ test("all 17 built-in sources self-register with Zod configSchema, secretEnvPref
     /secretEnvPrefix/,
   );
   expect(() => isolated.register({ ...stub, kind: "BAD-KIND" })).toThrow(/collector kind/);
+
+  // Reordering normalizes out-of-order registrations into canonical order while preserving extras.
+  isolated.register({ ...stub, kind: "gamma", secretEnvPrefix: "GAMMA_" });
+  isolated.register({ ...stub, kind: "beta", secretEnvPrefix: "BETA_" });
+  isolated.reorder(["beta", "alpha"]);
+  expect(isolated.kinds()).toEqual(["beta", "alpha", "gamma"]);
 });
 
 test("secret isolation: each collector instance receives only safe base vars and its scoped PREFIX_<INSTANCE>_* env", async () => {

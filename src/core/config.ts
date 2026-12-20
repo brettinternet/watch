@@ -153,6 +153,25 @@ export function registeredSourceKinds(): string[] {
   return [...sourceSchemas.keys()];
 }
 
+/** Reorders registered source schemas so `kinds` appear first in canonical order, preserving any others after them. */
+export function reorderSourceSchemas(kinds: readonly string[]): void {
+  const ordered: [string, z.ZodType][] = [];
+  const seen = new Set<string>();
+  for (const kind of kinds) {
+    if (seen.has(kind)) continue;
+    const schema = sourceSchemas.get(kind);
+    if (schema) {
+      ordered.push([kind, schema]);
+      seen.add(kind);
+    }
+  }
+  for (const [kind, schema] of sourceSchemas) {
+    if (!seen.has(kind)) ordered.push([kind, schema]);
+  }
+  sourceSchemas.clear();
+  for (const [kind, schema] of ordered) sourceSchemas.set(kind, schema);
+}
+
 const CollectorsSchema = z.preprocess(
   (v) => (v === null ? {} : v),
   z

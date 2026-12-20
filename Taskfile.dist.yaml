@@ -275,6 +275,30 @@ tasks:
       - task: security
       - task: check
 
+  ci:linux:
+    desc: Reproduce the Ubuntu CI gate locally inside a Linux container (requires running Docker daemon)
+    preconditions:
+      - sh: docker info >/dev/null 2>&1
+        msg: Docker daemon is not running; start Docker/Colima first (e.g. `colima start`)
+    cmds:
+      - task: security
+      - mise exec prettier -- prettier --check .
+      - |
+        bun_ver=$(awk -F'"' '/^bun =/{print $2}' "{{.ROOT_DIR}}/mise.toml")
+        docker run --rm \
+          -v "{{.ROOT_DIR}}:/work:ro" \
+          -w /tmp/work \
+          "oven/bun:${bun_ver}" \
+          sh -ec '
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null
+            mkdir -p /tmp/work
+            tar -C /work --exclude=node_modules --exclude=.git --exclude=.state -cf - . | tar -C /tmp/work -xf -
+            bun install --frozen-lockfile
+            bun x tsc
+            bun test
+            bun test --randomize
+          '
+
   check:staged:
     desc: Run checks only for staged files
     aliases: [check-staged]
