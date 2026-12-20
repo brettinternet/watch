@@ -7,8 +7,8 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import {
   ghEnv,
@@ -500,11 +500,13 @@ if (import.meta.main) {
   const primary = process.argv[2]!;
   const stateDir = join(primary, ".state");
   const ctx = loadActionContext(stateDir, process.env.NOON_EVENT_FILE);
-  const server = createActionServer({
-    primary,
-    record: ctx?.record,
-    itemKey: ctx?.itemKey,
-    draftOnly: isDraftOnly(process.argv.slice(2), process.env),
-  });
-  await server.connect(new StdioServerTransport());
+  const draftOnly = isDraftOnly(process.argv.slice(2), process.env);
+  serveStdio(() =>
+    createActionServer({
+      primary,
+      record: ctx?.record,
+      itemKey: ctx?.itemKey,
+      draftOnly,
+    }),
+  );
 }

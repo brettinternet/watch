@@ -11,10 +11,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { Config } from "../core/config";
-import { assertSafePositional, assertValidBranchName, herdrEnv } from "./herdr";
+import { assertSafePositional, assertValidBranchName, type HerdrRunner, herdrEnv } from "./herdr";
 import { createRelayServer } from "../relay-server";
 
 const BASE_CONFIG = {
@@ -350,5 +351,208 @@ test("mutations refuse when allowed_roots is empty", async () => {
     expect(h.calls).toHaveLength(0);
   } finally {
     await h.close();
+  }
+});
+
+test("long-running Herdr tools return task handles to Tasks-capable 2026-07-28 clients and stay synchronous for others", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-herdr-tasks-"));
+  const root = join(dir, "repo");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(
+    join(dir, "relay.yaml"),
+    JSON.stringify({
+      schema_version: 2,
+      host_tools: {
+        herdr: {
+          enabled: true,
+          allowed_roots: [root],
+          allow_mutations: true,
+        },
+      },
+    }),
+  );
+
+  const runHerdr: HerdrRunner = async (argv) => {
+    const cmd = argv.slice(3);
+    if (cmd[0] === "api" && cmd[1] === "snapshot") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          result: {
+            snapshot: {
+              focused_workspace_id: "w1",
+              focused_pane_id: "w1:p9",
+              workspaces: [{ workspace_id: "w1", label: "repo" }],
+              panes: [
+                {
+                  pane_id: "w1:p2",
+                  tab_id: "w1:t1",
+                  workspace_id: "w1",
+                  cwd: root,
+                  agent: "pi",
+                  agent_status: "idle",
+                  focused: false,
+                },
+              ],
+              agents: [
+                {
+                  name: "worker",
+                  agent: "pi",
+                  agent_status: "idle",
+                  pane_id: "w1:p2",
+                  tab_id: "w1:t1",
+                  workspace_id: "w1",
+                  cwd: root,
+                  focused: false,
+                },
+              ],
+            },
+          },
+        }),
+        stderr: "",
+      };
+    }
+    if (cmd[0] === "worktree" && cmd[1] === "create") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ result: { workspace_id: "w1", root_pane: { pane_id: "w1:p2" } } }),
+        stderr: "",
+      };
+    }
+    if (cmd[0] === "workspace" && cmd[1] === "create") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ result: { workspace_id: "w1", root_pane: { pane_id: "w1:p2" } } }),
+        stderr: "",
+      };
+    }
+    return { exitCode: 0, stdout: JSON.stringify({ result: { ok: true } }), stderr: "" };
+  };
+
+  try {
+    // 1. 2026-07-28 client with TasksClientExtension receives task handles for long-running tools
+    {
+      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      const stdio = serveStdio(() => handle.server, { transport: s });
+      const tasksClient = new TasksClientExtension();
+      const client = new Client(
+        { name: "herdr-tasks-client", version: "1" },
+        {
+          versionNegotiation: { mode: { pin: "2026-07-28" } },
+          extensions: [tasksClient],
+        },
+      );
+      try {
+        await client.connect(c);
+        expect(
+          client.getDiscoverResult()?.capabilities.extensions?.["io.modelcontextprotocol/tasks"],
+        ).toBeDefined();
+
+        // herdr_agent_start returns a task handle and settles completed
+        const startOutcome = await tasksClient.callTool({
+          name: "herdr_agent_start",
+          arguments: { name: "worker", cwd: root, worktree: false, prompt: "run checks" },
+        });
+        expect(startOutcome.kind).toBe("task");
+        if (startOutcome.kind !== "task") throw new Error("expected task outcome");
+        const startDone = await tasksClient.waitFor(startOutcome.task.taskId, {
+          pollIntervalMs: 10,
+        });
+        expect(startDone.status).toBe("completed");
+        if (startDone.status !== "completed") throw new Error("expected completed task");
+        expect(startDone.result.isError).toBeFalsy();
+        const startBlocks = startDone.result.content as Array<{ type: string; text?: string }>;
+        const startText = startBlocks[0]?.type === "text" ? (startBlocks[0].text ?? "") : "";
+        expect(JSON.parse(startText)).toMatchObject({
+          name: "worker",
+          kind: "pi",
+          pane_id: "w1:p2",
+          worktree: false,
+          prompted: true,
+        });
+
+        // herdr_open returns a task handle and settles completed
+        const openOutcome = await tasksClient.callTool({
+          name: "herdr_open",
+          arguments: { cwd: root, branch: "feat/tasks", worktree: true },
+        });
+        expect(openOutcome.kind).toBe("task");
+        if (openOutcome.kind !== "task") throw new Error("expected task outcome");
+        const openDone = await tasksClient.waitFor(openOutcome.task.taskId, { pollIntervalMs: 10 });
+        expect(openDone.status).toBe("completed");
+
+        // herdr_agent_prompt returns a task handle and settles completed
+        const promptOutcome = await tasksClient.callTool({
+          name: "herdr_agent_prompt",
+          arguments: { name: "worker", prompt: "status?" },
+        });
+        expect(promptOutcome.kind).toBe("task");
+        if (promptOutcome.kind !== "task") throw new Error("expected task outcome");
+        const promptDone = await tasksClient.waitFor(promptOutcome.task.taskId, {
+          pollIntervalMs: 10,
+        });
+        expect(promptDone.status).toBe("completed");
+
+        // Fast read-only herdr_snapshot stays synchronous
+        const snapOutcome = await tasksClient.callTool({
+          name: "herdr_snapshot",
+          arguments: {},
+        });
+        expect(snapOutcome.kind).toBe("result");
+      } finally {
+        await Promise.allSettled([client.close(), stdio.close(), handle.close()]);
+      }
+    }
+
+    // 2. 2026-07-28 client WITHOUT Tasks extension gets synchronous result
+    {
+      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      const stdio = serveStdio(() => handle.server, { transport: s });
+      const client = new Client(
+        { name: "herdr-no-tasks-client", version: "1" },
+        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+      );
+      try {
+        await client.connect(c);
+        const res = await client.callTool({
+          name: "herdr_agent_start",
+          arguments: { name: "worker", cwd: root, worktree: false },
+        });
+        expect(res.isError).toBeFalsy();
+        const text =
+          Array.isArray(res.content) && res.content[0]?.type === "text" ? res.content[0].text : "";
+        expect(JSON.parse(text)).toMatchObject({ name: "worker", pane_id: "w1:p2" });
+      } finally {
+        await Promise.allSettled([client.close(), stdio.close(), handle.close()]);
+      }
+    }
+
+    // 3. Legacy 2025-era client gets synchronous result
+    {
+      const handle = createRelayServer({ primary: dir, noSlack: true, env: {}, runHerdr });
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      const stdio = serveStdio(() => handle.server, { transport: s });
+      const client = new Client(
+        { name: "herdr-legacy-client", version: "1" },
+        { versionNegotiation: { mode: "legacy" } },
+      );
+      try {
+        await client.connect(c);
+        const res = await client.callTool({
+          name: "herdr_agent_start",
+          arguments: { name: "worker", cwd: root, worktree: false },
+        });
+        expect(res.isError).toBeFalsy();
+        const text =
+          Array.isArray(res.content) && res.content[0]?.type === "text" ? res.content[0].text : "";
+        expect(JSON.parse(text)).toMatchObject({ name: "worker", pane_id: "w1:p2" });
+      } finally {
+        await Promise.allSettled([client.close(), stdio.close(), handle.close()]);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

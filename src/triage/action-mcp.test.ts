@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { join, resolve } from "node:path";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { type ActionServerOpts, createActionServer, ghEnv, loadActionRecord } from "./action-mcp";
 import type { Replies, ReplyRecord } from "./actions";
 import { Config } from "../core/config";
@@ -345,4 +345,75 @@ test("ghEnv strips tracker and notification secrets while keeping GH_* and GITHU
     GH_TOKEN: "gh_tok",
     GITHUB_HOST: "github.example.com",
   });
+});
+
+test("action-mcp serves server/discover and 2026-07-28 requests alongside legacy 2025-era clients", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-action-mcp-dual-"));
+  const stateDir = join(root, ".state");
+  mkdirSync(stateDir, { recursive: true });
+  const eventFile = join(root, "event.json");
+  writeState(join(stateDir, "replies.json"), {
+    "item-dual": {
+      at: Date.now(),
+      targets: [],
+      keys: ["eng:n1"],
+    },
+  });
+  writeFileSync(eventFile, JSON.stringify({ key: "item-dual" }));
+
+  const actionScript = resolve(import.meta.dir, "action-mcp.ts");
+  const baseEnv = {
+    PATH: process.env.PATH ?? "",
+    HOME: process.env.HOME ?? "",
+    NOON_EVENT_FILE: eventFile,
+  };
+
+  try {
+    // Modern 2026-07-28
+    const modernClient = new Client(
+      { name: "action-2026-test", version: "1" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+    );
+    const modernTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [actionScript, root],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await modernClient.connect(modernTransport, { timeout: 10_000 });
+      const discovered = modernClient.getDiscoverResult();
+      expect(modernClient.getServerVersion()?.name).toBe("action-mcp");
+      expect(discovered?.supportedVersions).toContain("2026-07-28");
+
+      const res = await modernClient.callTool({ name: "dismiss", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(textOf(res)).toContain("No open follow-up");
+    } finally {
+      await modernClient.close().catch(() => {});
+    }
+
+    // Legacy 2025-era
+    const legacyClient = new Client(
+      { name: "action-legacy-test", version: "1" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    const legacyTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [actionScript, root],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await legacyClient.connect(legacyTransport, { timeout: 10_000 });
+      expect(legacyClient.getServerVersion()?.name).toBe("action-mcp");
+      const res = await legacyClient.callTool({ name: "dismiss", arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(textOf(res)).toContain("No open follow-up");
+    } finally {
+      await legacyClient.close().catch(() => {});
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

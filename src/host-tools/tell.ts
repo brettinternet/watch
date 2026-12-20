@@ -4,7 +4,7 @@
  * validates URLs/tags strictly, fails closed when disabled or `--read-only`,
  * scrubs under core egress policy, and logs to mode-0600 `.state/mcp-audit.jsonl`.
  */
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { effectiveEgress, registerHostToolSchema } from "../core/config";
 import { resolveEgressMode, scrubText } from "../core/egress";

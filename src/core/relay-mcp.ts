@@ -6,10 +6,11 @@
  * `.state/mcp-audit.jsonl`, and tears down all spawned children on stdin EOF, SIGTERM, or SIGINT.
  */
 import { join, resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { McpServer } from "@modelcontextprotocol/server";
+import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import {
   appendAuditLog,
@@ -241,6 +242,8 @@ export type RelayServerHandle = {
 
 export type RelayToolRegistrationContext = {
   server: McpServer;
+  tasks: TasksExtension;
+  taskStore: InMemoryTaskStore;
   primary: string;
   stateDir: string;
   cfg: Config;
@@ -326,9 +329,17 @@ export function createCoreRelayServer(opts: {
   let closed = false;
   const egress = effectiveEgress(cfg.node);
 
-  const server = new McpServer({ name: "watch-relay", version: "1" });
+  const taskStore = new InMemoryTaskStore({ now });
+  const tasks = new TasksExtension(taskStore, { defaultPollIntervalMs: 500 });
+  closeHandlers.push(async () => {
+    taskStore.close();
+  });
+
+  const server = new McpServer({ name: "watch-relay", version: "1" }, { extensions: [tasks] });
   opts.registerTools?.({
     server,
+    tasks,
+    taskStore,
     primary: opts.primary,
     stateDir,
     cfg,
@@ -414,7 +425,6 @@ export function createCoreRelayServer(opts: {
             const client = await getClient();
             const raw = await client.callTool(
               { name: toolName, arguments: args as Record<string, unknown> },
-              undefined,
               { timeout: proxyCfg.timeout },
             );
             const rawContent = Array.isArray(raw.content)
@@ -527,19 +537,25 @@ if (import.meta.main) {
     console.error(parsed.error);
     process.exit(2);
   }
-  let handle: RelayServerHandle;
   try {
-    handle = createCoreRelayServer(parsed);
+    loadConfig(parsed.primary);
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exit(1);
   }
 
+  const handles = new Set<RelayServerHandle>();
+  const stdio = serveStdio(() => {
+    const handle = createCoreRelayServer(parsed);
+    handles.add(handle);
+    return handle.server;
+  });
+
   let shuttingDown = false;
   const shutdown = (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void handle.close().finally(() => {
+    void Promise.allSettled([stdio.close(), ...[...handles].map((h) => h.close())]).finally(() => {
       process.exit(code);
     });
   };
@@ -548,6 +564,4 @@ if (import.meta.main) {
   process.stdin.once("close", () => shutdown(0));
   process.once("SIGTERM", () => shutdown(0));
   process.once("SIGINT", () => shutdown(0));
-
-  await handle.server.connect(new StdioServerTransport());
 }

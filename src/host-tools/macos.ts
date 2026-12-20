@@ -8,7 +8,7 @@ import { constants, existsSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { expand, registerHostToolSchema } from "../core/config";
 import type { ToolResult } from "../core/types";
