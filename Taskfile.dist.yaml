@@ -34,27 +34,27 @@ tasks:
 
   followups:
     desc: List open follow-ups; `-- done <id>` dismisses one, `-- snooze <id> 1d` defers it
-    cmd: mise exec bun -- bun src/followups.ts {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/triage/followups.ts {{.CLI_ARGS}}
 
   stats:
     desc: Summarize `.state/runs.jsonl` telemetry (default `--days 7`)
-    cmd: mise exec bun -- bun src/stats.ts {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/triage/stats.ts {{.CLI_ARGS}}
 
   inbox:
     desc: Browse recent triaged items and skipped-signal audit from `.state/inbox.json`
-    cmd: mise exec bun -- bun src/inbox.ts {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/triage/inbox.ts {{.CLI_ARGS}}
 
   pause:
     desc: Pause triage locally (`-- <duration> [--all] [--reason "..."]`, or no args for status)
-    cmd: mise exec bun -- bun src/pause.ts {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/core/pause.ts {{.CLI_ARGS}}
 
   resume:
     desc: Clear an active local pause
-    cmd: mise exec bun -- bun src/pause.ts --resume {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/core/pause.ts --resume {{.CLI_ARGS}}
 
   relay:lease:
     desc: Manage upstream agent consumer lease (`-- renew --ttl 15m --passthrough emergency [--consumer agent] | status | clear`)
-    cmd: mise exec bun -- bun src/lease.ts {{.CLI_ARGS}}
+    cmd: mise exec bun -- bun src/core/lease.ts {{.CLI_ARGS}}
 
   relay:mcp:
     desc: Serve unified host relay MCP over stdio (watch tools + allowlisted local proxies); `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
@@ -79,17 +79,17 @@ tasks:
         if command -v mise >/dev/null 2>&1; then
           exec mise exec -- varlock run --no-redact-stdout --filter "$filter" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
           exec varlock run --no-redact-stdout --filter "$filter" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       else
         if command -v mise >/dev/null 2>&1; then
-          exec mise exec -- bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec mise exec -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
-          exec bun src/relay-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       fi
 
@@ -104,17 +104,17 @@ tasks:
         if command -v mise >/dev/null 2>&1; then
           exec mise exec -- varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
           exec varlock run --no-redact-stdout --filter "AGENT_INBOX_TOKEN,WATCH_RELAY_TOKEN" \
             -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       else
         if command -v mise >/dev/null 2>&1; then
-          exec mise exec -- bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec mise exec -- bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         else
-          exec bun src/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          exec bun src/host-tools/relay-herdr-forwarder.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
         fi
       fi
 
@@ -127,15 +127,15 @@ tasks:
     cmd: |
       case " {{.CLI_ARGS}} " in
         *" --no-slack "*)
-          mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          mise exec -- bun src/triage/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
           ;;
         *)
           if [ "${WATCH_MCP_SLACK:-}" != "false" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
             mise exec -- varlock run --no-redact-stdout --filter "SLACK_*" \
               -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-              -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+              -- bun src/triage/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
           else
-            mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+            mise exec -- bun src/triage/watch-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
           fi
           ;;
       esac
@@ -146,7 +146,7 @@ tasks:
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: mise exec -- bun src/watch-mcp.ts "{{.PRIMARY}}" --read-only --no-slack {{.CLI_ARGS}}
+    cmd: mise exec -- bun src/triage/watch-mcp.ts "{{.PRIMARY}}" --read-only --no-slack {{.CLI_ARGS}}
 
   drafts:
     desc: Review, edit, approve, or discard staged drafts (`.state/drafts.json`)
@@ -158,14 +158,14 @@ tasks:
       if [ -f "{{.PRIMARY}}/.env.local" ]; then
         mise exec -- varlock run --no-redact-stdout \
           -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-          -- bun src/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
+          -- bun src/triage/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
       else
-        mise exec -- bun src/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
+        mise exec -- bun src/triage/drafts.ts --root "{{.PRIMARY}}" {{.CLI_ARGS}}
       fi
 
   doctor:
     desc: Check setup, credentials, and scheduler state without side effects
-    cmd: "{{.ENV_RUN}} -- bun src/doctor.ts"
+    cmd: "{{.ENV_RUN}} -- bun src/triage/doctor.ts"
     preconditions:
       - sh: test -f .env.local
         msg: .env.local is missing; run task init
@@ -180,9 +180,9 @@ tasks:
       if [ -f "{{.PRIMARY}}/.env.local" ]; then
         mise exec -- varlock run --no-redact-stdout --filter "SLACK_*,PUSHOVER_*" \
           -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-          -- bun src/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          -- bun src/triage/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       else
-        mise exec -- bun src/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        mise exec -- bun src/triage/slack-reply.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       fi
 
   action:mcp:
@@ -195,9 +195,9 @@ tasks:
       if [ -f "{{.PRIMARY}}/.env.local" ]; then
         mise exec -- varlock run --no-redact-stdout --filter "LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*" \
           -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-          -- bun src/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+          -- bun src/triage/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       else
-        mise exec -- bun src/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
+        mise exec -- bun src/triage/action-mcp.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
       fi
 
   test:

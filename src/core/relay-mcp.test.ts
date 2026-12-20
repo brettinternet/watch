@@ -1,0 +1,604 @@
+import { expect, test } from "bun:test";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Config } from "./config";
+import { createRelayServer } from "../relay-server";
+import {
+  appendAuditLog,
+  boundText,
+  DEFAULT_MAX_OUTPUT_BYTES,
+  type McpAuditEntry,
+  mcpAuditPath,
+  parseRelayMcpArgs,
+  proxyEnv,
+} from "./relay-mcp";
+
+const BASE_CONFIG = {
+  version: 1 as const,
+  llm: {},
+  categories: { fyi: "fyi" },
+  notify: {},
+};
+
+const FAKE_MCP_CHILD_SOURCE = `
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+const args = process.argv.slice(2);
+const flag = (name) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+
+const spawnLog = flag("--spawn-log");
+const failOnceFile = flag("--fail-once");
+if (spawnLog) appendFileSync(spawnLog, String(process.pid) + "\\n");
+
+if (failOnceFile && !existsSync(failOnceFile)) {
+  writeFileSync(failOnceFile, "failed-once");
+  console.error("transient startup failure");
+  process.exit(1);
+}
+
+const server = new McpServer({ name: "fake-child", version: "1" });
+
+server.registerTool(
+  "status",
+  { description: "Return pid, cwd, env keys, and echo args", inputSchema: z.looseObject({}) },
+  (toolArgs) => ({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          pid: process.pid,
+          cwd: process.cwd(),
+          env: process.env,
+          args: toolArgs,
+        }),
+      },
+    ],
+  }),
+);
+
+server.registerTool(
+  "big",
+  { description: "Return a large payload", inputSchema: z.looseObject({}) },
+  (toolArgs) => {
+    const bytes = typeof toolArgs.bytes === "number" ? toolArgs.bytes : 32768;
+    return { content: [{ type: "text", text: "A".repeat(bytes) }] };
+  },
+);
+
+server.registerTool(
+  "fail",
+  { description: "Return an error echoing input", inputSchema: z.looseObject({}) },
+  (toolArgs) => ({
+    content: [{ type: "text", text: "child error: " + String(toolArgs.detail ?? "boom") }],
+    isError: true,
+  }),
+);
+
+server.registerTool(
+  "forbidden",
+  { description: "Not allowlisted", inputSchema: z.looseObject({}) },
+  () => ({ content: [{ type: "text", text: "should never run" }] }),
+);
+
+process.stdin.once("end", () => process.exit(0));
+process.stdin.once("close", () => process.exit(0));
+process.once("SIGTERM", () => process.exit(0));
+
+await server.connect(new StdioServerTransport());
+`;
+
+function writeFakeChild(dir: string): string {
+  const scriptPath = join(dir, "fake-mcp-child.ts");
+  writeFileSync(scriptPath, FAKE_MCP_CHILD_SOURCE);
+  return scriptPath;
+}
+
+function seedPrimary(localYaml: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "watch-relay-mcp-test-"));
+  mkdirSync(join(dir, ".state"), { recursive: true });
+  copyFileSync(resolve(import.meta.dir, "../..", "triage.yaml"), join(dir, "triage.yaml"));
+  writeFileSync(join(dir, "triage.local.yaml"), localYaml);
+  return dir;
+}
+
+function textOf(result: Awaited<ReturnType<Client["callTool"]>>): string {
+  const content = result.content as { type: string; text?: string }[];
+  return content.map((c) => c.text ?? "").join("\n");
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await Bun.sleep(40);
+  }
+  return !isPidAlive(pid);
+}
+
+test("relay.mcp.proxies schema validates argv commands, exact allow_tools, collisions, and blocked env_passthrough", () => {
+  const valid = Config.parse({
+    ...BASE_CONFIG,
+    relay: {
+      mcp: {
+        proxies: {
+          hum: { command: ["hum", "mcp"], allow_tools: ["status", "list"] },
+          noon: { command: ["noon", "mcp"], allow_tools: ["list"], timeout: "10s" },
+          bl: {
+            command: ["mise", "exec", "backlog", "--", "bl", "mcp"],
+            cwd: "~/dev/ops",
+            allow_tools: ["show"],
+            env_passthrough: ["BACKLOG_DIR"],
+          },
+        },
+      },
+    },
+  });
+  expect(valid.relay?.mcp?.proxies.hum?.timeout).toBe(20_000);
+  expect(valid.relay?.mcp?.proxies.noon?.timeout).toBe(10_000);
+  expect(valid.relay?.mcp?.proxies.bl?.env_passthrough).toEqual(["BACKLOG_DIR"]);
+
+  const badCases: unknown[] = [
+    // Shell string command instead of argv
+    { relay: { mcp: { proxies: { hum: { command: "hum mcp", allow_tools: ["status"] } } } } },
+    // Empty command array
+    { relay: { mcp: { proxies: { hum: { command: [], allow_tools: ["status"] } } } } },
+    // Empty allow_tools
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: [] } } } } },
+    // Missing allow_tools
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"] } } } } },
+    // Wildcards and non-exact tool names
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["*"] } } } } },
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status*"] } } } } },
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["stat?s"] } } } } },
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a,b"] } } } } },
+    { relay: { mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["a b"] } } } } },
+    // Duplicate allow_tools
+    {
+      relay: {
+        mcp: { proxies: { hum: { command: ["hum", "mcp"], allow_tools: ["status", "status"] } } },
+      },
+    },
+    // Cross-proxy namespaced collision (a_b + c === a + b_c)
+    {
+      relay: {
+        mcp: {
+          proxies: {
+            a_b: { command: ["a"], allow_tools: ["c"] },
+            a: { command: ["b"], allow_tools: ["b_c"] },
+          },
+        },
+      },
+    },
+    // Blocked secret env vars in env_passthrough
+    {
+      relay: {
+        mcp: {
+          proxies: {
+            hum: {
+              command: ["hum", "mcp"],
+              allow_tools: ["status"],
+              env_passthrough: ["SLACK_ACME_XOXC_TOKEN"],
+            },
+          },
+        },
+      },
+    },
+    {
+      relay: {
+        token_env: "CUSTOM_RELAY_SECRET",
+        mcp: {
+          proxies: {
+            hum: {
+              command: ["hum", "mcp"],
+              allow_tools: ["status"],
+              env_passthrough: ["CUSTOM_RELAY_SECRET"],
+            },
+          },
+        },
+      },
+    },
+  ];
+
+  for (const bad of badCases) {
+    expect(() => Config.parse({ ...BASE_CONFIG, ...(bad as object) })).toThrow();
+  }
+});
+
+test("proxyEnv preserves safe base vars and passthrough while stripping all watch secrets", () => {
+  const env = proxyEnv(
+    {
+      PATH: "/usr/bin",
+      HOME: "/home/alice",
+      USER: "alice",
+      TMPDIR: "/tmp",
+      XDG_CONFIG_HOME: "/home/alice/.config",
+      LC_ALL: "en_US.UTF-8",
+      HUM_RUNTIME_DIR: "/run/hum",
+      NOON_STATE_DIR: "/var/noon",
+      SAFE_CUSTOM: "ok",
+      UNLISTED_VAR: "nope",
+      SLACK_ACME_XOXC_TOKEN: "xoxc-secret",
+      PUSHOVER_TOKEN: "push-secret",
+      LINEAR_API_KEY: "lin-secret",
+      JIRA_API_TOKEN: "jira-secret",
+      GITHUB_TOKEN: "ghp-secret",
+      WATCH_RELAY_TOKEN: "relay-secret",
+      WATCH_HEARTBEAT_URL: "https://hc-ping.com/secret",
+      CUSTOM_RELAY_TOK: "custom-secret",
+    },
+    ["SAFE_CUSTOM", "SLACK_ACME_XOXC_TOKEN", "WATCH_RELAY_TOKEN", "CUSTOM_RELAY_TOK"],
+    {
+      enabled: false,
+      token_env: "CUSTOM_RELAY_TOK",
+      timeout: 8000,
+      passthrough_priority: "emergency",
+      min_priority: "low",
+      triage_mode: "full",
+    },
+  );
+  expect(env).toEqual({
+    PATH: "/usr/bin",
+    HOME: "/home/alice",
+    USER: "alice",
+    TMPDIR: "/tmp",
+    XDG_CONFIG_HOME: "/home/alice/.config",
+    LC_ALL: "en_US.UTF-8",
+    HUM_RUNTIME_DIR: "/run/hum",
+    NOON_STATE_DIR: "/var/noon",
+    SAFE_CUSTOM: "ok",
+  });
+});
+
+test("relay MCP composes watch + proxied tools with lazy spawn, allowlist, secret stripping, output bounding, audit log, and failure eviction", async () => {
+  const dir = seedPrimary("");
+  const script = writeFakeChild(dir);
+  const humSpawnLog = join(dir, "hum-spawns.log");
+  const noonSpawnLog = join(dir, "noon-spawns.log");
+  const noonFailOnce = join(dir, "noon-fail-once");
+  const workCwd = join(dir, "ops-cwd");
+  mkdirSync(workCwd);
+
+  writeFileSync(
+    join(dir, "triage.local.yaml"),
+    JSON.stringify({
+      relay: {
+        mcp: {
+          proxies: {
+            hum: {
+              command: [process.execPath, script, "--spawn-log", humSpawnLog],
+              cwd: workCwd,
+              allow_tools: ["status", "big", "fail"],
+              env_passthrough: ["SAFE_EXTRA"],
+              timeout: "10s",
+            },
+            noon: {
+              command: [
+                process.execPath,
+                script,
+                "--spawn-log",
+                noonSpawnLog,
+                "--fail-once",
+                noonFailOnce,
+              ],
+              allow_tools: ["status"],
+              timeout: "10s",
+            },
+          },
+        },
+      },
+    }),
+  );
+
+  const now = Date.parse("2026-06-10T15:00:00Z");
+  const handle = createRelayServer({
+    primary: dir,
+    noSlack: true,
+    now: () => now,
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      SAFE_EXTRA: "allowed-val",
+      SLACK_ACME_XOXC_TOKEN: "xoxc-super-secret-token",
+      PUSHOVER_TOKEN: "push-super-secret",
+      LINEAR_API_KEY: "lin-super-secret",
+      JIRA_API_TOKEN: "jira-super-secret",
+      GITHUB_TOKEN: "ghp-super-secret",
+      WATCH_RELAY_TOKEN: "relay-super-secret",
+    },
+  });
+
+  const client = new Client({ name: "relay-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([handle.server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    // 1. Composes watch tools + namespaced allowlisted proxy tools; excludes unallowlisted tools
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name);
+    expect(names).toContain("status");
+    expect(names).toContain("inbox_recent");
+    expect(names).toContain("hum_status");
+    expect(names).toContain("hum_big");
+    expect(names).toContain("hum_fail");
+    expect(names).toContain("noon_status");
+    expect(names).not.toContain("hum_forbidden");
+    expect(names).not.toContain("forbidden");
+
+    // 2. Lazy spawn: neither child has spawned after tools/list or watch tool call
+    const watchStatus = await client.callTool({ name: "status", arguments: {} });
+    expect(watchStatus.isError).toBeFalsy();
+    expect(existsSync(humSpawnLog)).toBe(false);
+    expect(existsSync(noonSpawnLog)).toBe(false);
+
+    // 3. Calling allowlisted tool spawns child once and strips secrets
+    const first = await client.callTool({ name: "hum_status", arguments: { ping: "hello" } });
+    expect(first.isError).toBeFalsy();
+    const payload = JSON.parse(textOf(first)) as {
+      pid: number;
+      cwd: string;
+      env: Record<string, string>;
+      args: Record<string, unknown>;
+    };
+    expect(payload.args).toEqual({ ping: "hello" });
+    expect(payload.env.SAFE_EXTRA).toBe("allowed-val");
+    for (const secretKey of [
+      "SLACK_ACME_XOXC_TOKEN",
+      "PUSHOVER_TOKEN",
+      "LINEAR_API_KEY",
+      "JIRA_API_TOKEN",
+      "GITHUB_TOKEN",
+      "WATCH_RELAY_TOKEN",
+    ]) {
+      expect(payload.env[secretKey]).toBeUndefined();
+    }
+
+    // Reuses already-spawned child on second call
+    const second = await client.callTool({ name: "hum_status", arguments: {} });
+    expect(JSON.parse(textOf(second)).pid).toBe(payload.pid);
+    expect(readFileSync(humSpawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // 4. Allowlist enforcement: unallowlisted tool is rejected
+    const forbidden = await client.callTool({ name: "hum_forbidden", arguments: {} });
+    expect(forbidden.isError).toBe(true);
+    expect(textOf(forbidden)).toContain("hum_forbidden");
+
+    // 5. Output bounding: 32 KiB response is capped at <= 16 KiB with truncation notice
+    const big = await client.callTool({ name: "hum_big", arguments: { bytes: 32_768 } });
+    expect(big.isError).toBeFalsy();
+    const bigText = textOf(big);
+    expect(Buffer.byteLength(bigText, "utf8")).toBeLessThanOrEqual(DEFAULT_MAX_OUTPUT_BYTES);
+    expect(bigText).toContain("[truncated: output exceeded 16384 bytes");
+
+    // 6. Failure eviction: noon fails on first spawn, retries cleanly on second call
+    const noonFail = await client.callTool({ name: "noon_status", arguments: {} });
+    expect(noonFail.isError).toBe(true);
+    const noonOk = await client.callTool({ name: "noon_status", arguments: {} });
+    expect(noonOk.isError).toBeFalsy();
+    expect(readFileSync(noonSpawnLog, "utf8").trim().split("\n")).toHaveLength(2);
+
+    // 7. Error audit redacts secret values
+    const failRes = await client.callTool({
+      name: "hum_fail",
+      arguments: { detail: "leaked xoxc-super-secret-token and relay-super-secret" },
+    });
+    expect(failRes.isError).toBe(true);
+
+    // Verify mode-0600 audit log entries and zero leaked secrets
+    const auditFile = mcpAuditPath(join(dir, ".state"));
+    expect(statSync(auditFile).mode & 0o777).toBe(0o600);
+    const rawAudit = readFileSync(auditFile, "utf8");
+    expect(rawAudit).not.toContain("xoxc-super-secret-token");
+    expect(rawAudit).not.toContain("relay-super-secret");
+    expect(rawAudit).toContain("[REDACTED]");
+
+    const entries = rawAudit
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as McpAuditEntry);
+    expect(entries.map((e) => `${e.server}:${e.tool}:${e.ok}`)).toEqual([
+      "watch:status:true",
+      "hum:status:true",
+      "hum:status:true",
+      "hum:big:true",
+      "noon:status:false",
+      "noon:status:true",
+      "hum:fail:false",
+    ]);
+    for (const entry of entries) {
+      expect(entry.at).toBe(new Date(now).toISOString());
+      expect(entry.duration_ms).toBeGreaterThanOrEqual(0);
+    }
+  } finally {
+    await Promise.all([client.close(), handle.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("relay-mcp stdio entrypoint emits strictly valid JSON-RPC on stdout and terminates spawned children on stdin EOF", async () => {
+  const dir = seedPrimary("");
+  const script = writeFakeChild(dir);
+  const spawnLog = join(dir, "bl-spawns.log");
+
+  writeFileSync(
+    join(dir, "triage.local.yaml"),
+    JSON.stringify({
+      relay: {
+        mcp: {
+          proxies: {
+            bl: {
+              command: [process.execPath, script, "--spawn-log", spawnLog],
+              allow_tools: ["status"],
+              timeout: "10s",
+            },
+          },
+        },
+      },
+    }),
+  );
+
+  const relayScript = resolve(import.meta.dir, "../relay-server.ts");
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [relayScript, dir, "--no-slack"],
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "",
+      WATCH_RELAY_TOKEN: "top-secret-relay-token",
+    },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "stdio-e2e-test", version: "1" });
+
+  let childPid: number | undefined;
+  try {
+    await client.connect(transport, { timeout: 10_000 });
+    const tools = await client.listTools();
+    expect(tools.tools.map((t) => t.name)).toContain("bl_status");
+    expect(existsSync(spawnLog)).toBe(false);
+
+    const res = await client.callTool({ name: "bl_status", arguments: {} });
+    expect(res.isError).toBeFalsy();
+    const parsed = JSON.parse(textOf(res)) as { pid: number; env: Record<string, string> };
+    childPid = parsed.pid;
+    expect(parsed.env.WATCH_RELAY_TOKEN).toBeUndefined();
+    expect(isPidAlive(childPid)).toBe(true);
+
+    // Closing the client transport closes relay-mcp's stdin (EOF); relay-mcp must terminate its child.
+    await client.close();
+    expect(await waitForPidExit(childPid)).toBe(true);
+  } finally {
+    if (childPid && isPidAlive(childPid)) {
+      try {
+        process.kill(childPid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+    await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("boundText handles multi-byte UTF-8 and appendAuditLog prunes expired entries when exceeding maxBytes", () => {
+  const emoji = "🔥".repeat(100); // 400 UTF-8 bytes
+  const bounded = boundText(emoji, 120);
+  expect(bounded.truncated).toBe(true);
+  expect(Buffer.byteLength(bounded.text, "utf8")).toBeLessThanOrEqual(120);
+  expect(bounded.text).not.toContain("\uFFFD");
+
+  const dir = mkdtempSync(join(tmpdir(), "watch-audit-prune-"));
+  const file = join(dir, ".state", "mcp-audit.jsonl");
+  const now = Date.parse("2026-06-10T15:00:00Z");
+  try {
+    appendAuditLog(
+      file,
+      {
+        at: new Date(now - 40 * 86_400_000).toISOString(),
+        server: "hum",
+        tool: "status",
+        ok: true,
+        duration_ms: 5,
+      },
+      { now, maxBytes: 10_000 },
+    );
+    const pruned = appendAuditLog(
+      file,
+      {
+        at: new Date(now).toISOString(),
+        server: "watch",
+        tool: "status",
+        ok: true,
+        duration_ms: 2,
+      },
+      { now, maxBytes: 50 },
+    );
+    expect(pruned).toBe(true);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!).server).toBe("watch");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, and rejects unknown flags", () => {
+  expect(parseRelayMcpArgs(["/tmp/watch", "--read-only", "--no-slack"])).toEqual({
+    primary: "/tmp/watch",
+    readOnly: true,
+    noSlack: true,
+  });
+  expect("error" in parseRelayMcpArgs(["--bogus"])).toBe(true);
+});
+
+test("relay standup_report honors mcp_tools block rules and scrubs results under egress", async () => {
+  const report = {
+    status: "ok" as const,
+    title: "Standup: Tue, Jun 9",
+    done: ["Merged api#1 Fix login for jane.doe@example.com"],
+    now: [],
+    failed: [],
+  };
+  const connect = async (local: object) => {
+    const dir = seedPrimary(JSON.stringify(local));
+    const handle = createRelayServer({
+      primary: dir,
+      noSlack: true,
+      env: {},
+      fetchStandup: async () => report,
+    });
+    const client = new Client({ name: "relay-test", version: "1" });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    await Promise.all([handle.server.connect(s), client.connect(c)]);
+    return { dir, client, close: () => Promise.all([client.close(), handle.close()]) };
+  };
+
+  const scrubbed = await connect({ relay: { egress: { default_mode: "scrub_local" } } });
+  const blocked = await connect({
+    relay: { egress: { rules: [{ mcp_tools: ["standup_report"], mode: "block" }] } },
+  });
+  try {
+    const names = (await scrubbed.client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("standup_report");
+    const ok = textOf(await scrubbed.client.callTool({ name: "standup_report", arguments: {} }));
+    expect(ok).toContain("Merged api#1");
+    expect(ok).not.toContain("jane.doe@example.com");
+
+    const refused = await blocked.client.callTool({ name: "standup_report", arguments: {} });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).not.toContain("Merged api#1");
+  } finally {
+    await scrubbed.close();
+    await blocked.close();
+    rmSync(scrubbed.dir, { recursive: true, force: true });
+    rmSync(blocked.dir, { recursive: true, force: true });
+  }
+});

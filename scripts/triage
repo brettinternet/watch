@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 scripts/deps
 exec mise exec -- varlock run -p "$PWD/.env.schema" -p "$PWD/.env.local" -- sh -c '
   status=0
-  bun src/main.ts "$@" || status=$?
+  bun src/triage/main.ts "$@" || status=$?
   dry_run=0
   for arg in "$@"; do
     [ "$arg" = "--dry-run" ] && dry_run=1
