@@ -5,10 +5,42 @@
  * so no credentials are handled and it no-ops when that tab isn't open. Message text is untrusted.
  */
 import { join, resolve } from "node:path";
-import type { AppleMailSource, MailSource, OutlookMailSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import { type CollectCtx, readState, type Signal, writeState } from "../signal";
 import type { Resolver } from "../resolver";
+
+const MailCommon = {
+  unread_only: z.boolean().default(true), // only unread mail; bounds how much is read each run
+  max_messages: z.number().int().positive().default(30),
+  ...CommonSourceFields,
+};
+export const appleMailConfigSchema = z
+  .object({ client: z.literal("apple"), ...MailCommon })
+  .strict();
+export type AppleMailSource = z.infer<typeof appleMailConfigSchema>;
+export const outlookMailConfigSchema = z
+  .object({
+    client: z.literal("outlook"),
+    url: z.url().default("https://outlook.cloud.microsoft/mail/"), // the signed-in tab to read
+    cdp: z.url().default("http://127.0.0.1:9222"), // Chrome DevTools endpoint
+    ...MailCommon,
+  })
+  .strict();
+export type OutlookMailSource = z.infer<typeof outlookMailConfigSchema>;
+export const mailConfigSchema = z.discriminatedUnion("client", [
+  appleMailConfigSchema,
+  outlookMailConfigSchema,
+]);
+export type MailSource = z.infer<typeof mailConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    mail: MailSource;
+  }
+}
 
 const APPLE_SCRIPT = resolve(import.meta.dir, "../../../scripts/mail-apple");
 const APPLE_TIMEOUT = 30_000;
@@ -377,3 +409,47 @@ async function collectOutlook(
   if (Object.keys(next).length || before) writeState(seenPath, next);
   return signals;
 }
+
+export const mailCollector: CollectorModule<MailSource> = {
+  kind: "mail",
+  configSchema: mailConfigSchema,
+  async collect(ctx) {
+    const signals = await collectMail(
+      ctx.instance,
+      ctx.config,
+      {
+        stateDir: ctx.stateDir,
+        env: ctx.env,
+        since: ctx.since,
+        vips: new Set(ctx.vips),
+        httpCache: ctx.httpCache,
+      },
+      { onRead: () => ctx.hooks?.onMailRead?.(ctx.instance) },
+    );
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `mail/${ctx.instance}`;
+    if (ctx.config.client === "apple") {
+      return [{ status: "ok", name, detail: "apple · reads Mail.app inboxes" }];
+    }
+    try {
+      const res = await fetch(`${ctx.config.cdp}/json/version`, {
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (res.ok)
+        return [{ status: "ok", name, detail: `outlook · DevTools at ${ctx.config.cdp}` }];
+      return [{ status: "warn", name, detail: `outlook · ${ctx.config.cdp} HTTP ${res.status}` }];
+    } catch {
+      return [
+        {
+          status: "warn",
+          name,
+          detail: `outlook · ${ctx.config.cdp} not reachable; start Chrome with --remote-debugging-port and open ${ctx.config.url}`,
+        },
+      ];
+    }
+  },
+};
+
+collectorRegistry.register(mailCollector);

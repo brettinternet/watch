@@ -12,6 +12,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadActionContext } from "./action-mcp";
 import { type ReplyRecord, type ReplyTarget, replyTarget } from "./actions";
+import "../collectors/registry";
 import { type Config, Duration, loadConfig } from "../core/config";
 import { formatDraftTarget, isDraftOnly, stageDraft } from "./drafts";
 import { type Followups, ledgerPath, settleKeys } from "./followups";

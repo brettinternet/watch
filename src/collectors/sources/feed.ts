@@ -1,7 +1,18 @@
 import { XMLParser } from "fast-xml-parser";
-import type { FeedSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { fetchConditional, type RetryOptions } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
+
+export const feedConfigSchema = z.object({ url: z.url(), ...CommonSourceFields }).strict();
+export type FeedSource = z.infer<typeof feedConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    feed: FeedSource;
+  }
+}
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -77,3 +88,17 @@ export function feedToSignals(name: string, xml: string): Signal[] {
     ];
   });
 }
+
+export const feedCollector: CollectorModule<FeedSource> = {
+  kind: "feed",
+  configSchema: feedConfigSchema,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectFeed(ctx.instance, ctx.config, {
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(feedCollector);

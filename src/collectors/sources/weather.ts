@@ -1,6 +1,17 @@
-import type { WeatherSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, Point } from "../../core/config";
 import { fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { Signal } from "../signal";
+
+export const weatherConfigSchema = z.object({ ...Point, ...CommonSourceFields }).strict();
+export type WeatherSource = z.infer<typeof weatherConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    weather: WeatherSource;
+  }
+}
 
 export type Alert = {
   id: string;
@@ -61,3 +72,15 @@ export function alertsToSignals(name: string, url: string, alerts: Alert[]): Sig
       };
     });
 }
+
+export const weatherCollector: CollectorModule<WeatherSource> = {
+  kind: "weather",
+  configSchema: weatherConfigSchema,
+  nonCritical: true,
+  async collect(ctx) {
+    const signals = await collectWeather(ctx.instance, ctx.config);
+    return { signals: signals.map(signalToNormalized) };
+  },
+};
+
+collectorRegistry.register(weatherCollector);

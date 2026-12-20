@@ -56,14 +56,14 @@ import {
   type Triaged,
 } from "../collectors/items";
 import { refreshOwners } from "../collectors/owners";
+import { type CollectorRuntimeHooks, collectorRegistry } from "../collectors/registry";
+import { advanceCursors, readCursors, runCollectors } from "../collectors/runner";
 import {
-  advance,
   type CollectCtx,
   type Collected,
   type Cursors,
   latest,
   nextCollected,
-  prune,
   readState,
   type Signal,
   type SourceFailures,
@@ -75,33 +75,19 @@ import {
   type Windows,
   writeState,
 } from "../collectors/signal";
-import { collectAirQuality } from "../collectors/sources/airquality";
-import { collectBetterstack } from "../collectors/sources/betterstack";
-import { collectCommand } from "../collectors/sources/command";
-import { collectDependabot } from "../collectors/sources/dependabot";
-import { collectEarthquake } from "../collectors/sources/earthquake";
-import { collectFeed } from "../collectors/sources/feed";
-import { collectGithub, type PrOutcome, prOutcome } from "../collectors/sources/github";
-import { collectHackernews } from "../collectors/sources/hackernews";
-import { collectJira, type JiraOutcome, jiraOutcome } from "../collectors/sources/jira";
-import { collectKev } from "../collectors/sources/kev";
-import { collectLinear } from "../collectors/sources/linear";
-import { collectMail } from "../collectors/sources/mail";
-import { collectRootly } from "../collectors/sources/rootly";
+import { type PrOutcome, prOutcome } from "../collectors/sources/github";
+import { type JiraOutcome, jiraOutcome } from "../collectors/sources/jira";
 import {
   directWebApiAllowed,
   mapLimit,
   myReactions,
-  openAndCollectSlack,
   type SavedItem,
   SLACK_CONCURRENCY,
   type SlackServer,
   slackSaved,
   slackSavedMessage,
 } from "../collectors/sources/slack";
-import { collectTraffic } from "../collectors/sources/traffic";
-import { collectUsps, trashUspsMessages, uspsMessageIds } from "../collectors/sources/usps";
-import { collectWeather } from "../collectors/sources/weather";
+import { trashUspsMessages, uspsMessageIds } from "../collectors/sources/usps";
 import { deterministicTriage } from "./deterministic";
 import {
   changes,
@@ -238,100 +224,48 @@ export type CollectResult = {
   transientWarnings: string[];
 };
 
-function buildCollectors(
-  cfg: Config,
-  servers: Map<string, SlackServer>,
-  mailRead: Set<string>,
-): Collector[] {
-  const { slack, github, linear, jira, betterstack, rootly, mail, usps, weather, traffic } =
-    cfg.sources;
-  const { hackernews, feed, earthquake, airquality, dependabot, kev, command } = cfg.sources;
-  const markRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
-  return [
-    ...Object.entries(slack).map(([name, source]): Collector => [
-      `slack/${name}`,
-      async (ctx) => {
-        const { server, signals } = await openAndCollectSlack(name, source, ctx, { markRead });
-        servers.set(name, server);
-        return signals;
-      },
-    ]),
-    ...Object.entries(github).map(([name, source]): Collector => [
-      `github/${name}`,
-      (ctx) => collectGithub(name, source, ctx),
-    ]),
-    ...Object.keys(linear).map((name): Collector => [
-      `linear/${name}`,
-      (ctx) => collectLinear(name, ctx),
-    ]),
-    ...Object.entries(jira).map(([name, source]): Collector => [
-      `jira/${name}`,
-      (ctx) => collectJira(name, source, ctx),
-    ]),
-    ...Object.entries(betterstack).map(([name, source]): Collector => [
-      `betterstack/${name}`,
-      (ctx) => collectBetterstack(name, source, ctx),
-    ]),
-    ...Object.entries(rootly).map(([name, source]): Collector => [
-      `rootly/${name}`,
-      (ctx) => collectRootly(name, source, ctx),
-    ]),
-    ...Object.entries(mail).map(([name, source]): Collector => [
-      `mail/${name}`,
-      (ctx) => collectMail(name, source, ctx, { onRead: () => mailRead.add(name) }),
-    ]),
-    ...Object.entries(usps).map(([name, source]): Collector => [
-      `usps/${name}`,
-      (ctx) => collectUsps(name, source, ctx),
-    ]),
-    ...Object.entries(weather).map(([name, source]): Collector => [
-      `weather/${name}`,
-      () => collectWeather(name, source),
-    ]),
-    ...Object.entries(traffic).map(([name, source]): Collector => [
-      `traffic/${name}`,
-      (ctx) => collectTraffic(name, source, ctx),
-    ]),
-    ...Object.entries(earthquake).map(([name, source]): Collector => [
-      `earthquake/${name}`,
-      (ctx) => collectEarthquake(name, source, ctx),
-    ]),
-    ...Object.entries(airquality).map(([name, source]): Collector => [
-      `airquality/${name}`,
-      () => collectAirQuality(name, source),
-    ]),
-    ...Object.entries(dependabot).map(([name, source]): Collector => [
-      `dependabot/${name}`,
-      (ctx) => collectDependabot(name, source, ctx),
-    ]),
-    ...Object.entries(kev).map(([name, source]): Collector => [
-      `kev/${name}`,
-      (ctx) => collectKev(name, source, ctx),
-    ]),
-    ...Object.entries(hackernews).map(([name, source]): Collector => [
-      `hackernews/${name}`,
-      (ctx) => collectHackernews(name, source, ctx),
-    ]),
-    ...Object.entries(feed).map(([name, source]): Collector => [
-      `feed/${name}`,
-      (ctx) => collectFeed(name, source, ctx),
-    ]),
-    ...Object.entries(command).map(([name, source]): Collector => [
-      `command/${name}`,
-      (ctx) => collectCommand(name, source, ctx),
-    ]),
-  ];
-}
-
-/** Phase 2: run due collectors concurrently, partition failures, and normalize/sort/floor/cap fresh signals. */
+/** Phase 2: run due collectors concurrently via `collectorRegistry`, partition failures, and normalize/sort/floor/cap fresh signals. */
 export async function collectPhase(opts: {
   cfg: Config;
   plan: RunPlan;
   ctx: CollectCtx;
-  collectors: readonly Collector[];
+  collectors?: readonly Collector[];
+  hooks?: CollectorRuntimeHooks;
   prevSourceFailures: SourceFailures;
 }): Promise<CollectResult> {
-  const { cfg, plan, ctx, collectors, prevSourceFailures } = opts;
+  const { cfg, plan, ctx, collectors, hooks, prevSourceFailures } = opts;
+
+  if (!collectors) {
+    const result = await runCollectors({
+      registry: collectorRegistry,
+      cfg,
+      env: ctx.env,
+      stateDir: ctx.stateDir,
+      cursors: plan.cursors,
+      minTs: plan.minTs,
+      since: plan.since,
+      windows: plan.windows,
+      skipped: plan.skipped,
+      prevSourceFailures,
+      httpCache: ctx.httpCache,
+      hooks,
+    });
+    const capped = capSignals(cfg, result.unseen);
+    return {
+      all: result.all,
+      unseen: result.unseen,
+      fresh: capped.signals,
+      dropped: capped.dropped,
+      totalNew: result.unseen.length,
+      truncated: capped.truncated,
+      ran: result.ran,
+      sourceCounts: result.sourceCounts,
+      nextSourceFailures: result.nextSourceFailures,
+      hardFailures: result.hardFailures,
+      transientWarnings: result.transientWarnings,
+    };
+  }
+
   const ran = new Set<string>();
   const sourceFailed = new Map<string, string>();
   const collected = await Promise.all(
@@ -359,6 +293,7 @@ export async function collectPhase(opts: {
     ran,
     failed: sourceFailed,
     skipped: plan.skipped,
+    isNonCritical: (kind) => collectorRegistry.isNonCritical(kind),
   });
   const all = collected.flat();
   // Each channel's messages stay together in time order, so triage reads them as conversations.
@@ -952,7 +887,7 @@ export async function commitPhase(opts: {
   if (!dryRun && handledSignals.length > 0)
     writeState(
       join(stateDir, plan.cursorsFile),
-      prune(advance(plan.cursors, handledSignals), plan.minTs, plan.windows),
+      advanceCursors(plan.cursors, handledSignals, plan.minTs, plan.windows),
     );
   const trashableSignals = !decision.triaged
     ? []
@@ -1226,8 +1161,8 @@ async function run(
   const plan = planRun({
     cfg,
     now,
-    handled: readState<Cursors>(join(stateDir, "cursors.json")),
-    held: readState<Cursors>(join(stateDir, "after-hours-cursors.json")),
+    handled: readCursors(join(stateDir, "cursors.json")),
+    held: readCursors(join(stateDir, "after-hours-cursors.json")),
     workCollected: readState<Collected>(join(stateDir, "collected.json")),
     afterHoursCollected: readState<Collected>(join(stateDir, "after-hours-collected.json")),
     ...(lastWorkRecorded !== undefined ? { lastWorkRecorded } : {}),
@@ -1243,7 +1178,7 @@ async function run(
   const httpCacheBefore = JSON.stringify(httpCache);
   const ctx: CollectCtx = {
     stateDir,
-    env: process.env,
+    env: runEnv,
     since: plan.since,
     vips: new Set(Object.keys(cfg.vips)),
     httpCache,
@@ -1251,11 +1186,17 @@ async function run(
   const sourceFailuresPath = join(stateDir, "source-failures.json");
   const prevSourceFailures = readState<SourceFailures>(sourceFailuresPath);
   const mailRead = new Set<string>();
+  const slackMarkRead = Object.values(cfg.actions).some((a) => a.do?.includes("mark_read"));
   const collected = await collectPhase({
     cfg,
     plan,
     ctx,
-    collectors: hooks?.collectorsOverride ?? buildCollectors(cfg, servers, mailRead),
+    ...(hooks?.collectorsOverride ? { collectors: hooks.collectorsOverride } : {}),
+    hooks: {
+      slackMarkRead,
+      onSlackServer: (name, server) => servers.set(name, server as SlackServer),
+      onMailRead: (name) => mailRead.add(name),
+    },
     prevSourceFailures,
   });
   failures.push(...collected.hardFailures);
@@ -1438,7 +1379,7 @@ async function run(
       if (!dryRun && handledSignals.length > 0) {
         writeState(
           join(stateDir, plan.cursorsFile),
-          prune(advance(plan.cursors, handledSignals), plan.minTs, plan.windows),
+          advanceCursors(plan.cursors, handledSignals, plan.minTs, plan.windows),
         );
       }
       if (!dryRun && (!plan.afterHours || plan.hasScheduled)) {

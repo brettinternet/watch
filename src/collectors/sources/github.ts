@@ -1,6 +1,56 @@
-import type { GithubSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
+import {
+  type CollectorModule,
+  type DoctorCheck,
+  collectorRegistry,
+  signalToNormalized,
+} from "../contract";
 import type { CollectCtx, Signal } from "../signal";
 import type { Resolver } from "../resolver";
+
+export const githubConfigSchema = z
+  .object({
+    repos: z.array(z.string().regex(/^[^/\s]+\/[^/\s]+$/, "use owner/repo")).min(1),
+    author: z.string().min(1).default("@me"),
+    events: z
+      .array(z.enum(["merged", "ready", "review", "ci_failed", "feedback"]))
+      .min(1)
+      .default(["merged"]),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type GithubSource = z.infer<typeof githubConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    github: GithubSource;
+  }
+}
+
+/** Maps scoped `GITHUB_<INSTANCE>_TOKEN` / `_HOST` onto `GH_TOKEN` / `GH_HOST` for `gh`. */
+export function githubInstanceEnv(
+  instance: string,
+  env: Record<string, string>,
+): Record<string, string> {
+  const prefix = `GITHUB_${instance.toUpperCase()}_`;
+  const out = { ...env };
+  if (env[`${prefix}TOKEN`] && !out.GH_TOKEN) out.GH_TOKEN = env[`${prefix}TOKEN`]!;
+  if (env[`${prefix}HOST`] && !out.GH_HOST) out.GH_HOST = env[`${prefix}HOST`]!;
+  return out;
+}
+
+/** Runs `gh auth status` using the scoped env for a GitHub/Dependabot collector instance. */
+export function ghAuthDoctorCheck(
+  name: string,
+  env: Record<string, string>,
+  cwd: string,
+): DoctorCheck {
+  const p = Bun.spawnSync(["gh", "auth", "status"], { cwd, env, stdin: "ignore" });
+  if (p.exitCode === 0) return { status: "ok", name, detail: "authenticated" };
+  const out = `${p.stdout}${p.stderr}`.trim();
+  return { status: "fail", name, detail: out.split("\n")[0] ?? `exit ${p.exitCode}` };
+}
 
 type Pr = {
   number: number;
@@ -770,3 +820,25 @@ export function prStateToSignals(name: string, repo: string, p: PrState, me: str
     ...discussion,
   ];
 }
+
+export const githubCollector: CollectorModule<GithubSource> = {
+  kind: "github",
+  configSchema: githubConfigSchema,
+  secretEnvPrefix: "GITHUB_",
+  requiredTools: ["gh"],
+  async collect(ctx) {
+    const signals = await collectGithub(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: githubInstanceEnv(ctx.instance, ctx.env),
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    return [ghAuthDoctorCheck("gh", githubInstanceEnv(ctx.instance, ctx.env), ctx.root)];
+  },
+};
+
+collectorRegistry.register(githubCollector);

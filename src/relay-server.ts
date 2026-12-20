@@ -5,6 +5,7 @@
  */
 import { resolve } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import "./collectors/registry";
 import type { gh } from "./collectors/sources/github";
 import { gh as defaultGh } from "./collectors/sources/github";
 import type { jiraGet } from "./collectors/sources/jira";

@@ -5,6 +5,7 @@
  * 1 failure.
  */
 import { resolve } from "node:path";
+import "../collectors/registry";
 import { type EgressMode, loadConfig, type RelayEgress, workDay } from "../core/config";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";

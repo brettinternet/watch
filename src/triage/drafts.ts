@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import "../collectors/registry";
 import { type Config, loadConfig } from "../core/config";
 import { type Followups, ledgerPath, settleKeys } from "./followups";
 import { clip } from "./llm";

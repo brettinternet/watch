@@ -2,11 +2,49 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { SlackSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields, floors } from "../../core/config";
 import { agentCacheDir, serverEnv } from "../../core/slack-env";
+import {
+  type CollectorModule,
+  type DoctorCheck,
+  collectorRegistry,
+  signalToNormalized,
+} from "../contract";
 import { parseCsv } from "../csv";
 import type { Resolver } from "../resolver";
 import type { CollectCtx, Signal } from "../signal";
+
+export const slackConfigSchema = z
+  .object({
+    url: z.url().optional(), // workspace URL, e.g. https://acme.slack.com; enables message links
+    channel_types: z.enum(["all", "dm", "group_dm", "partner", "internal"]).default("all"),
+    mentions_only: z.boolean().default(false),
+    thread_mentions: z.boolean().default(true), // also collect thread replies that mention me or are in my threads
+    max_channels: z.number().int().positive().default(30),
+    max_messages_per_channel: z.number().int().positive().default(10),
+    exclude_channels: z
+      .array(
+        z
+          .string()
+          .transform((c) => c.replace(/^#/, ""))
+          .pipe(z.string().min(1)),
+      )
+      .default([]),
+    // Channel name (with or without #) → minimum priority for its messages
+    priority_channels: floors(z.string().min(1), (k) => k.replace(/^#/, "")),
+    // Track Slack "Later" (saved) messages as explicit follow-ups (requires xoxc/xoxd tokens)
+    saved: z.boolean().default(false),
+    ...CommonSourceFields,
+  })
+  .strict();
+export type SlackSource = z.infer<typeof slackConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    slack: SlackSource;
+  }
+}
 
 export { agentCacheDir, serverEnv };
 
@@ -713,3 +751,111 @@ function readable(text: string, { users, channels }: Workspace): string {
       return label ? `#${label}` : (channels.find((c) => c.id === id)?.name ?? `#${id}`);
     });
 }
+
+async function slackAuthDoctorCheck(
+  instance: string,
+  env: Record<string, string>,
+): Promise<DoctorCheck> {
+  const label = `slack/${instance}`;
+  let sEnv: Record<string, string>;
+  try {
+    sEnv = serverEnv(instance, env, "");
+  } catch (e) {
+    return { status: "fail", name: label, detail: (e as Error).message };
+  }
+  const xoxp = sEnv.SLACK_MCP_XOXP_TOKEN;
+  if (!xoxp) {
+    if (!directWebApiAllowed(instance, env)) {
+      return {
+        status: "warn",
+        name: label,
+        detail: `xoxc/xoxd not live-tested; SLACK_${instance.toUpperCase()}_DIRECT_WEB_API=false disables non-custom-TLS calls`,
+      };
+    }
+    try {
+      const body = (await webApi(instance, env)("auth.test")) as {
+        user?: string;
+        team?: string;
+      };
+      return { status: "ok", name: label, detail: `${body.user} @ ${body.team} (direct web API)` };
+    } catch (e) {
+      return {
+        status: "fail",
+        name: label,
+        detail: `${(e as Error).message}; re-run: task setup:slack -- ${instance}`,
+      };
+    }
+  }
+  try {
+    const res = await fetch("https://slack.com/api/auth.test", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${xoxp}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await res.json()) as {
+      ok: boolean;
+      error?: string;
+      user?: string;
+      team?: string;
+    };
+    if (body.ok) return { status: "ok", name: label, detail: `${body.user} @ ${body.team}` };
+    return {
+      status: "fail",
+      name: label,
+      detail: `${body.error}; re-run: task setup:slack -- ${instance}`,
+    };
+  } catch (e) {
+    return { status: "fail", name: label, detail: `auth.test: ${(e as Error).message}` };
+  }
+}
+
+export const slackCollector: CollectorModule<SlackSource> = {
+  kind: "slack",
+  configSchema: slackConfigSchema,
+  secretEnvPrefix: "SLACK_",
+  requiredTools: ["slack-mcp-server"],
+  async collect(ctx) {
+    const { server, signals } = await openAndCollectSlack(
+      ctx.instance,
+      ctx.config,
+      {
+        stateDir: ctx.stateDir,
+        env: ctx.env,
+        since: ctx.since,
+        vips: new Set(ctx.vips),
+        httpCache: ctx.httpCache,
+      },
+      { markRead: Boolean(ctx.hooks?.slackMarkRead) },
+    );
+    ctx.hooks?.onSlackServer?.(ctx.instance, server);
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const checks: DoctorCheck[] = [await slackAuthDoctorCheck(ctx.instance, ctx.env)];
+    const cacheDir = join(ctx.stateDir, "slack", ctx.instance);
+    const channelChecks: [string, string[]][] = [
+      ["priority_channels", Object.keys(ctx.config.priority_channels)],
+      ["exclude_channels", ctx.config.exclude_channels],
+    ];
+    if (channelChecks.some(([, wanted]) => wanted.length > 0)) {
+      const known = new Set(readChannels(cacheDir).map((c) => c.name.replace(/^#/, "")));
+      for (const [field, wanted] of channelChecks) {
+        if (!wanted.length) continue;
+        const label = `slack/${ctx.instance} ${field}`;
+        const unknown = wanted.filter((c) => !known.has(c));
+        if (!known.size)
+          checks.push({
+            status: "warn",
+            name: label,
+            detail: "not checked; no channel cache before the first run",
+          });
+        else if (unknown.length)
+          checks.push({ status: "warn", name: label, detail: `unknown: ${unknown.join(", ")}` });
+        else checks.push({ status: "ok", name: label, detail: wanted.join(", ") });
+      }
+    }
+    return checks;
+  },
+};
+
+collectorRegistry.register(slackCollector);

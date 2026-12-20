@@ -1,7 +1,23 @@
-import type { JiraSource } from "../../core/config";
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { credentials, fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
 import type { Resolver } from "../resolver";
+
+export const jiraConfigSchema = z
+  .object({
+    url: z.url(), // Jira Cloud site, e.g. https://acme.atlassian.net
+    ...CommonSourceFields,
+  })
+  .strict();
+export type JiraSource = z.infer<typeof jiraConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    jira: JiraSource;
+  }
+}
 
 /** emailAddress is present only when the user's profile visibility allows it. */
 type User = { accountId: string; displayName: string; accountType: string; emailAddress?: string };
@@ -293,3 +309,31 @@ export function issueStateToSignals(
     }));
   return [state, ...comments];
 }
+
+export const jiraCollector: CollectorModule<JiraSource> = {
+  kind: "jira",
+  configSchema: jiraConfigSchema,
+  secretEnvPrefix: "JIRA_",
+  async collect(ctx) {
+    const signals = await collectJira(ctx.instance, ctx.config, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `jira/${ctx.instance}`;
+    try {
+      const auth = jiraAuth(ctx.instance, ctx.env);
+      const me = await jiraGet<{ displayName: string }>(ctx.config, auth, "/rest/api/2/myself");
+      return [{ status: "ok", name, detail: `${me.displayName} @ ${ctx.config.url}` }];
+    } catch (e) {
+      return [{ status: "fail", name, detail: (e as Error).message }];
+    }
+  },
+};
+
+collectorRegistry.register(jiraCollector);

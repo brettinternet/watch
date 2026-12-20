@@ -1,6 +1,18 @@
+import { z } from "zod";
+import { CommonSourceFields } from "../../core/config";
 import { credentials, fetchJson } from "../../core/http";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import type { CollectCtx, Signal } from "../signal";
 import type { Resolver } from "../resolver";
+
+export const linearConfigSchema = z.object(CommonSourceFields).strict();
+export type LinearSource = z.infer<typeof linearConfigSchema>;
+
+declare module "../../core/config" {
+  interface SourceConfigMap {
+    linear: LinearSource;
+  }
+}
 
 /** Inbox categories that are a direct ask. Status changes, subscriptions, reactions, PR
  * reviews, and the rest are dropped before triage. */
@@ -218,3 +230,33 @@ export const resolveIssue: Resolver = (want, item, cfg) =>
         fetch: ({ env }) => issueState(name, want, env),
       }))
     : [];
+
+export const linearCollector: CollectorModule<LinearSource> = {
+  kind: "linear",
+  configSchema: linearConfigSchema,
+  secretEnvPrefix: "LINEAR_",
+  async collect(ctx) {
+    const signals = await collectLinear(ctx.instance, {
+      stateDir: ctx.stateDir,
+      env: ctx.env,
+      since: ctx.since,
+      vips: new Set(ctx.vips),
+      httpCache: ctx.httpCache,
+    });
+    return { signals: signals.map(signalToNormalized) };
+  },
+  async doctorChecks(ctx) {
+    const name = `linear/${ctx.instance}`;
+    try {
+      const { viewer } = await linearQuery<{ viewer: { name: string } }>(
+        linearKey(ctx.instance, ctx.env),
+        "{ viewer { name } }",
+      );
+      return [{ status: "ok", name, detail: viewer.name }];
+    } catch (e) {
+      return [{ status: "fail", name, detail: (e as Error).message }];
+    }
+  },
+};
+
+collectorRegistry.register(linearCollector);

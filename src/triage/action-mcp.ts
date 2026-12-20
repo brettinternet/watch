@@ -18,6 +18,7 @@ import {
   type Replies,
   type ReplyRecord,
 } from "./actions";
+import "../collectors/registry";
 import { type Config, Duration, loadConfig } from "../core/config";
 import { formatDraftTarget, isDraftOnly, stageDraft } from "./drafts";
 import { type Followups, ledgerPath, settleKeys } from "./followups";
