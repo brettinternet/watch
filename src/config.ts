@@ -686,14 +686,23 @@ export type RelayHerdr = z.infer<typeof RelayHerdr>;
 const Relay = z
   .object({
     enabled: z.boolean().default(false),
+    mode: z.enum(["standalone", "push", "pull"]).optional(),
     url: z
       .url()
       .refine((u) => /^https?:\/\//i.test(u), "relay.url must use http:// or https://")
+      .optional(),
+    inbox_url: z
+      .url()
+      .refine((u) => /^https?:\/\//i.test(u), "relay.inbox_url must use http:// or https://")
       .optional(),
     token_env: EnvVarName.default("WATCH_RELAY_TOKEN"),
     host: z.string().min(1).optional(),
     timeout: Duration.prefault("8s"),
     passthrough_priority: Priority.default("emergency"),
+    passthrough_after: Duration.optional(),
+    passthrough_tell: z.boolean().optional(),
+    spool_max_events: z.number().int().positive().optional(),
+    standalone_triage: z.boolean().optional(),
     min_priority: Priority.default("low"),
     triage_mode: z.enum(["full", "deterministic_only"]).default("full"),
     mcp: RelayMcp.optional(),
@@ -703,6 +712,13 @@ const Relay = z
   })
   .strict()
   .superRefine((relay, ctx) => {
+    if (relay.mode === "push" && !relay.inbox_url && !relay.url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["inbox_url"],
+        message: "relay.inbox_url (or relay.url) is required when relay.mode is push",
+      });
+    }
     for (const [proxyName, proxy] of Object.entries(relay.mcp?.proxies ?? {})) {
       proxy.env_passthrough.forEach((name, i) => {
         if (name === relay.token_env) {

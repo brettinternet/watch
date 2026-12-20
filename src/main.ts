@@ -61,17 +61,25 @@ import { refreshOwners } from "./owners";
 import { formatPause, type PauseState, readPause } from "./pause";
 import { recheck } from "./recheck";
 import {
+  type AgentInboxSignalEvent,
+  buildEmergencyPassthroughNotification,
   buildRelaySnapshotWithEgress,
+  buildSignalEventWithEgress,
   effectivePassthroughPriority,
+  isSpoolPushActive,
   partitionPlansByPassthrough,
   passthroughTriage,
   pushRelaySnapshot,
   relayHost,
+  relayInboxUrl,
   relayMode,
   type RelaySnapshotPayload,
+  relayToken,
+  relayTokenEnvName,
   safeRelayUrl,
   writeRelayExport,
 } from "./relay";
+import { openSpool, spoolPath } from "./spool";
 import type { ResearchBrief, ResearchLog } from "./research";
 import {
   advance,
@@ -1108,6 +1116,7 @@ export async function runMain(opts: {
   collectors?: readonly Collector[];
   notifyFn?: typeof notify;
   pushFn?: typeof pushRelaySnapshot;
+  fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
   env?: Record<string, string | undefined>;
 }): Promise<number> {
   const { dryRun, json = false, egressPreview = false } = opts;
@@ -1115,7 +1124,9 @@ export async function runMain(opts: {
   const now = opts.now ?? Date.now();
   const log: RunLog = { at: new Date(now).toISOString() };
   const servers = new Map<string, SlackServer>();
-  const jsonOut: { value?: TriageJson | RelaySnapshotPayload } = {};
+  const jsonOut: {
+    value?: TriageJson | RelaySnapshotPayload | { events: AgentInboxSignalEvent[] };
+  } = {};
   const origLog = console.log;
   if (json) console.log = console.error;
   try {
@@ -1125,6 +1136,7 @@ export async function runMain(opts: {
       ...(opts.collectors ? { collectorsOverride: opts.collectors } : {}),
       ...(opts.notifyFn ? { notifyFn: opts.notifyFn } : {}),
       ...(opts.pushFn ? { pushFn: opts.pushFn } : {}),
+      ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
       ...(opts.env ? { env: opts.env } : {}),
     });
     return log.exit;
@@ -1165,13 +1177,16 @@ async function run(
   log: RunLog,
   servers: Map<string, SlackServer>,
   now = Date.now(),
-  jsonOut?: { value?: TriageJson | RelaySnapshotPayload },
+  jsonOut?: {
+    value?: TriageJson | RelaySnapshotPayload | { events: AgentInboxSignalEvent[] };
+  },
   hooks?: {
     egressPreview?: boolean;
     json?: boolean;
     collectorsOverride?: readonly Collector[];
     notifyFn?: typeof notify;
     pushFn?: typeof pushRelaySnapshot;
+    fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
     env?: Record<string, string | undefined>;
   },
 ): Promise<number> {
@@ -1274,6 +1289,195 @@ async function run(
     consumedKeys.size > 0
       ? collected.unseen.filter((s) => !consumedKeys.has(s.key))
       : collected.unseen;
+
+  // Phase 2c: Durable SQLite spool push to Agent Inbox (`POST /v1/events`).
+  // When `relay.mode: push` (or active lease + `relay.inbox_url`), signals are egress-scrubbed,
+  // tagged, persisted in `.state/spool.sqlite`, and replayed in order. Unless
+  // `relay.standalone_triage` is enabled for side-by-side comparison, local LLM triage is skipped.
+  const spoolPushActive = isSpoolPushActive(cfg.relay, lease);
+  if (spoolPushActive) {
+    const endpoint = relayInboxUrl(cfg.relay);
+    const nodeId = relayHost(cfg.relay);
+    const token = relayToken(cfg.relay, runEnv);
+    const events: AgentInboxSignalEvent[] = [];
+    const redactions: RedactionCounts = {};
+    let blockedCount = 0;
+
+    for (const s of remaining) {
+      const built = buildSignalEventWithEgress(s, { nodeId, egress: cfg.relay?.egress });
+      mergeRedactions(redactions, built.redactions);
+      if (built.event) events.push(built.event);
+      else if (built.mode === "block") blockedCount++;
+    }
+    const redactionTotal = totalRedactions(redactions);
+    if (redactionTotal > 0) {
+      log.egress_redactions = redactionTotal;
+      log.egress_redactions_by_type = redactions;
+    }
+
+    let deliveredCount = 0;
+    let passthroughNotified = false;
+    if (dryRun) {
+      if (endpoint) {
+        console.log(
+          `\nwould spool ${events.length} event(s) to ${safeRelayUrl(endpoint)}${blockedCount ? ` (${blockedCount} blocked by egress)` : ""}`,
+        );
+      }
+    } else {
+      const spool = openSpool(spoolPath(root), {
+        ...(cfg.relay?.spool_max_events !== undefined
+          ? { maxEvents: cfg.relay.spool_max_events }
+          : {}),
+      });
+      try {
+        let enqueued = 0;
+        let dropped = 0;
+        for (const ev of events) {
+          const res = spool.enqueue(ev, plan.now);
+          if (res.inserted) enqueued++;
+          dropped += res.dropped;
+        }
+        log.spool_enqueued = enqueued;
+        if (dropped > 0) {
+          const warn = `spool retention dropped ${dropped} oldest event(s) (max ${spool.maxEvents})`;
+          console.warn(`\n${warn}`);
+          log.warnings = [...(log.warnings ?? []), warn];
+        }
+
+        if (endpoint && token) {
+          const drainRes = await spool.drain({
+            endpoint,
+            token,
+            timeoutMs: cfg.relay?.timeout,
+            now: plan.now,
+            ...(hooks?.fetchFn ? { fetchImpl: hooks.fetchFn } : {}),
+          });
+          deliveredCount = drainRes.delivered;
+          log.spool_delivered = drainRes.delivered;
+          if (drainRes.delivered > 0) {
+            log.relay_pushed = true;
+            console.log(
+              `\nspool: delivered ${drainRes.delivered} event(s) to ${safeRelayUrl(endpoint)} (${drainRes.pending} pending)`,
+            );
+          }
+          if (drainRes.failed && drainRes.error) {
+            console.warn(`\n${drainRes.error}`);
+            log.warnings = [...(log.warnings ?? []), drainRes.error];
+          }
+        } else if (endpoint && !token) {
+          const warn = `spool push skipped: missing bearer token in env ${relayTokenEnvName(cfg.relay)}`;
+          console.warn(`\n${warn}`);
+          log.warnings = [...(log.warnings ?? []), warn];
+        }
+
+        // Optional zero-LLM emergency Tell passthrough when upstream stays unreachable past
+        // `relay.passthrough_after` (skipped in side-by-side standalone_triage mode).
+        const passthroughPriority = cfg.relay?.passthrough_priority ?? "emergency";
+        const passthroughEnabled =
+          !cfg.relay?.standalone_triage &&
+          cfg.relay?.passthrough_tell !== false &&
+          passthroughPriority !== "none";
+        const passthroughAfterMs = cfg.relay?.passthrough_after ?? 0;
+        if (
+          passthroughEnabled &&
+          spool.unreachableSince() !== undefined &&
+          spool.unreachableDurationMs(plan.now) >= passthroughAfterMs
+        ) {
+          const threshold = rank(passthroughPriority);
+          const matchedSeqs: number[] = [];
+          const matchedEvents: AgentInboxSignalEvent[] = [];
+          for (const row of spool.pendingForPassthrough()) {
+            try {
+              const parsed = JSON.parse(row.event_json) as Partial<AgentInboxSignalEvent>;
+              if (
+                parsed.kind === "signal" &&
+                parsed.urgency_hint &&
+                rank(parsed.urgency_hint) >= threshold
+              ) {
+                matchedSeqs.push(row.seq);
+                matchedEvents.push(parsed as AgentInboxSignalEvent);
+              }
+            } catch {
+              // Ignore malformed JSON rows.
+            }
+          }
+          const planNotif = buildEmergencyPassthroughNotification(matchedEvents);
+          if (planNotif) {
+            const notifyFn = hooks?.notifyFn ?? notify;
+            const argv = tellArgv(
+              root,
+              cfg.notify,
+              planNotif.priority,
+              planNotif.title,
+              planNotif.body,
+              planNotif.url,
+            );
+            const { delivered, detail } = await notifyFn(argv, {
+              ...(cfg.relay ? { relay: cfg.relay } : {}),
+            });
+            console.log(`\ntell (emergency passthrough): ${detail}`);
+            if (delivered) {
+              spool.markPassthroughNotified(matchedSeqs, plan.now);
+              passthroughNotified = true;
+              log.notified = true;
+              log.spool_passthrough = matchedEvents.length;
+            } else {
+              failures.push(`emergency passthrough tell: ${detail}`);
+            }
+          }
+        }
+
+        log.spool_pending = spool.stats().pending;
+      } finally {
+        spool.close();
+      }
+    }
+
+    if (!cfg.relay?.standalone_triage) {
+      const handledSignals = [...triggerOutcome.consumed, ...remaining];
+      if (!dryRun && handledSignals.length > 0) {
+        writeState(
+          join(stateDir, plan.cursorsFile),
+          prune(advance(plan.cursors, handledSignals), plan.minTs, plan.windows),
+        );
+      }
+      if (!dryRun && (!plan.afterHours || plan.hasScheduled)) {
+        writeState(
+          join(stateDir, plan.collectedFile),
+          nextCollected({
+            sources: plan.sources,
+            previous: plan.ownCollected,
+            ran: collected.ran,
+            afterHours: Boolean(plan.afterHours),
+            now: plan.now,
+            ...(plan.lastWorkRecorded !== undefined
+              ? { lastWorkFallback: plan.lastWorkRecorded }
+              : {}),
+          }),
+        );
+        if (!plan.afterHours && existsSync(lastWorkPath)) rmSync(lastWorkPath, { force: true });
+      }
+      if (!dryRun && !plan.afterHours && JSON.stringify(httpCache) !== httpCacheBefore) {
+        writeState(httpCachePath, httpCache);
+      }
+      await closeSlack(servers);
+      if (hooks?.egressPreview) {
+        if (hooks.json && jsonOut) {
+          jsonOut.value = { events };
+        } else {
+          const defaultMode = cfg.relay?.egress?.default_mode ?? "allow";
+          console.log(
+            `\n# egress preview (default_mode: ${defaultMode}, ${redactionTotal} redaction(s))\n${JSON.stringify(events, null, 2)}`,
+          );
+        }
+      } else if (jsonOut) {
+        jsonOut.value = buildTriageJson({ failures });
+      }
+      for (const f of failures) console.error(f);
+      return exitCode(failures, deliveredCount > 0 || passthroughNotified);
+    }
+  }
+
   const capped = capSignals(cfg, remaining);
   const fresh = capped.signals;
   if (capped.truncated > 0) {
@@ -1345,6 +1549,7 @@ async function run(
   const relayMinPriority = cfg.relay?.min_priority ?? "low";
   const hasRelayItems = decision.items.some((i) => rank(i.priority) >= rank(relayMinPriority));
   const shouldPush =
+    !spoolPushActive &&
     Boolean(cfg.relay?.enabled && cfg.relay.url) &&
     (decision.plans.length > 0 || hasRelayItems || followups.still.length > 0);
   const buildCurrentSnapshot = () =>

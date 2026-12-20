@@ -3,16 +3,26 @@
  * relay state export (`.state/relay-inbox.json`, `.state/relay-followups.json`), and secret
  * stripping/redaction.
  */
+import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { type Item, itemKey } from "./actions";
-import { type Config, type Priority, rank, type Relay, type RelayEgress } from "./config";
+import {
+  type Config,
+  type EgressMode,
+  type Priority,
+  rank,
+  type Relay,
+  type RelayEgress,
+} from "./config";
 import {
   applyEgressToFollowups,
   applyEgressToInboxItem,
   applyEgressToSnapshot,
   mergeRedactions,
   type RedactionCounts,
+  resolveEgressMode,
+  scrubText,
   totalRedactions,
 } from "./egress";
 import type { Followups, Loop } from "./followups";
@@ -20,7 +30,7 @@ import { type Inbox, type InboxItem, type InboxSignal, toInboxSignal } from "./i
 import type { ConsumerLease } from "./lease";
 import { clip, joinSummary, type Triage } from "./llm";
 import type { NotificationPlan } from "./notify";
-import { type Signal, writeState } from "./signal";
+import { type Signal, sourceId, writeState } from "./signal";
 
 export type RelayMode = "none" | "lease" | "push" | "push+lease";
 
@@ -132,8 +142,38 @@ export function safeRelayUrl(url: string): string {
   }
 }
 
+export function normalizeInboxEventsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Agent Inbox URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Agent Inbox URL must use http:// or https:// (got ${parsed.protocol})`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = cleanPath.endsWith("/v1/events") ? cleanPath : `${cleanPath}/v1/events`;
+  return parsed.toString();
+}
+
+export function relayInboxUrl(relay?: Relay): string | undefined {
+  const raw = relay?.inbox_url ?? (relay?.mode === "push" ? relay.url : undefined);
+  return raw ? normalizeInboxEventsUrl(raw) : undefined;
+}
+
+export function isSpoolPushActive(
+  relay: Relay | undefined,
+  lease: ConsumerLease | undefined,
+): boolean {
+  if (relay?.mode === "push") return Boolean(relay.inbox_url || relay.url);
+  if (lease && relay?.inbox_url) return true;
+  return false;
+}
+
 export function relayMode(relay: Relay | undefined, lease: ConsumerLease | undefined): RelayMode {
-  const hasPush = Boolean(relay?.enabled && relay.url);
+  const hasPush = Boolean((relay?.enabled && relay.url) || isSpoolPushActive(relay, lease));
   const hasLease = Boolean(lease);
   if (hasPush && hasLease) return "push+lease";
   if (hasPush) return "push";
@@ -343,5 +383,259 @@ export function passthroughTriage(cfg: Config, fresh: readonly Signal[]): Triage
     title,
     summary: joinSummary(lines),
     items,
+  };
+}
+
+/**
+ * Outbound Agent Inbox event for a collector signal (`POST /v1/events`).
+ * Carries `node_id` and deterministic `tags`, and intentionally carries no trust or taint claim:
+ * the hub maps the authenticated client to its trust profile and labels.
+ */
+export type AgentInboxSignalEvent = {
+  version: 1;
+  kind: "signal";
+  node_id: string;
+  idempotency_key: string;
+  timestamp: string;
+  source_kind: string;
+  source: string;
+  source_id: string;
+  channel: string;
+  signal_key: string;
+  ts: string;
+  summary: string;
+  details?: string;
+  author?: string;
+  url?: string;
+  urgency_hint: Priority;
+  tags: string[];
+};
+
+const EMERGENCY_WEATHER_RE =
+  /\b(tornado warning|flash flood emergency|tsunami warning|extreme wind warning)\b/i;
+
+function sanitizeIdSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "unknown";
+}
+
+function capitalizeWord(s: string): string {
+  return s ? `${s[0]!.toUpperCase()}${s.slice(1)}` : s;
+}
+
+/** Deterministic, zero-LLM urgency hint derived from source facts and configured priority floors. */
+export function deriveSignalUrgency(s: Signal): Priority {
+  let base: Priority = s.bot ? "low" : "normal";
+  switch (s.kind) {
+    case "weather": {
+      const firstLine = s.text.split("\n")[0]?.trim() ?? "";
+      const emergency =
+        /^extreme immediate\b/i.test(firstLine) || EMERGENCY_WEATHER_RE.test(firstLine);
+      base = emergency ? "emergency" : "high";
+      break;
+    }
+    case "earthquake": {
+      const mag = /\bM\s*(\d+(?:\.\d+)?)\b/i.exec(s.text);
+      base =
+        (mag !== null && Number(mag[1]) >= 5.5) || /\bPAGER\b/i.test(s.text) ? "high" : "normal";
+      break;
+    }
+    case "airquality": {
+      base = /\b(very unhealthy|hazardous)\b/i.test(s.text) ? "high" : "normal";
+      break;
+    }
+    case "dependabot": {
+      base = /^critical\b/i.test(s.text) ? "high" : "normal";
+      break;
+    }
+    case "kev":
+    case "betterstack":
+    case "rootly": {
+      base = "high";
+      break;
+    }
+    case "github": {
+      base = "normal";
+      break;
+    }
+  }
+  if (s.floor && rank(s.floor) > rank(base)) return s.floor;
+  return base;
+}
+
+/** Deterministic factual event tags for hub-side routing rules (never trust or taint claims). */
+export function deriveSignalTags(s: Signal): string[] {
+  const tags = new Set<string>([s.kind]);
+  switch (s.kind) {
+    case "github": {
+      if (s.text.startsWith("Ready to merge: ") || s.stream?.endsWith(":ready")) {
+        tags.add("pr_ready");
+        tags.add("pr_ci_passed");
+      } else if (s.text.startsWith("Review requested: ") || s.stream?.endsWith(":review")) {
+        tags.add("pr_review_requested");
+      } else if (s.text.startsWith("CI failed: ") || s.stream?.endsWith(":ci_failed")) {
+        tags.add("pr_ci_failed");
+      } else if (s.text.startsWith("Merged: ") || s.stream?.endsWith(":merged")) {
+        tags.add("pr_merged");
+      } else if (s.stream?.endsWith(":feedback")) {
+        tags.add("pr_feedback");
+      }
+      break;
+    }
+    case "slack": {
+      if (s.to === "dm") tags.add("direct_message");
+      else if (s.to === "me") tags.add("mention");
+      if (s.thread) tags.add("thread_reply");
+      break;
+    }
+    case "weather": {
+      const firstLine = s.text.split("\n")[0]?.trim() ?? "";
+      const emergency =
+        /^extreme immediate\b/i.test(firstLine) || EMERGENCY_WEATHER_RE.test(firstLine);
+      tags.add(emergency ? "weather_emergency" : "weather_alert");
+      break;
+    }
+    case "earthquake":
+      tags.add("seismic_alert");
+      break;
+    case "airquality":
+      tags.add("air_quality_alert");
+      break;
+    case "dependabot":
+    case "kev":
+      tags.add("security_advisory");
+      break;
+    case "betterstack":
+    case "rootly":
+      tags.add("incident");
+      break;
+    case "linear":
+    case "jira":
+      tags.add("issue_update");
+      break;
+    case "mail":
+      tags.add("email");
+      break;
+  }
+  if (s.bot) tags.add("bot");
+  if (s.floor) tags.add("priority_floor");
+  return [...tags].sort();
+}
+
+export function signalIdempotencyKey(nodeId: string, s: Signal): string {
+  const hash = createHash("sha256")
+    .update(`${nodeId}\0${sourceId(s)}\0${s.key}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `sig:${sanitizeIdSegment(nodeId)}:${hash}`;
+}
+
+export function buildSignalEventWithEgress(
+  s: Signal,
+  opts: { nodeId: string; egress?: RelayEgress },
+): {
+  event?: AgentInboxSignalEvent;
+  mode: EgressMode;
+  redactions: RedactionCounts;
+} {
+  const mode = resolveEgressMode(opts.egress, {
+    kind: s.kind,
+    source: s.source,
+    channel: s.channel,
+  });
+  const redactions: RedactionCounts = {};
+  if (mode === "block") return { mode, redactions };
+
+  const urgency_hint = deriveSignalUrgency(s);
+  const tags = deriveSignalTags(s);
+  const idempotency_key = signalIdempotencyKey(opts.nodeId, s);
+  const base = {
+    version: 1 as const,
+    kind: "signal" as const,
+    node_id: opts.nodeId,
+    idempotency_key,
+    timestamp: s.time,
+    source_kind: s.kind,
+    source: s.source,
+    source_id: sourceId(s),
+    channel: s.channel,
+    signal_key: s.key,
+    ts: s.ts,
+    ...(s.url ? { url: s.url } : {}),
+    urgency_hint,
+    tags,
+  };
+
+  if (mode === "metadata_only") {
+    return {
+      mode,
+      redactions,
+      event: {
+        ...base,
+        summary: `${capitalizeWord(urgency_hint)}-priority signal in ${s.channel} (redacted on host; inspect locally)`,
+      },
+    };
+  }
+
+  if (mode === "scrub_local") {
+    const authorRes = scrubText(s.author, opts.egress);
+    const textRes = scrubText(s.text, opts.egress);
+    mergeRedactions(redactions, authorRes.byType);
+    mergeRedactions(redactions, textRes.byType);
+    const singleLine = textRes.text.replace(/\s+/g, " ").trim();
+    const summary = clip(`${authorRes.text} in ${s.channel}: ${singleLine || "(no text)"}`, 300);
+    const details = textRes.text.slice(0, 4_096);
+    return {
+      mode,
+      redactions,
+      event: {
+        ...base,
+        author: authorRes.text,
+        summary,
+        ...(details ? { details } : {}),
+      },
+    };
+  }
+
+  // allow
+  const singleLine = s.text.replace(/\s+/g, " ").trim();
+  const summary = clip(`${s.author} in ${s.channel}: ${singleLine || "(no text)"}`, 300);
+  const details = s.text.slice(0, 4_096);
+  return {
+    mode,
+    redactions,
+    event: {
+      ...base,
+      author: s.author,
+      summary,
+      ...(details ? { details } : {}),
+    },
+  };
+}
+
+/**
+ * Builds a deterministic, zero-LLM Tell notification for emergency/passthrough events when
+ * Agent Inbox has remained unreachable past `relay.passthrough_after`.
+ */
+export function buildEmergencyPassthroughNotification(
+  events: readonly AgentInboxSignalEvent[],
+): NotificationPlan | undefined {
+  if (events.length === 0) return undefined;
+  let highest: Priority = "low";
+  for (const ev of events) {
+    if (rank(ev.urgency_hint) > rank(highest)) highest = ev.urgency_hint;
+  }
+  const lines = events.map((ev) => clip(ev.summary, 140));
+  const title =
+    events.length === 1
+      ? clip(events[0]!.summary, 60)
+      : clip(`${events.length} urgent events (Agent Inbox unreachable)`, 60);
+  const url = events.findLast((ev) => ev.url)?.url;
+  return {
+    priority: highest,
+    title,
+    body: joinSummary(lines),
+    ...(url ? { url } : {}),
+    carriesTriage: false,
+    includedStillIds: [],
   };
 }
