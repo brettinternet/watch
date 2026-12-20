@@ -173,6 +173,16 @@ test("parseOutlookTime rolls future clock-only labels back one day across midnig
   expect(slightSkew.getMinutes()).toBe(18);
 });
 
+test("parseOutlookTime rolls a future weekday label back one week", () => {
+  const mondayMorning = new Date(2026, 10, 23, 8, 0, 0, 0).getTime();
+  const resolved = new Date(parseOutlookTime("Mon 9:30 AM", mondayMorning)!);
+  expect(resolved.getFullYear()).toBe(2026);
+  expect(resolved.getMonth()).toBe(10);
+  expect(resolved.getDate()).toBe(16);
+  expect(resolved.getHours()).toBe(9);
+  expect(resolved.getMinutes()).toBe(30);
+});
+
 test("rowsToSignals keeps unparseable Outlook times stable so repeats do not re-triage", () => {
   const rows: OutlookRow[] = [
     { id: "conv-undated", sender: "Bulk", text: "Weekly digest", timeText: "", unread: true },
