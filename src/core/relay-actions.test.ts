@@ -65,7 +65,8 @@ function readAudit(dir: string): McpAuditEntry[] {
     .map((line) => JSON.parse(line) as McpAuditEntry);
 }
 
-async function connectTestClient(handle: ReturnType<typeof createRelayServer>) {
+async function connectTestClient(handlePromise: ReturnType<typeof createRelayServer>) {
+  const handle = await handlePromise;
   const client = new Client({ name: "relay-actions-test", version: "1" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([handle.server.connect(serverTransport), client.connect(clientTransport)]);

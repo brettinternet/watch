@@ -580,7 +580,7 @@ test("relay MCP enforces egress boundary on watch tools, Slack reads, and proxie
     close: async () => {},
   } as unknown as Client;
 
-  const handle = createRelayServer({
+  const handle = await createRelayServer({
     primary: root,
     now: () => now,
     env: {

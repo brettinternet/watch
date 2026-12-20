@@ -510,16 +510,20 @@ export function createCoreRelayServer(opts: {
 export function parseRelayMcpArgs(
   argv: string[],
   defaultPrimary = resolve(import.meta.dir, "../.."),
-): { primary: string; readOnly: boolean; noSlack: boolean } | { error: string } {
-  const usage = "usage: bun src/relay-server.ts [primary-dir] [--read-only] [--no-slack]";
+): { primary: string; readOnly: boolean; noSlack: boolean; noTriage: boolean } | { error: string } {
+  const usage =
+    "usage: bun src/relay-server.ts [primary-dir] [--read-only] [--no-slack] [--no-triage]";
   let primary: string | undefined;
   let readOnly = false;
   let noSlack = false;
+  let noTriage = false;
   for (const arg of argv) {
     if (arg === "--read-only") {
       readOnly = true;
     } else if (arg === "--no-slack") {
       noSlack = true;
+    } else if (arg === "--no-triage") {
+      noTriage = true;
     } else if (arg.startsWith("-")) {
       return { error: usage };
     } else if (!primary) {
@@ -528,7 +532,7 @@ export function parseRelayMcpArgs(
       return { error: usage };
     }
   }
-  return { primary: primary ?? defaultPrimary, readOnly, noSlack };
+  return { primary: primary ?? defaultPrimary, readOnly, noSlack, noTriage };
 }
 
 if (import.meta.main) {

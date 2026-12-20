@@ -299,7 +299,7 @@ test("relay MCP composes watch + proxied tools with lazy spawn, allowlist, secre
   );
 
   const now = Date.parse("2026-06-10T15:00:00Z");
-  const handle = createRelayServer({
+  const handle = await createRelayServer({
     primary: dir,
     noSlack: true,
     now: () => now,
@@ -527,11 +527,18 @@ test("boundText handles multi-byte UTF-8 and appendAuditLog prunes expired entri
   }
 });
 
-test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, and rejects unknown flags", () => {
+test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, --no-triage, and rejects unknown flags", () => {
   expect(parseRelayMcpArgs(["/tmp/watch", "--read-only", "--no-slack"])).toEqual({
     primary: "/tmp/watch",
     readOnly: true,
     noSlack: true,
+    noTriage: false,
+  });
+  expect(parseRelayMcpArgs(["/tmp/watch", "--no-triage"])).toEqual({
+    primary: "/tmp/watch",
+    readOnly: false,
+    noSlack: false,
+    noTriage: true,
   });
   expect("error" in parseRelayMcpArgs(["--bogus"])).toBe(true);
 });
@@ -546,7 +553,7 @@ test("relay standup_report honors mcp_tools block rules and scrubs results under
   };
   const connect = async (local: object) => {
     const dir = seedPrimary(JSON.stringify(local));
-    const handle = createRelayServer({
+    const handle = await createRelayServer({
       primary: dir,
       noSlack: true,
       env: {},
@@ -613,7 +620,7 @@ test("relay-mcp serves server/discover and stateless 2026-07-28 requests alongsi
 
     // 2. Stateless 2026-07-28 tools/call as the very first message (no prior discover/initialize)
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const handle = createRelayServer({ primary: dir, noSlack: true, env: {} });
+    const handle = await createRelayServer({ primary: dir, noSlack: true, env: {} });
     const stdio = serveStdio(() => handle.server, { transport: serverTransport });
     try {
       const reply = new Promise<Record<string, unknown>>((resolveMsg) => {
@@ -662,6 +669,156 @@ test("relay-mcp serves server/discover and stateless 2026-07-28 requests alongsi
       expect(JSON.parse(textOf(res))).toHaveProperty("openFollowups");
     } finally {
       await legacyClient.close().catch(() => {});
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Drives raw newline-delimited JSON-RPC over stdio, matching what `../agent` sends today. */
+async function runRawLegacyHandshake(
+  relayScript: string,
+  primary: string,
+  protocolVersion: "2024-11-05" | "2025-03-26",
+) {
+  const proc = Bun.spawn([process.execPath, relayScript, primary, "--no-slack"], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
+  });
+
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const pendingLines: string[] = [];
+
+  const nextLine = async (): Promise<Record<string, unknown>> => {
+    while (pendingLines.length === 0) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`stdio closed before response (buf=${JSON.stringify(buf)})`);
+      buf += decoder.decode(value, { stream: true });
+      let nl = buf.indexOf("\n");
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line.length > 0) pendingLines.push(line);
+        nl = buf.indexOf("\n");
+      }
+    }
+    return JSON.parse(pendingLines.shift()!) as Record<string, unknown>;
+  };
+
+  const send = (msg: Record<string, unknown>) => {
+    proc.stdin.write(`${JSON.stringify(msg)}\n`);
+  };
+
+  try {
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion,
+        capabilities: {},
+        clientInfo: { name: "agent", version: "0.1.0" },
+      },
+    });
+    const initResp = await nextLine();
+    expect(initResp.jsonrpc).toBe("2.0");
+    expect(initResp.id).toBe(1);
+    expect(initResp.error).toBeUndefined();
+    const initResult = initResp.result as {
+      protocolVersion: string;
+      capabilities?: { tools?: unknown };
+      serverInfo?: { name?: string };
+    };
+    expect(initResult.protocolVersion).toBe(protocolVersion);
+    expect(initResult.serverInfo?.name).toBe("watch-relay");
+    expect(initResult.capabilities?.tools).toBeDefined();
+
+    send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    const listResp = await nextLine();
+    expect(listResp.id).toBe(2);
+    expect(listResp.error).toBeUndefined();
+    const listedTools = (listResp.result as { tools: Array<{ name: string }> }).tools.map(
+      (t) => t.name,
+    );
+    expect(listedTools).toContain("status");
+
+    send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "status", arguments: {} },
+    });
+    const callResp = await nextLine();
+    expect(callResp.id).toBe(3);
+    expect(callResp.error).toBeUndefined();
+    const callResult = callResp.result as {
+      isError?: boolean;
+      content?: Array<{ type: string; text?: string }>;
+    };
+    expect(callResult.isError).toBeFalsy();
+    expect(JSON.parse(callResult.content?.[0]?.text ?? "{}")).toHaveProperty("openFollowups");
+
+    proc.stdin.end();
+    const exitCode = await proc.exited;
+    expect(exitCode).toBe(0);
+  } finally {
+    reader.releaseLock();
+    try {
+      proc.stdin.end();
+    } catch {
+      // already closed
+    }
+    proc.kill();
+    await proc.exited.catch(() => {});
+  }
+}
+
+test("relay-mcp serves hand-written 2024-11-05 and 2025-03-26 legacy stdio handshakes", async () => {
+  const dir = seedPrimary("");
+  const relayScript = resolve(import.meta.dir, "../relay-server.ts");
+  try {
+    await runRawLegacyHandshake(relayScript, dir, "2024-11-05");
+    await runRawLegacyHandshake(relayScript, dir, "2025-03-26");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("relay-server starts with only core and host-tools when triage tools are disabled", async () => {
+  const dir = seedPrimary(
+    JSON.stringify({
+      standalone_triage: { enabled: false },
+      host_tools: {
+        tell: { enabled: true },
+      },
+    }),
+  );
+  const relayScript = resolve(import.meta.dir, "../relay-server.ts");
+  const baseEnv = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" };
+
+  try {
+    const client = new Client({ name: "core-host-tools-test", version: "1" });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [relayScript, dir],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await client.connect(transport, { timeout: 10_000 });
+      const toolNames = (await client.listTools()).tools.map((t) => t.name);
+      expect(toolNames).toContain("tell_notify");
+      expect(toolNames).not.toContain("status");
+      expect(toolNames).not.toContain("inbox");
+      expect(toolNames).not.toContain("followups");
+    } finally {
+      await client.close().catch(() => {});
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
