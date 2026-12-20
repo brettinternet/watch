@@ -126,6 +126,28 @@ mcp_proxies: {}
   #   allow_tools: [list, show]
   #   read_only: true
 
+# Optional scoped Streamable HTTP MCP transport (`task relay:mcp:http`) for remote Pi, Claude Code,
+# or hub agent sessions over loopback or Tailscale only.
+# mcp_http:
+#   enabled: true
+#   bind: 127.0.0.1 # loopback (127.0.0.0/8, localhost, ::1) or Tailscale IP (100.64.0.0/10, fd7a:115c:a1e0::/48)
+#   port: 8787
+#   path: /mcp
+#   allowed_origins: [] # optional Tailscale MagicDNS hostname(s), e.g. [work-mac.tailnet.ts.net]
+#   clients:
+#     agent:
+#       token_env: WATCH_MCP_HTTP_AGENT_TOKEN
+#       read_only: false
+#       allow_tools: [inbox_recent, inbox_get, followups_list, herdr_snapshot, herdr_read, tell_notify, git_inspect]
+#     pi:
+#       token_env: WATCH_MCP_HTTP_PI_TOKEN
+#       read_only: true
+#       allow_tools: [inbox_recent, inbox_get, followups_list, herdr_snapshot, herdr_read, git_inspect]
+#     claude:
+#       token_env: WATCH_MCP_HTTP_CLAUDE_TOKEN
+#       read_only: true
+#       allow_tools: [inbox_recent, inbox_get, followups_list, git_inspect]
+
 # Only evaluated when upstream.mode is "standalone" (or when enabled: true alongside push).
 standalone_triage:
   # enabled: true

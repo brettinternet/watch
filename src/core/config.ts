@@ -452,6 +452,7 @@ const BLOCKED_RELAY_ENV_PREFIXES = [
   "BETTERSTACK_",
   "ROOTLY_",
   "WATCH_HEARTBEAT_",
+  "WATCH_MCP_HTTP_",
   "ANTHROPIC_",
   "CLAUDE_CODE_",
 ] as const;
@@ -536,6 +537,164 @@ const McpProxies = z.preprocess(
     }),
 );
 export type McpProxies = z.infer<typeof McpProxies>;
+
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return undefined;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return undefined;
+    octets.push(n);
+  }
+  return octets as [number, number, number, number];
+}
+
+function parseIpv6Hextets(host: string): number[] | undefined {
+  const raw = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (!raw || raw.includes("%") || raw.includes(".")) return undefined;
+  const halves = raw.split("::");
+  if (halves.length > 2) return undefined;
+  const parseSide = (side: string): number[] | undefined => {
+    if (side === "") return [];
+    const parts = side.split(":");
+    const out: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return undefined;
+      out.push(Number.parseInt(part, 16));
+    }
+    return out;
+  };
+  const left = parseSide(halves[0]!);
+  if (!left) return undefined;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  const right = parseSide(halves[1]!);
+  if (!right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/** Whether `bind` is a loopback address (`localhost`, `127.0.0.0/8`, `::1`). */
+export function isLoopbackBind(bind: string): boolean {
+  const trimmed = bind.trim();
+  if (!trimmed || trimmed !== bind) return false;
+  if (trimmed.toLowerCase() === "localhost") return true;
+  const v4 = parseIpv4Octets(trimmed);
+  if (v4) return v4[0] === 127;
+  const v6 = parseIpv6Hextets(trimmed);
+  if (v6) return v6.slice(0, 7).every((h) => h === 0) && v6[7] === 1;
+  return false;
+}
+
+/** Whether `bind` is a Tailscale IP (`100.64.0.0/10` CGNAT or `fd7a:115c:a1e0::/48` ULA). */
+export function isTailscaleBind(bind: string): boolean {
+  const trimmed = bind.trim();
+  if (!trimmed || trimmed !== bind) return false;
+  const v4 = parseIpv4Octets(trimmed);
+  if (v4) return v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127;
+  const v6 = parseIpv6Hextets(trimmed);
+  if (v6) return v6[0] === 0xfd7a && v6[1] === 0x115c && v6[2] === 0xa1e0;
+  return false;
+}
+
+/**
+ * Fail-closed bind address check for the Streamable HTTP MCP endpoint.
+ * Permits only loopback (`localhost`, `127.0.0.0/8`, `::1`) or Tailscale
+ * (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses — never wildcards (`0.0.0.0`, `::`)
+ * or arbitrary LAN/public addresses.
+ */
+export function isAllowedMcpHttpBind(bind: string): boolean {
+  return isLoopbackBind(bind) || isTailscaleBind(bind);
+}
+
+const AllowedOriginHostname = z
+  .string()
+  .min(1)
+  .refine(
+    (s) =>
+      !/\s/.test(s) &&
+      !s.includes("://") &&
+      !s.includes("/") &&
+      !s.includes("*") &&
+      s.toLowerCase() !== "null",
+    "use a bare origin hostname without scheme, path, or wildcards (e.g. work-mac.tailnet.ts.net)",
+  );
+
+const McpHttpClient = z
+  .object({
+    token_env: EnvVarName,
+    allow_tools: z
+      .array(ExactToolName)
+      .min(1, "allow_tools must list at least one exact tool name"),
+    read_only: z.boolean().default(true),
+    no_slack: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((client, ctx) => {
+    const seen = new Set<string>();
+    client.allow_tools.forEach((tool, i) => {
+      if (seen.has(tool)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["allow_tools", i],
+          message: `duplicate tool "${tool}"`,
+        });
+      }
+      seen.add(tool);
+    });
+  });
+export type McpHttpClientConfig = z.infer<typeof McpHttpClient>;
+
+const McpHttp = z
+  .object({
+    enabled: z.boolean().default(false),
+    bind: z
+      .string()
+      .min(1)
+      .default("127.0.0.1")
+      .refine(
+        isAllowedMcpHttpBind,
+        "mcp_http.bind must be a loopback address (localhost, 127.0.0.0/8, ::1) or Tailscale IP (100.64.0.0/10, fd7a:115c:a1e0::/48)",
+      ),
+    port: z.number().int().min(0).max(65535).default(8787),
+    path: z
+      .string()
+      .min(1)
+      .default("/mcp")
+      .refine(
+        (p) => p.startsWith("/") && !/\s/.test(p) && !p.includes("?") && !p.includes("#"),
+        "mcp_http.path must start with / and contain no whitespace, query, or fragment",
+      ),
+    allowed_origins: z.array(AllowedOriginHostname).default([]),
+    clients: z.record(Name, McpHttpClient).default({}),
+  })
+  .strict()
+  .superRefine((http, ctx) => {
+    if (http.enabled && Object.keys(http.clients).length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["clients"],
+        message:
+          "mcp_http.clients must configure at least one client when mcp_http.enabled is true",
+      });
+    }
+    const tokenEnvs = new Map<string, string>();
+    for (const [clientName, client] of Object.entries(http.clients)) {
+      const prev = tokenEnvs.get(client.token_env);
+      if (prev) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["clients", clientName, "token_env"],
+          message: `token_env "${client.token_env}" is already used by client "${prev}"; each client must have its own bearer token`,
+        });
+      } else {
+        tokenEnvs.set(client.token_env, clientName);
+      }
+    }
+  });
+export type McpHttpConfig = z.infer<typeof McpHttp>;
 
 export const ACTION_KINDS = ["slack", "github", "linear", "jira"] as const;
 export const ActionKind = z.enum(ACTION_KINDS);
@@ -806,6 +965,7 @@ export const Config = z
     collectors: CollectorsSchema,
     host_tools: HostToolsSchema,
     mcp_proxies: McpProxies,
+    mcp_http: McpHttp.optional(),
     standalone_triage: StandaloneTriage.prefault({}),
   })
   .strict()
@@ -830,13 +990,16 @@ export const Config = z
           "host_tools.herdr.forward.inbox_url (or upstream.inbox_url) is required when Herdr forwarding is enabled",
       });
     }
+    const httpTokenEnvs = new Set(
+      Object.values(cfg.mcp_http?.clients ?? {}).map((c) => c.token_env),
+    );
     for (const [proxyName, proxy] of Object.entries(cfg.mcp_proxies)) {
       proxy.env_passthrough.forEach((name, i) => {
-        if (name === cfg.upstream.token_env) {
+        if (name === cfg.upstream.token_env || httpTokenEnvs.has(name)) {
           ctx.addIssue({
             code: "custom",
             path: ["mcp_proxies", proxyName, "env_passthrough", i],
-            message: `${name} matches upstream.token_env and cannot be passed to proxied MCP children`,
+            message: `${name} is a relay token env var and cannot be passed to proxied MCP children`,
           });
         }
       });

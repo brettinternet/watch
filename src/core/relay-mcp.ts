@@ -90,8 +90,9 @@ export function proxyEnv(
   env: Record<string, string | undefined>,
   passthrough: readonly string[] = [],
   upstream?: UpstreamConfig,
+  extraBlockedNames?: readonly string[],
 ): Record<string, string> {
-  const extraBlocked = new Set([relayTokenEnvName(upstream)]);
+  const extraBlocked = new Set([relayTokenEnvName(upstream), ...(extraBlockedNames ?? [])]);
   const out: Record<string, string> = {};
   for (const key of SAFE_BASE_ENV_KEYS) {
     const val = env[key];
@@ -111,8 +112,9 @@ export function proxyEnv(
 function collectSecretValues(
   env: Record<string, string | undefined>,
   upstream?: UpstreamConfig,
+  extraBlockedNames?: readonly string[],
 ): string[] {
-  const extraBlocked = new Set([relayTokenEnvName(upstream)]);
+  const extraBlocked = new Set([relayTokenEnvName(upstream), ...(extraBlockedNames ?? [])]);
   const secrets = new Set<string>();
   for (const [key, val] of Object.entries(env)) {
     if (!val || val.length < 4) continue;
@@ -280,6 +282,9 @@ export function createCoreRelayServer(opts: {
   now?: () => number;
   maxOutputBytes?: number;
   auditMaxBytes?: number;
+  client?: string;
+  allowTools?: ReadonlySet<string>;
+  enforceScrub?: boolean;
   connectProxy?: ProxyConnector;
   registerTools?: (ctx: RelayToolRegistrationContext) => void;
 }): RelayServerHandle {
@@ -289,7 +294,8 @@ export function createCoreRelayServer(opts: {
   const auditFile = mcpAuditPath(stateDir);
   const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const cfg = loadConfig(opts.primary);
-  const secrets = collectSecretValues(env, cfg.upstream);
+  const httpTokenEnvNames = Object.values(cfg.mcp_http?.clients ?? {}).map((c) => c.token_env);
+  const secrets = collectSecretValues(env, cfg.upstream, httpTokenEnvNames);
   const proxyConnect = opts.connectProxy ?? connectProxy;
 
   const recordAudit = (
@@ -306,6 +312,7 @@ export function createCoreRelayServer(opts: {
       tool,
       ok,
       duration_ms: Math.max(0, Math.round(durationMs)),
+      ...(opts.client ? { client: opts.client } : {}),
       ...(meta?.item_key ? { item_key: meta.item_key } : {}),
       ...(meta?.draft_id ? { draft_id: meta.draft_id } : {}),
       ...(meta?.kind ? { kind: meta.kind } : {}),
@@ -327,7 +334,16 @@ export function createCoreRelayServer(opts: {
 
   const closeHandlers: Array<() => Promise<void>> = [];
   let closed = false;
-  const egress = effectiveEgress(cfg.node);
+  const baseEgress = effectiveEgress(cfg.node);
+  const egress: RelayEgress | undefined = opts.enforceScrub
+    ? baseEgress
+      ? {
+          ...baseEgress,
+          default_mode:
+            baseEgress.default_mode === "allow" ? "scrub_local" : baseEgress.default_mode,
+        }
+      : { default_mode: "scrub_local", rules: [], custom_patterns: [] }
+    : baseEgress;
 
   const taskStore = new InMemoryTaskStore({ now });
   const tasks = new TasksExtension(taskStore, { defaultPollIntervalMs: 500 });
@@ -336,6 +352,48 @@ export function createCoreRelayServer(opts: {
   });
 
   const server = new McpServer({ name: "watch-relay", version: "1" }, { extensions: [tasks] });
+
+  if (opts.allowTools || opts.enforceScrub) {
+    const rawRegisterTool = server.registerTool.bind(server) as (
+      name: string,
+      config: unknown,
+      cb: (...args: unknown[]) => unknown,
+    ) => ReturnType<McpServer["registerTool"]>;
+    server.registerTool = ((name: string, config: unknown, cb: (...args: unknown[]) => unknown) => {
+      if (opts.allowTools && !opts.allowTools.has(name)) {
+        return {
+          enabled: false,
+          enable() {},
+          disable() {},
+          update() {},
+          remove() {},
+        };
+      }
+      const wrappedCb = opts.enforceScrub
+        ? async (...args: unknown[]) => {
+            try {
+              const res = (await cb(...args)) as AnyToolResult | undefined;
+              if (!res || !Array.isArray(res.content)) return res;
+              const scrubbed = scrubToolResult(res, egress).result;
+              const secretSafe: AnyToolResult = {
+                ...scrubbed,
+                content: scrubbed.content.map((block) =>
+                  block.type === "text" && typeof block.text === "string"
+                    ? { ...block, text: redactSecrets(block.text, secrets) }
+                    : block,
+                ),
+              };
+              return boundToolResult(secretSafe, maxOutputBytes);
+            } catch (e) {
+              const rawMsg = e instanceof Error ? e.message : String(e);
+              const safeMsg = scrubText(redactSecrets(rawMsg, secrets), egress).text;
+              throw new Error(safeMsg);
+            }
+          }
+        : cb;
+      return rawRegisterTool(name, config, wrappedCb);
+    }) as typeof server.registerTool;
+  }
   opts.registerTools?.({
     server,
     tasks,
@@ -374,7 +432,7 @@ export function createCoreRelayServer(opts: {
       if (closed) return Promise.reject(new Error("relay server is shutting down"));
       let pending = proxyClients.get(proxyName);
       if (!pending) {
-        const childEnv = proxyEnv(env, proxyCfg.env_passthrough, cfg.upstream);
+        const childEnv = proxyEnv(env, proxyCfg.env_passthrough, cfg.upstream, httpTokenEnvNames);
         const next = proxyConnect(proxyName, proxyCfg, childEnv).then(async (client) => {
           if (closed) {
             await client.close().catch(() => {});
@@ -510,13 +568,16 @@ export function createCoreRelayServer(opts: {
 export function parseRelayMcpArgs(
   argv: string[],
   defaultPrimary = resolve(import.meta.dir, "../.."),
-): { primary: string; readOnly: boolean; noSlack: boolean; noTriage: boolean } | { error: string } {
+):
+  | { primary: string; readOnly: boolean; noSlack: boolean; noTriage: boolean; http: boolean }
+  | { error: string } {
   const usage =
-    "usage: bun src/relay-server.ts [primary-dir] [--read-only] [--no-slack] [--no-triage]";
+    "usage: bun src/relay-server.ts [primary-dir] [--read-only] [--no-slack] [--no-triage] [--http]";
   let primary: string | undefined;
   let readOnly = false;
   let noSlack = false;
   let noTriage = false;
+  let http = false;
   for (const arg of argv) {
     if (arg === "--read-only") {
       readOnly = true;
@@ -524,6 +585,8 @@ export function parseRelayMcpArgs(
       noSlack = true;
     } else if (arg === "--no-triage") {
       noTriage = true;
+    } else if (arg === "--http") {
+      http = true;
     } else if (arg.startsWith("-")) {
       return { error: usage };
     } else if (!primary) {
@@ -532,7 +595,7 @@ export function parseRelayMcpArgs(
       return { error: usage };
     }
   }
-  return { primary: primary ?? defaultPrimary, readOnly, noSlack, noTriage };
+  return { primary: primary ?? defaultPrimary, readOnly, noSlack, noTriage, http };
 }
 
 if (import.meta.main) {

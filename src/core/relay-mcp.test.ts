@@ -527,18 +527,20 @@ test("boundText handles multi-byte UTF-8 and appendAuditLog prunes expired entri
   }
 });
 
-test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, --no-triage, and rejects unknown flags", () => {
+test("parseRelayMcpArgs parses primary dir, --read-only, --no-slack, --no-triage, --http, and rejects unknown flags", () => {
   expect(parseRelayMcpArgs(["/tmp/watch", "--read-only", "--no-slack"])).toEqual({
     primary: "/tmp/watch",
     readOnly: true,
     noSlack: true,
     noTriage: false,
+    http: false,
   });
-  expect(parseRelayMcpArgs(["/tmp/watch", "--no-triage"])).toEqual({
+  expect(parseRelayMcpArgs(["/tmp/watch", "--no-triage", "--http"])).toEqual({
     primary: "/tmp/watch",
     readOnly: false,
     noSlack: false,
     noTriage: true,
+    http: true,
   });
   expect("error" in parseRelayMcpArgs(["--bogus"])).toBe(true);
 });

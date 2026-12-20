@@ -21,6 +21,7 @@ export type McpAuditEntry = {
   tool: string;
   ok: boolean;
   duration_ms: number;
+  client?: string;
   item_key?: string;
   draft_id?: string;
   kind?: string;

@@ -671,6 +671,102 @@ mcp_proxies:
         env_passthrough: [BACKLOG_DIR]
 ```
 
+### Scoped Streamable HTTP MCP (Pi and Claude Code)
+
+For coding sessions in Pi, Claude Code, or remote agents that query scrubbed signals, Herdr workspaces, and proxied host tools without copying host credentials into their environments, `task relay:mcp:http` (or `bun src/relay-server.ts <primary> --http`) exposes a stateless MCP `2026-07-28` (`server/discover`) Streamable HTTP endpoint backed by the same tool registry, `egress.ts` scrubber, and mode-`0600` `.state/mcp-audit.jsonl` as stdio `relay-mcp`:
+
+- **Loopback or Tailscale bind only**: `mcp_http.bind` accepts only loopback (`127.0.0.0/8`, `localhost`, `::1`) or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses; wildcards (`0.0.0.0`, `::`) and LAN/public IPs fail closed at config load and startup.
+- **Fail-closed auth & Origin/Host checks**: every request requires a per-client `Authorization: Bearer <token>` resolved from `clients.<name>.token_env` in `.env.local` (never raw secrets in YAML), compared in constant time. Missing/invalid tokens return `401`; unlisted `Host` or `Origin` headers (including `Origin: null`) return `403`.
+- **Per-client tool allowlists & mandatory scrubbing**: each client sees and can invoke only its exact `allow_tools` list (default `read_only: true`). Every HTTP response passes through `egress.ts` PHI/secret scrubbing and logs `{ at, client, server, tool, ok, duration_ms, ... }` to mode-`0600` `.state/mcp-audit.jsonl`.
+
+Configure `mcp_http` in `relay.local.yaml` and store per-client bearer tokens in `.env.local`:
+
+```yaml
+# relay.local.yaml on work-mac
+mcp_http:
+    enabled: true
+    bind: 100.64.1.10 # or 127.0.0.1 for local-only
+    port: 8787
+    path: /mcp
+    allowed_origins: [work-mac.tailnet.ts.net]
+    clients:
+        agent:
+            token_env: WATCH_MCP_HTTP_AGENT_TOKEN
+            read_only: false
+            allow_tools:
+                - inbox_recent
+                - inbox_get
+                - followups_list
+                - herdr_snapshot
+                - herdr_read
+                - tell_notify
+                - git_inspect
+        pi:
+            token_env: WATCH_MCP_HTTP_PI_TOKEN
+            read_only: true
+            allow_tools:
+                - inbox_recent
+                - inbox_get
+                - followups_list
+                - herdr_snapshot
+                - herdr_read
+                - git_inspect
+        claude:
+            token_env: WATCH_MCP_HTTP_CLAUDE_TOKEN
+            read_only: true
+            allow_tools:
+                - inbox_recent
+                - inbox_get
+                - followups_list
+                - git_inspect
+```
+
+Start the server on the relay host:
+
+```sh
+task relay:mcp:http
+```
+
+Connect **Pi** (`.pi/mcp.json` or `~/.pi/agent/mcp.json`):
+
+```json
+{
+    "mcpServers": {
+        "work-relay": {
+            "url": "http://100.64.1.10:8787/mcp",
+            "headers": {
+                "Authorization": "Bearer ${WATCH_MCP_HTTP_PI_TOKEN}"
+            }
+        }
+    }
+}
+```
+
+Connect **Claude Code** (`.mcp.json` or `claude mcp add`):
+
+```sh
+claude mcp add --transport http work-relay http://100.64.1.10:8787/mcp \
+  --header "Authorization: Bearer ${WATCH_MCP_HTTP_CLAUDE_TOKEN}"
+```
+
+Or in `.mcp.json`:
+
+```json
+{
+    "mcpServers": {
+        "work-relay": {
+            "type": "http",
+            "url": "http://100.64.1.10:8787/mcp",
+            "headers": {
+                "Authorization": "Bearer ${WATCH_MCP_HTTP_CLAUDE_TOKEN}"
+            }
+        }
+    }
+}
+```
+
+> Pair plain HTTP on a Tailscale address with Tailscale's encrypted overlay (or an SSH/post-quantum tunnel); do not expose `mcp_http` through an untrusted proxy.
+
 ## Migrating from Config v1 to v2
 
 Config v2 (`schema_version: 2`) replaces `triage.yaml` / `triage.local.yaml` with `relay.yaml` / `relay.local.yaml`. Config v1 is no longer supported; the loader fails closed if it sees `triage.yaml`, `triage.local.yaml`, `version: 1`, or legacy v1 top-level keys.
