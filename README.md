@@ -673,11 +673,11 @@ mcp_proxies:
 
 ### Scoped Streamable HTTP MCP (Pi and Claude Code)
 
-For coding sessions in Pi, Claude Code, or remote agents that query scrubbed signals, Herdr workspaces, and proxied host tools without copying host credentials into their environments, `task relay:mcp:http` (or `bun src/relay-server.ts <primary> --http`) exposes a stateless MCP `2026-07-28` (`server/discover`) Streamable HTTP endpoint backed by the same tool registry, `egress.ts` scrubber, and mode-`0600` `.state/mcp-audit.jsonl` as stdio `relay-mcp`:
+For coding sessions in Pi, Claude Code, or remote agents that query scrubbed signals, Herdr workspaces, and proxied host tools without copying host credentials into their environments, `task relay:mcp:http` (or `bun src/relay-server.ts <primary> --http`) exposes a stateless MCP `2026-07-28` (`server/discover`) Streamable HTTP endpoint backed by the same tool registry, `src/core/egress.ts` scrubber, and mode-`0600` `.state/mcp-audit.jsonl` as stdio `relay-mcp`:
 
 - **Loopback or Tailscale bind only**: `mcp_http.bind` accepts only loopback (`127.0.0.0/8`, `localhost`, `::1`) or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses; wildcards (`0.0.0.0`, `::`) and LAN/public IPs fail closed at config load and startup.
 - **Fail-closed auth & Origin/Host checks**: every request requires a per-client `Authorization: Bearer <token>` resolved from `clients.<name>.token_env` in `.env.local` (never raw secrets in YAML), compared in constant time. Missing/invalid tokens return `401`; unlisted `Host` or `Origin` headers (including `Origin: null`) return `403`.
-- **Per-client tool allowlists & mandatory scrubbing**: each client sees and can invoke only its exact `allow_tools` list (default `read_only: true`). Every HTTP response passes through `egress.ts` PHI/secret scrubbing and logs `{ at, client, server, tool, ok, duration_ms, ... }` to mode-`0600` `.state/mcp-audit.jsonl`.
+- **Per-client tool allowlists & mandatory scrubbing**: each client sees and can invoke only its exact `allow_tools` list (default `read_only: true`). Every HTTP response passes through `src/core/egress.ts` PHI/secret scrubbing and logs `{ at, client, server, tool, ok, duration_ms, ... }` to mode-`0600` `.state/mcp-audit.jsonl`.
 
 Configure `mcp_http` in `relay.local.yaml` and store per-client bearer tokens in `.env.local`:
 
