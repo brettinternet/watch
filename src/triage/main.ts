@@ -22,12 +22,19 @@ import {
   sourceEntries,
   sourceIds,
 } from "../core/config";
-import { mergeRedactions, type RedactionCounts, totalRedactions } from "../core/egress";
+import {
+  applyEgressToFollowups,
+  mergeRedactions,
+  type RedactionCounts,
+  totalRedactions,
+} from "../core/egress";
 import type { HttpCache } from "../core/http";
 import { type ConsumerLease, formatLease, readLease } from "../core/lease";
 import { formatPause, type PauseState, readPause } from "../core/pause";
 import {
   type AgentInboxSignalEvent,
+  type AgentInboxUpdateEvent,
+  buildBriefingInboxEvent,
   buildEmergencyPassthroughNotification,
   buildRelaySnapshotWithEgress,
   buildSignalEventWithEgress,
@@ -1272,6 +1279,7 @@ async function run(
     const nodeId = relayHost(cfg.node);
     const token = relayToken(cfg.upstream, runEnv);
     const events: AgentInboxSignalEvent[] = [];
+    const extraEvents: AgentInboxUpdateEvent[] = [];
     const redactions: RedactionCounts = {};
     let blockedCount = 0;
 
@@ -1281,18 +1289,89 @@ async function run(
       if (built.event) events.push(built.event);
       else if (built.mode === "block") blockedCount++;
     }
+
+    // In push-only mode (`!standalone_triage.enabled`), also forward loud triggers and due
+    // follow-up reminders to Agent Inbox so nothing is silently dropped or sent to Pushover.
+    let pushFollowups: FollowupsEvaluation | undefined;
+    let pushFollowupRemindedIds: string[] = [];
+    if (!cfg.standalone_triage.enabled) {
+      if (triggerOutcome.loud.length > 0) {
+        const names = [...new Set(triggerOutcome.loud.map((r) => r.name))];
+        const label = names.join(", ");
+        extraEvents.push(
+          buildBriefingInboxEvent({
+            node: cfg.node,
+            kind: "trigger",
+            dateKey: `${Math.floor(plan.now / 60_000)}-${names.join("_")}`,
+            title: `Triggers: ${label}`,
+            body: `Fired triggers: ${label}`,
+            tags: ["watch", "trigger"],
+          }),
+        );
+      }
+      const existingLedger = readState<Followups>(ledgerPath(root));
+      const hasOpenFollowups = Object.values(existingLedger).some((l) => !l.closed);
+      const hasSlackSaved = Object.values(cfg.collectors.slack).some((s) => s.saved);
+      if (hasOpenFollowups || hasSlackSaved) {
+        pushFollowups = await evaluateFollowups({
+          root,
+          stateDir,
+          cfg,
+          servers,
+          ran: collected.ran,
+          all: collected.all,
+          fresh: remaining,
+          afterHours: plan.afterHours,
+          now: plan.now,
+          mailRead,
+        });
+        failures.push(...pushFollowups.failures);
+        if (pushFollowups.listed.length > 0) {
+          const openMap = Object.fromEntries(pushFollowups.listed);
+          const scrubbed = applyEgressToFollowups(openMap, egress);
+          mergeRedactions(redactions, scrubbed.redactions);
+          const surviving = Object.entries(scrubbed.open);
+          if (surviving.length > 0) {
+            const lines = stillOpen(
+              surviving.map(([, l]) => l),
+              plan.now,
+            );
+            const remindableSet = new Set(pushFollowups.reminders.map(([id]) => id));
+            pushFollowupRemindedIds = surviving
+              .map(([id]) => id)
+              .filter((id) => remindableSet.has(id));
+            const title = `Still open: ${lines.length} follow-up${lines.length === 1 ? "" : "s"}`;
+            extraEvents.push(
+              buildBriefingInboxEvent({
+                node: cfg.node,
+                kind: "followups",
+                dateKey: `${Math.floor(plan.now / 60_000)}-${surviving.map(([id]) => id).join("_")}`,
+                title,
+                body: lines.join("\n"),
+                tags: ["watch", "followups"],
+              }),
+            );
+          }
+        }
+      }
+    }
+
     const redactionTotal = totalRedactions(redactions);
     if (redactionTotal > 0) {
       log.egress_redactions = redactionTotal;
       log.egress_redactions_by_type = redactions;
     }
 
+    const outboundEvents: ({ idempotency_key: string } & Record<string, unknown>)[] = [
+      ...events,
+      ...extraEvents,
+    ];
     let deliveredCount = 0;
     let passthroughNotified = false;
     if (dryRun) {
       if (endpoint) {
         console.log(
-          `\nwould spool ${events.length} event(s) to ${safeRelayUrl(endpoint)}${blockedCount ? ` (${blockedCount} blocked by egress)` : ""}`,
+          `\nwould spool ${outboundEvents.length} event(s) to ${safeRelayUrl(endpoint)}${blockedCount ? ` (${blockedCount} blocked by egress)` : ""}`,
         );
       }
     } else {
@@ -1302,7 +1381,7 @@ async function run(
       try {
         let enqueued = 0;
         let dropped = 0;
-        for (const ev of events) {
+        for (const ev of outboundEvents) {
           const res = spool.enqueue(ev, plan.now);
           if (res.inserted) enqueued++;
           dropped += res.dropped;
@@ -1404,6 +1483,24 @@ async function run(
     }
 
     if (!cfg.standalone_triage.enabled) {
+      if (!dryRun && pushFollowups) {
+        let ledger = pushFollowups.ledger;
+        if (pushFollowupRemindedIds.length > 0) {
+          ledger = remind(
+            ledger,
+            pushFollowupRemindedIds,
+            plan.now,
+            cfg.standalone_triage.work_hours,
+            cfg.standalone_triage.followups.again,
+          );
+        }
+        if (JSON.stringify(ledger) !== JSON.stringify(pushFollowups.ledgerBefore)) {
+          saveFollowups(pushFollowups.ledgerFile, ledger);
+        }
+        if (pushFollowups.digesting) {
+          writeFileSync(pushFollowups.lastDigestPath, new Date(plan.now).toISOString());
+        }
+      }
       const handledSignals = [...triggerOutcome.consumed, ...remaining];
       if (!dryRun && handledSignals.length > 0) {
         writeState(

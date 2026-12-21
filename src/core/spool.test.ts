@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "./config";
@@ -755,4 +763,149 @@ test("deriveSignalTags and deriveSignalUrgency produce deterministic factual tag
   expect(built.event?.node_id).toBe("work-mac");
   expect(built.event?.tags).toEqual(["github", "pr_ci_failed"]);
   assertNoTrustOrTaintClaim(built.event as unknown as Record<string, unknown>);
+});
+
+test("push-only mode forwards ready-to-merge signals, due follow-ups, and loud triggers to Agent Inbox without calling tell", async () => {
+  const root = makeRoot();
+  const now = Date.parse("2026-06-08T15:00:00Z");
+
+  writeFileSync(
+    join(root, "relay.yaml"),
+    [
+      "schema_version: 2",
+      "node:",
+      "  id: work-mac",
+      "upstream:",
+      "  mode: push",
+      "  inbox_url: https://agent.example.test/v1/events",
+      "collectors:",
+      "  github:",
+      "    prs: { repos: [acme/api] }",
+      "  slack:",
+      "    acme: { url: https://acme.slack.com }",
+      "  linear:",
+      "    acme: {}",
+      "standalone_triage:",
+      "  enabled: false",
+      "  triggers:",
+      "    deploy-verify:",
+      "      when: { sources: [slack/acme], text: now on staging }",
+      "      quiet: false",
+      "      consume: true",
+      '      run: "true"',
+    ].join("\n"),
+  );
+
+  // Seed one due open follow-up in .state/followups.json (Linear anchor still listed as unread).
+  const linearAsk: Signal = {
+    key: "linear/acme:ENG-7:comment:1",
+    source: "acme",
+    kind: "linear",
+    channel: "ENG-7",
+    ts: "1780920000",
+    time: new Date(now - 3 * 3_600_000).toISOString(),
+    author: "Sam",
+    text: "Can you review the design doc?",
+    to: "me",
+  };
+  mkdirSync(join(root, ".state"), { recursive: true });
+  writeFileSync(
+    join(root, ".state", "followups.json"),
+    JSON.stringify({
+      loop1: {
+        opened: new Date(now - 3 * 3_600_000).toISOString(),
+        next: new Date(now - 60_000).toISOString(),
+        reminded: [],
+        priority: "normal",
+        ask: "Sam asked for review on design doc",
+        who: "Sam",
+        where: "ENG-7",
+        anchors: [linearAsk],
+      },
+    }),
+  );
+  // Mark linearAsk as already seen so it is in `all` (still unread) without being `fresh`.
+  writeFileSync(
+    join(root, ".state", "cursors.json"),
+    JSON.stringify({ "linear/acme": { "ENG-7": "1780920000" } }),
+  );
+
+  const readyPr: Signal = {
+    key: "github/prs:acme/api#42:ready:2026-06-08",
+    source: "prs",
+    kind: "github",
+    channel: "acme/api",
+    stream: "acme/api#42:ready",
+    ts: "1780930800",
+    time: "2026-06-08T15:00:00Z",
+    author: "github",
+    text: "Ready to merge: Ship feature",
+    url: "https://github.com/acme/api/pull/42",
+  };
+  const stagingSignal: Signal = {
+    key: "slack/acme:C2:1780930801.000100",
+    source: "acme",
+    kind: "slack",
+    channel: "#deploys",
+    ts: "1780930801.000100",
+    time: "2026-06-08T15:00:01Z",
+    author: "deploy-bot",
+    text: "Release now on staging",
+    to: "me",
+    bot: true,
+  };
+
+  const posted: Record<string, unknown>[] = [];
+  const tellCalls: string[][] = [];
+
+  const code = await runMain({
+    dryRun: false,
+    root,
+    now,
+    env: { WATCH_RELAY_TOKEN: "tok" },
+    collectors: [
+      ["github/prs", async () => [readyPr]],
+      ["slack/acme", async () => [stagingSignal]],
+      ["linear/acme", async () => [linearAsk]],
+    ],
+    fetchFn: async (_url, init) => {
+      posted.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response("{}", { status: 200 });
+    },
+    notifyFn: async (argv) => {
+      tellCalls.push(argv);
+      return { delivered: true, detail: "exit 0" };
+    },
+  });
+
+  expect(code).toBe(0);
+  expect(tellCalls).toHaveLength(0);
+  const readyEv = posted.find((e) => e.kind === "signal" && e.source_kind === "github");
+  expect(readyEv).toMatchObject({
+    kind: "signal",
+    node_id: "work-mac",
+    source_kind: "github",
+    tags: ["github", "pr_ci_passed", "pr_ready"],
+  });
+
+  const triggerEv = posted.find((e) => e.project === "trigger");
+  expect(triggerEv).toMatchObject({
+    kind: "update",
+    node_id: "work-mac",
+    tags: ["watch", "trigger"],
+    summary: "Triggers: deploy-verify",
+  });
+
+  const followupEv = posted.find((e) => e.project === "followups");
+  expect(followupEv).toMatchObject({
+    kind: "update",
+    node_id: "work-mac",
+    tags: ["watch", "followups"],
+    summary: "Still open: 1 follow-up",
+  });
+  expect(String(followupEv!.details)).toContain("Sam asked for review on design doc");
+
+  // Follow-up reminded array advanced so it does not re-remind immediately on the next run.
+  const updatedLedger = JSON.parse(readFileSync(join(root, ".state", "followups.json"), "utf8"));
+  expect(updatedLedger.loop1.reminded).toHaveLength(1);
 });

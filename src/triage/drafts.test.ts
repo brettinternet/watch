@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
@@ -603,5 +603,52 @@ test("action-mcp --draft-only disables direct comment/review tools and allowlist
   } finally {
     await client.close();
     await server.close();
+  }
+});
+
+test("stageDraft pushes to Agent Inbox via spool instead of tell when upstream.mode is push", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-draft-push-"));
+  const tellCalls: string[][] = [];
+  const posted: Record<string, unknown>[] = [];
+  try {
+    const pushCfg: Config = {
+      ...TEST_CFG,
+      node: { ...TEST_CFG.node, id: "work-mac" },
+      upstream: {
+        ...TEST_CFG.upstream,
+        mode: "push",
+        inbox_url: "https://agent.example.test",
+        token_env: "AGENT_INBOX_TOKEN",
+      },
+    };
+    const res = await stageDraft({
+      primary: root,
+      itemKey: "triage-1",
+      source: "github/prs",
+      kind: "github",
+      target: { repo: "acme/api", number: 42 },
+      text: "Looks good to merge",
+      env: { AGENT_INBOX_TOKEN: "inbox-secret" },
+      loadConfig: () => pushCfg,
+      sendNotify: async (argv) => {
+        tellCalls.push(argv);
+        return { delivered: true, detail: "ok" };
+      },
+      fetchFn: async (_url, init) => {
+        posted.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response("{}", { status: 200 });
+      },
+    });
+    expect(res.notified).toBe(true);
+    expect(tellCalls).toHaveLength(0);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({
+      kind: "update",
+      node_id: "work-mac",
+      tags: ["watch", "draft", "github"],
+      project: "draft",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

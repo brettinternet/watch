@@ -444,7 +444,7 @@ export type AgentInboxUpdateEvent = {
 
 export function buildBriefingInboxEvent(opts: {
   node?: NodeConfig;
-  kind: "standup" | "agenda";
+  kind: "standup" | "agenda" | "followups" | "trigger" | "draft";
   dateKey: string;
   source?: string;
   title: string;

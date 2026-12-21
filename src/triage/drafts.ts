@@ -8,6 +8,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import "../collectors/registry";
 import { type Config, loadConfig } from "../core/config";
+import { readLease } from "../core/lease";
+import { buildBriefingInboxEvent, isSpoolPushActive } from "../core/relay";
+import { spoolAndDrainEvent } from "../core/spool";
 import { type Followups, ledgerPath, settleKeys } from "./followups";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
@@ -149,8 +152,10 @@ export type StageDraftInput = {
   url?: string;
   keys?: string[];
   now?: () => number;
+  env?: Record<string, string | undefined>;
   loadConfig?: (root: string) => Config;
   sendNotify?: (argv: string[]) => Promise<{ delivered: boolean; detail: string }>;
+  fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
 } & (
   | { kind: "slack"; target: SlackDraftTarget }
   | { kind: "github"; target: GithubDraftTarget }
@@ -213,11 +218,40 @@ export async function stageDraft(input: StageDraftInput): Promise<StageDraftResu
   let notifyError: string | undefined;
   try {
     const cfg = getConfig(input.primary);
-    const res = await sendNotify(
-      tellArgv(input.primary, cfg.standalone_triage.notify, "low", title, body, draft.url),
-    );
-    notified = res.delivered;
-    if (!res.delivered) notifyError = res.detail;
+    const lease = readLease(input.primary, now);
+    if (isSpoolPushActive(cfg.upstream, lease)) {
+      const event = buildBriefingInboxEvent({
+        node: cfg.node,
+        kind: "draft",
+        dateKey: id,
+        title,
+        body: draft.url ? `${body}\n${draft.url}` : body,
+        tags: ["watch", "draft", draft.kind],
+      });
+      const res = await spoolAndDrainEvent({
+        root: input.primary,
+        upstream: cfg.upstream,
+        event,
+        env: input.env ?? process.env,
+        now,
+        ...(input.fetchFn ? { fetchImpl: input.fetchFn } : {}),
+      });
+      if (res.missingToken) {
+        notifyError = `missing bearer token in env ${res.missingToken}`;
+      } else if (res.failed && res.error) {
+        notifyError = `${res.error} (spooled for retry)`;
+      } else {
+        notified = true;
+      }
+    } else if (lease) {
+      notified = false;
+    } else {
+      const res = await sendNotify(
+        tellArgv(input.primary, cfg.standalone_triage.notify, "low", title, body, draft.url),
+      );
+      notified = res.delivered;
+      if (!res.delivered) notifyError = res.detail;
+    }
   } catch (e) {
     notifyError = String(e);
   }
