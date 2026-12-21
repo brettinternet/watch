@@ -5,10 +5,13 @@ import { join, resolve } from "node:path";
 import {
   agendaBlocks,
   type Block,
+  createCalendarEvent,
+  deleteCalendarEvent,
   fetchAgenda,
   meetings,
   parseAgendaArgs,
   parseIsoDate,
+  readCreatedEvents,
   runAgenda,
 } from "./agenda";
 import { leasePath, writeLease } from "../core/lease";
@@ -398,6 +401,226 @@ test("runAgenda skips tell under an active consumer lease and notifies without o
     expect(sent).toHaveLength(2);
   } finally {
     console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createCalendarEvent records created events and deleteCalendarEvent only deletes events we created", async () => {
+  const dir = tempRoot(LOCAL_CONFIG());
+  try {
+    const targetEpoch = Math.floor(new Date(2026, 11, 22, 12, 0, 0).getTime() / 1000);
+    const todayEpoch = Math.floor(new Date(2026, 11, 20, 12, 0, 0).getTime() / 1000);
+    const createdUrl =
+      "https://outlook.office365.com/owa/?itemid=ITEM123&exvsurl=1&path=/calendar/item";
+    const calls: Array<{ method: string; args: Record<string, string> }> = [];
+    let currentHash = "h0";
+    let showingDate = "2026-12-20";
+    let eventExists = false;
+
+    const api: WebApi = async (method, args = {}) => {
+      calls.push({ method, args });
+      if (method === "apps.profile.get") {
+        return { app_profile: { is_installed: true, bot_user: { id: "U_BOT" } } };
+      }
+      if (method === "conversations.open") return { channel: { id: "D_BOT" } };
+      if (method === "conversations.info") {
+        return {
+          app_home: { home_view_id: "V_HOME", app_installed_team_id: "T_TEAM" },
+          home_view: { hash: currentHash },
+        };
+      }
+      if (method === "apps.home.dispatchOpenEvent") {
+        showingDate = "2026-12-20";
+        currentHash = `h-today-${calls.length}`;
+        return { ok: true };
+      }
+      if (method === "blocks.actions") {
+        const action = JSON.parse(args.actions!)[0];
+        if (action.type === "datepicker") {
+          showingDate = action.selected_date;
+          currentHash = `h-date-${calls.length}`;
+        }
+        return { ok: true };
+      }
+      if (method === "views.get") {
+        if (args.view_id === "V_CREATE_MODAL") {
+          return {
+            view: {
+              id: "V_CREATE_MODAL",
+              hash: "mhash1",
+              callback_id: "calendar_create_event_view",
+              blocks: [
+                {
+                  type: "input",
+                  block_id: "CREATE_EVENT_START_TIME",
+                  element: {
+                    type: "static_select",
+                    action_id: "START_TIME",
+                    options: [{ text: { type: "plain_text", text: "10:00 AM" }, value: "10:00" }],
+                  },
+                },
+                {
+                  type: "input",
+                  block_id: "CREATE_EVENT_DURATION",
+                  element: {
+                    type: "static_select",
+                    action_id: "DURATION",
+                    options: [
+                      { text: { type: "plain_text", text: "30 minutes" }, value: "30" },
+                      { text: { type: "plain_text", text: "1 hour" }, value: "60" },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (args.view_id === "V_DELETE_MODAL") {
+          return {
+            view: {
+              id: "V_DELETE_MODAL",
+              hash: "dhash1",
+              callback_id: "calendar_delete_event_view",
+              title: { text: "Delete event" },
+              blocks: [],
+            },
+          };
+        }
+        const blocks: Block[] = [
+          {
+            type: "section",
+            text: {
+              text: `*<!date^${showingDate === "2026-12-22" ? targetEpoch : todayEpoch}^{date_long_pretty}|Day>*`,
+            },
+          },
+          {
+            type: "actions",
+            block_id: "calendar_agenda_controls",
+            elements: [
+              { type: "datepicker", action_id: "calendar_agenda_datepicker" },
+              {
+                type: "button",
+                action_id: "calendar_create_event",
+                text: { type: "plain_text", text: "Create event" },
+                value: "AFV5ECLBZ_CREATE_EVENT:2026-12-20",
+              },
+            ],
+          },
+        ];
+        if (showingDate === "2026-12-22" && eventExists) {
+          blocks.push({
+            type: "section",
+            block_id: "ev_blk",
+            text: {
+              text: ` *<${createdUrl.replace(/&/g, "&amp;")}|Design sync>* (_me@example.com_)\n<!date^${targetEpoch}^{time}|x>-<!date^${targetEpoch + 1800}^{time}|x>`,
+            },
+            accessory: {
+              type: "overflow",
+              action_id: "calendar_event_overflow:EVT_SLACK_1:RSVP_NONE",
+              options: [
+                {
+                  text: { type: "plain_text", text: "View event details" },
+                  value: "OVERFLOW_EVENT_DETAILS",
+                },
+                {
+                  text: { type: "plain_text", text: "Delete event" },
+                  value: "OVERFLOW_DELETE_EVENT",
+                },
+              ],
+            },
+          });
+        }
+        return { view: { id: "V_HOME", hash: currentHash, bot_id: "B_OUTLOOK", blocks } };
+      }
+      if (method === "views.submit") {
+        if (args.view_id === "V_CREATE_MODAL") {
+          eventExists = true;
+          return {
+            ok: true,
+            response_action: "update",
+            view: {
+              title: { text: "Success" },
+              blocks: [
+                {
+                  type: "section",
+                  text: {
+                    text: `*Design sync* has been added to <${createdUrl.replace(/&/g, "&amp;")}|your calendar>.`,
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (args.view_id === "V_DELETE_MODAL") {
+          eventExists = false;
+          return { ok: true, view: null, response_action: null };
+        }
+      }
+      throw new Error(`unexpected api call: ${method}`);
+    };
+
+    // Refuse deleting an unknown event ID before touching Slack.
+    const callsBefore = calls.length;
+    await expect(
+      deleteCalendarEvent({
+        root: dir,
+        id: "EVT_NOT_OURS",
+        source: "acme",
+        env: SLACK_ENV,
+        api,
+        sleep: async () => {},
+      }),
+    ).rejects.toThrow(/only events created by watch can be deleted/);
+    expect(calls.length).toBe(callsBefore);
+
+    // Create event -> tracked in .state/calendar-created.json with Slack event ID.
+    const created = await createCalendarEvent({
+      root: dir,
+      source: "acme",
+      title: "Design sync",
+      date: "2026-12-22",
+      startTime: "10:00",
+      durationMinutes: 60,
+      description: "Review API",
+      attendees: ["U123"],
+      now: new Date(2026, 11, 20, 9, 0, 0),
+      env: SLACK_ENV,
+      api,
+      sleep: async () => {},
+      waitForModal: async (_src, _api, _tok, trigger) => {
+        await trigger();
+        return "V_CREATE_MODAL";
+      },
+    });
+    expect(created).toMatchObject({
+      id: "EVT_SLACK_1",
+      source: "acme",
+      date: "2026-12-22",
+      title: "Design sync",
+      startTime: "10:00",
+      durationMinutes: 60,
+      url: createdUrl,
+    });
+    expect(readCreatedEvents(dir)).toHaveLength(1);
+
+    // Delete that created event -> removes from Slack and from ledger.
+    const deleted = await deleteCalendarEvent({
+      root: dir,
+      id: "EVT_SLACK_1",
+      now: new Date(2026, 11, 20, 9, 5, 0),
+      env: SLACK_ENV,
+      api,
+      sleep: async () => {},
+      waitForModal: async (_src, _api, _tok, trigger) => {
+        await trigger();
+        return "V_DELETE_MODAL";
+      },
+    });
+    expect(deleted.deleted).toBe(true);
+    expect(deleted.event.id).toBe("EVT_SLACK_1");
+    expect(readCreatedEvents(dir)).toHaveLength(0);
+    expect(eventExists).toBe(false);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

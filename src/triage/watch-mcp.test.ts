@@ -21,16 +21,7 @@ import {
 const NOW = Date.parse("2026-06-10T15:00:00Z");
 const hoursAgo = (h: number) => new Date(NOW - h * 3_600_000).toISOString();
 
-async function connectWatch(opts: {
-  primary: string;
-  readOnly?: boolean;
-  noSlack?: boolean;
-  env?: Record<string, string | undefined>;
-  now?: () => number;
-  connectSlack?: SlackConnector;
-  fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
-  fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
-}) {
+async function connectWatch(opts: Parameters<typeof createWatchServer>[0]) {
   const server = createWatchServer({ env: {}, ...opts });
   const client = new Client({ name: "watch-test", version: "1" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -862,6 +853,89 @@ test("calendar_agenda is registered only when direct Slack web API is allowed an
       expect(seen[0]?.source).toBe("acme");
     } finally {
       await enabled.close();
+    }
+
+    // Read-only omits calendar_create_event and calendar_delete_event while keeping calendar_agenda
+    const ro = await connectWatch({
+      primary,
+      readOnly: true,
+      env: {
+        SLACK_ACME_XOXC_TOKEN: "xoxc-test",
+        SLACK_ACME_XOXD_TOKEN: "xoxd-test",
+      },
+      now: () => NOW,
+    });
+    try {
+      const { tools } = await ro.client.listTools();
+      expect(tools.some((t) => t.name === "calendar_agenda")).toBe(true);
+      expect(tools.some((t) => t.name === "calendar_create_event")).toBe(false);
+      expect(tools.some((t) => t.name === "calendar_delete_event")).toBe(false);
+    } finally {
+      await ro.close();
+    }
+
+    // Writable exposes calendar_create_event and calendar_delete_event and forwards args
+    const rw = await connectWatch({
+      primary,
+      env: {
+        SLACK_ACME_XOXC_TOKEN: "xoxc-test",
+        SLACK_ACME_XOXD_TOKEN: "xoxd-test",
+      },
+      now: () => NOW,
+      createCalendarEvent: async (opts) => ({
+        id: "EVT_1",
+        source: opts.source ?? "acme",
+        date: opts.date,
+        title: opts.title,
+        startTime: opts.startTime,
+        durationMinutes: opts.durationMinutes ?? 30,
+        createdAt: new Date(NOW).toISOString(),
+      }),
+      deleteCalendarEvent: async (opts) => ({
+        deleted: true,
+        event: {
+          id: opts.id,
+          source: opts.source ?? "acme",
+          date: "2026-06-15",
+          title: "Design sync",
+          startTime: "10:00",
+          durationMinutes: 30,
+          createdAt: new Date(NOW).toISOString(),
+        },
+      }),
+    });
+    try {
+      const { tools } = await rw.client.listTools();
+      expect(tools.some((t) => t.name === "calendar_create_event")).toBe(true);
+      expect(tools.some((t) => t.name === "calendar_delete_event")).toBe(true);
+
+      const created = JSON.parse(
+        textOf(
+          await rw.client.callTool({
+            name: "calendar_create_event",
+            arguments: {
+              title: "Design sync",
+              date: "2026-06-15",
+              start_time: "10:00",
+              duration_minutes: 60,
+              source: "acme",
+            },
+          }),
+        ),
+      );
+      expect(created).toMatchObject({ id: "EVT_1", title: "Design sync", durationMinutes: 60 });
+
+      const deleted = JSON.parse(
+        textOf(
+          await rw.client.callTool({
+            name: "calendar_delete_event",
+            arguments: { id: "EVT_1", source: "acme" },
+          }),
+        ),
+      );
+      expect(deleted).toMatchObject({ deleted: true, event: { id: "EVT_1" } });
+    } finally {
+      await rw.close();
     }
   } finally {
     rmSync(primary, { recursive: true, force: true });

@@ -12,7 +12,16 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { channelIds } from "./actions";
-import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
+import {
+  type AgendaResult,
+  type CreateCalendarEventOptions,
+  type CreatedCalendarEvent,
+  createCalendarEvent,
+  type DeleteCalendarEventOptions,
+  deleteCalendarEvent,
+  type FetchAgendaOptions,
+  fetchAgenda,
+} from "./agenda";
 import { type FetchStandupOptions, fetchStandup, type StandupJson } from "./standup";
 import "../collectors/registry";
 import { type EgressMode, loadConfig, Priority, type RelayEgress, sourceIds } from "../core/config";
@@ -92,6 +101,10 @@ export type WatchMcpContext = {
   now: () => number;
   connectSlack: SlackConnector;
   fetchAgenda: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  createCalendarEvent?: (opts: CreateCalendarEventOptions) => Promise<CreatedCalendarEvent>;
+  deleteCalendarEvent?: (
+    opts: DeleteCalendarEventOptions,
+  ) => Promise<{ deleted: true; event: CreatedCalendarEvent }>;
   fetchStandup: (opts: FetchStandupOptions) => Promise<StandupJson>;
   egress?: RelayEgress;
   afterTool?: ToolPostProcessor;
@@ -1060,6 +1073,126 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
           return applySlackOutputEgress(mode, res, meta);
         }),
     );
+
+    if (!ctx.readOnly) {
+      server.registerTool(
+        "calendar_create_event",
+        {
+          description:
+            "Create an Outlook Calendar event via Slack's Outlook Calendar app. Records the created event in .state/calendar-created.json so calendar_delete_event can remove it later.",
+          inputSchema: {
+            title: z.string().min(1).max(200).describe("Event title"),
+            date: z
+              .string()
+              .regex(/^\d{4}-\d{2}-\d{2}$/)
+              .describe("Event date in YYYY-MM-DD format"),
+            start_time: z
+              .string()
+              .regex(/^([01]\d|2[0-3]):(00|30)$/)
+              .describe(
+                "Start time in HH:MM 24-hour format (30-minute increments, e.g. 09:00, 14:30)",
+              ),
+            duration_minutes: z
+              .number()
+              .int()
+              .positive()
+              .optional()
+              .describe(
+                "Duration in minutes (default: 30; supported: 15, 30, 45, 60, 90, 120, 150, 180, 210, 240)",
+              ),
+            description: z.string().max(2000).optional().describe("Optional event description"),
+            attendees: z
+              .array(z.string().min(1))
+              .max(50)
+              .optional()
+              .describe("Optional Slack user IDs to invite"),
+            source: z
+              .string()
+              .min(1)
+              .optional()
+              .describe(`Slack workspace name (default: ${agendaSources[0]})`),
+          },
+        },
+        (args) =>
+          runAsync(ctx, "calendar_create_event", async (meta) => {
+            const target = args.source ?? agendaSources[0]!;
+            const mode = resolveEgressMode(ctx.egress, {
+              kind: "slack",
+              source: target,
+              mcpTool: "calendar_create_event",
+            });
+            if (mode === "block" || mode === "metadata_only") {
+              meta.egressMode = mode;
+              return fail(
+                egressBlockedError(
+                  `calendar_create_event is refused under "${mode}" egress policy`,
+                ),
+              );
+            }
+            const created = await (ctx.createCalendarEvent ?? createCalendarEvent)({
+              root: ctx.primary,
+              source: args.source,
+              title: args.title,
+              date: args.date,
+              startTime: args.start_time,
+              durationMinutes: args.duration_minutes,
+              description: args.description,
+              attendees: args.attendees,
+              now: new Date(ctx.now()),
+              env: ctx.env,
+            });
+            return applySlackOutputEgress(mode, ok(created), meta);
+          }),
+      );
+
+      server.registerTool(
+        "calendar_delete_event",
+        {
+          description:
+            "Delete an Outlook Calendar event via Slack's Outlook Calendar app. Only events created by watch (tracked in .state/calendar-created.json) can be deleted.",
+          inputSchema: {
+            id: z.string().min(1).describe("Event ID returned by calendar_create_event"),
+            source: z
+              .string()
+              .min(1)
+              .optional()
+              .describe(`Optional Slack workspace name (one of: ${agendaSources.join(", ")})`),
+          },
+        },
+        (args) =>
+          runAsync(ctx, "calendar_delete_event", async (meta) => {
+            const targets = args.source ? [args.source] : agendaSources;
+            const mode = ctx.egress
+              ? strictestMode(
+                  targets.map((s) =>
+                    resolveEgressMode(ctx.egress, {
+                      kind: "slack",
+                      source: s,
+                      mcpTool: "calendar_delete_event",
+                    }),
+                  ),
+                  ctx.egress.default_mode,
+                )
+              : "allow";
+            if (mode === "block" || mode === "metadata_only") {
+              meta.egressMode = mode;
+              return fail(
+                egressBlockedError(
+                  `calendar_delete_event is refused under "${mode}" egress policy`,
+                ),
+              );
+            }
+            const result = await (ctx.deleteCalendarEvent ?? deleteCalendarEvent)({
+              root: ctx.primary,
+              id: args.id,
+              source: args.source,
+              now: new Date(ctx.now()),
+              env: ctx.env,
+            });
+            return applySlackOutputEgress(mode, ok(result), meta);
+          }),
+      );
+    }
   }
 }
 
@@ -1072,6 +1205,10 @@ export function createWatchServer(opts: {
   now?: () => number;
   connectSlack?: SlackConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  createCalendarEvent?: (opts: CreateCalendarEventOptions) => Promise<CreatedCalendarEvent>;
+  deleteCalendarEvent?: (
+    opts: DeleteCalendarEventOptions,
+  ) => Promise<{ deleted: true; event: CreatedCalendarEvent }>;
   fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
 }): McpServer {
   const ctx: WatchMcpContext = {
@@ -1083,6 +1220,8 @@ export function createWatchServer(opts: {
     now: opts.now ?? Date.now,
     connectSlack: opts.connectSlack ?? connectServer,
     fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
+    createCalendarEvent: opts.createCalendarEvent ?? createCalendarEvent,
+    deleteCalendarEvent: opts.deleteCalendarEvent ?? deleteCalendarEvent,
     fetchStandup: opts.fetchStandup ?? fetchStandup,
   };
   const server = new McpServer({ name: "watch", version: "1" });

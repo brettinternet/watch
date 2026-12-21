@@ -26,7 +26,16 @@ import {
   resolveLinearTarget,
   resolveSlackTarget,
 } from "./actions";
-import { type AgendaResult, type FetchAgendaOptions, fetchAgenda } from "./agenda";
+import {
+  type AgendaResult,
+  type CreateCalendarEventOptions,
+  type CreatedCalendarEvent,
+  createCalendarEvent,
+  type DeleteCalendarEventOptions,
+  deleteCalendarEvent,
+  type FetchAgendaOptions,
+  fetchAgenda,
+} from "./agenda";
 import {
   approveDraft,
   discardDraft,
@@ -55,6 +64,10 @@ export type RelayTriageOptions = {
   connectSlack?: SlackConnector;
   connectSlackActions?: SlackConnector;
   fetchAgenda?: (opts: FetchAgendaOptions) => Promise<AgendaResult>;
+  createCalendarEvent?: (opts: CreateCalendarEventOptions) => Promise<CreatedCalendarEvent>;
+  deleteCalendarEvent?: (
+    opts: DeleteCalendarEventOptions,
+  ) => Promise<{ deleted: true; event: CreatedCalendarEvent }>;
   fetchStandup?: (opts: FetchStandupOptions) => Promise<StandupJson>;
   webApi?: typeof webApi;
   runGh?: typeof gh;
@@ -132,6 +145,8 @@ export function registerRelayTriageTools(
     now: rctx.now,
     connectSlack: opts.connectSlack ?? connectServer,
     fetchAgenda: opts.fetchAgenda ?? fetchAgenda,
+    createCalendarEvent: opts.createCalendarEvent ?? createCalendarEvent,
+    deleteCalendarEvent: opts.deleteCalendarEvent ?? deleteCalendarEvent,
     fetchStandup: opts.fetchStandup ?? fetchStandup,
     ...(rctx.egress ? { egress: rctx.egress } : {}),
     afterTool: (tool, result, durationMs, meta): ToolResult => {

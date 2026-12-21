@@ -4,7 +4,8 @@
  * notification. Exit codes match main.ts: 0 notified/found, 78 (Noon noop) no meetings,
  * 1 failure.
  */
-import { resolve } from "node:path";
+import { mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import "../collectors/registry";
 import {
   effectiveEgress,
@@ -15,6 +16,8 @@ import {
 } from "../core/config";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";
+import { serverEnv } from "../core/slack-env";
+import { readState, writeState } from "../core/types";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { directWebApiAllowed, type WebApi, webApi } from "../collectors/sources/slack";
@@ -22,22 +25,37 @@ import { directWebApiAllowed, type WebApi, webApi } from "../collectors/sources/
 const NOOP = 78;
 const OUTLOOK_CALENDAR = "AFV5ECLBZ"; // Slack's app ID, the same in every workspace
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const HHMM_RE = /^([01]\d|2[0-3]):(00|30)$/;
+const OVERFLOW_ID_RE = /^calendar_event_overflow:([^:]+):/;
 
+type TextObject = { type?: string; text?: string; emoji?: boolean };
+type SelectOption = { text?: TextObject; value?: string };
 type BlockElement = {
   type?: string;
   action_id?: string;
   url?: string;
-  text?: { text?: string };
+  value?: string;
+  text?: TextObject;
+  options?: SelectOption[];
 };
 export type Block = {
   type: string;
   block_id?: string;
-  text?: { text?: string };
-  accessory?: { type?: string };
+  text?: TextObject;
+  accessory?: { type?: string; action_id?: string; options?: SelectOption[] };
+  element?: BlockElement;
   elements?: BlockElement[];
 };
-type View = { hash: string; bot_id?: string; blocks: Block[] };
+type View = {
+  id?: string;
+  hash: string;
+  bot_id?: string;
+  callback_id?: string;
+  title?: TextObject;
+  blocks: Block[];
+};
 export type Meeting = {
+  id?: string;
   title: string;
   start?: Date;
   end?: Date;
@@ -46,6 +64,16 @@ export type Meeting = {
   url?: string;
   joinUrl?: string;
   source?: string;
+};
+export type CreatedCalendarEvent = {
+  id: string;
+  source: string;
+  date: string;
+  title: string;
+  startTime: string;
+  durationMinutes: number;
+  url?: string;
+  createdAt: string;
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -107,7 +135,11 @@ export function meetings(blocks: Block[], source?: string): Meeting[] {
         ? next.elements?.find((el) => el.type === "button" && typeof el.url === "string" && el.url)
         : undefined;
 
+    const overflowId = b.accessory.action_id
+      ? OVERFLOW_ID_RE.exec(b.accessory.action_id)?.[1]
+      : undefined;
     const item: Meeting = {
+      ...(overflowId ? { id: overflowId } : {}),
       title: unescape(label.replace(/[*_]/g, "")).trim() || "(no title)",
       start,
       end,
@@ -133,6 +165,53 @@ function findDatepicker(blocks: Block[]): { blockId: string; actionId: string } 
   return undefined;
 }
 
+function findCreateButton(
+  blocks: Block[],
+): { blockId: string; actionId: string; text: TextObject; value: string } | undefined {
+  for (const b of blocks) {
+    if (b.type !== "actions" || !b.block_id || !b.elements) continue;
+    const btn = b.elements.find(
+      (e) => e.type === "button" && e.action_id === "calendar_create_event" && e.value,
+    );
+    if (btn?.action_id && btn.value) {
+      return {
+        blockId: b.block_id,
+        actionId: btn.action_id,
+        text: btn.text ?? { type: "plain_text", text: "Create event", emoji: true },
+        value: btn.value,
+      };
+    }
+  }
+  return undefined;
+}
+
+type OutlookHome = {
+  channelId: string;
+  viewId: string;
+  teamId: string;
+  beforeHash?: string;
+};
+
+async function resolveOutlookHome(api: WebApi): Promise<OutlookHome | undefined> {
+  const profile = await api("apps.profile.get", { app: OUTLOOK_CALENDAR }).catch((e) => {
+    if (message(e).endsWith("app_not_found")) return undefined;
+    throw e;
+  });
+  const bot = profile?.app_profile?.bot_user?.id;
+  if (!profile?.app_profile?.is_installed || !bot) return undefined;
+
+  const { channel } = await api("conversations.open", { users: bot, return_im: "true" });
+  const info = await api("conversations.info", { channel: channel.id, return_app_home: "true" });
+  const viewId: string | undefined = info.app_home?.home_view_id;
+  if (!viewId) throw new Error("Outlook Calendar has no Home tab; open it once in Slack");
+  return {
+    channelId: channel.id,
+    viewId,
+    teamId: info.app_home.app_installed_team_id,
+    beforeHash: info.home_view?.hash,
+  };
+}
+
 /**
  * Fetches Outlook Calendar Home tab blocks for `targetDate`.
  * For today, dispatches `apps.home.dispatchOpenEvent`; for any other date, drives the Home tab's
@@ -146,24 +225,15 @@ export async function agendaBlocks(
 ): Promise<Block[] | undefined> {
   const now = opts?.now ?? new Date();
   const sleep = opts?.sleep ?? ((ms: number) => Bun.sleep(ms));
-  const profile = await api("apps.profile.get", { app: OUTLOOK_CALENDAR }).catch((e) => {
-    if (message(e).endsWith("app_not_found")) return undefined;
-    throw e;
-  });
-  const bot = profile?.app_profile?.bot_user?.id;
-  if (!profile?.app_profile?.is_installed || !bot) return undefined;
-
-  const { channel } = await api("conversations.open", { users: bot, return_im: "true" });
-  const info = await api("conversations.info", { channel: channel.id, return_app_home: "true" });
-  const viewId: string | undefined = info.app_home?.home_view_id;
-  if (!viewId) throw new Error("Outlook Calendar has no Home tab; open it once in Slack");
-  const teamId: string = info.app_home.app_installed_team_id;
+  const home = await resolveOutlookHome(api);
+  if (!home) return undefined;
+  const { channelId, viewId, teamId } = home;
 
   const targetStr = formatLocalDate(targetDate);
   if (sameDay(targetDate, now)) {
-    const before: string | undefined = info.home_view?.hash;
+    const before = home.beforeHash;
     await api("apps.home.dispatchOpenEvent", {
-      id: channel.id,
+      id: channelId,
       type: "home",
       service_team_id: teamId,
     });
@@ -180,7 +250,7 @@ export async function agendaBlocks(
   let picker = findDatepicker(current.blocks);
   if (!picker) {
     await api("apps.home.dispatchOpenEvent", {
-      id: channel.id,
+      id: channelId,
       type: "home",
       service_team_id: teamId,
     });
@@ -221,11 +291,549 @@ export async function agendaBlocks(
   } finally {
     // Restore the user's Slack Home tab back to Today so it isn't left parked on a future date.
     await api("apps.home.dispatchOpenEvent", {
-      id: channel.id,
+      id: channelId,
       type: "home",
       service_team_id: teamId,
     }).catch(() => {});
   }
+}
+
+export function createdEventsPath(root: string): string {
+  return join(root, ".state", "calendar-created.json");
+}
+
+export function readCreatedEvents(root: string): CreatedCalendarEvent[] {
+  const data = readState<{ events?: CreatedCalendarEvent[] }>(createdEventsPath(root));
+  return Array.isArray(data.events) ? data.events : [];
+}
+
+export function writeCreatedEvents(root: string, events: CreatedCalendarEvent[]): void {
+  const path = createdEventsPath(root);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeState(path, { events });
+}
+
+export type WaitForModalFn = (
+  source: string,
+  api: WebApi,
+  clientToken: string,
+  trigger: () => Promise<void>,
+) => Promise<string>;
+
+async function defaultWaitForModal(
+  source: string,
+  api: WebApi,
+  env: Record<string, string | undefined>,
+  clientToken: string,
+  trigger: () => Promise<void>,
+): Promise<string> {
+  const senv = serverEnv(source, env, "");
+  const rtm = await api("rtm.connect", {});
+  const ws = new WebSocket(rtm.url, {
+    headers: {
+      cookie: `d=${senv.SLACK_MCP_XOXD_TOKEN}`,
+      "user-agent": senv.SLACK_MCP_USER_AGENT!,
+    },
+  } as unknown as string[]);
+
+  try {
+    await new Promise<void>((res, rej) => {
+      const t = setTimeout(() => rej(new Error("Slack RTM connect timed out")), 10_000);
+      ws.addEventListener("open", () => {
+        clearTimeout(t);
+        res();
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(t);
+        rej(new Error("Slack RTM WebSocket error"));
+      });
+    });
+
+    const opened = new Promise<string>((res, rej) => {
+      const t = setTimeout(
+        () => rej(new Error("Outlook Calendar modal did not open within 15s")),
+        15_000,
+      );
+      ws.addEventListener("message", (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            client_token?: string;
+            view_id?: string;
+          };
+          if (msg.type === "view_opened" && msg.client_token === clientToken && msg.view_id) {
+            clearTimeout(t);
+            res(msg.view_id);
+          }
+        } catch {}
+      });
+    });
+
+    await trigger();
+    return await opened;
+  } finally {
+    try {
+      ws.close();
+    } catch {}
+  }
+}
+
+function resolveCalendarWriteSource(
+  root: string,
+  env: Record<string, string | undefined>,
+  requested: string | undefined,
+  mcpTool: string,
+): { source: string; egress?: RelayEgress; mode?: EgressMode } {
+  const cfg = loadConfig(root);
+  const configured = Object.keys(cfg.collectors.slack);
+  const allowed = configured.filter((name) => directWebApiAllowed(name, env));
+
+  let source: string;
+  if (requested) {
+    const name = normalizeSourceName(requested.trim());
+    if (!configured.includes(name)) {
+      throw new Error(
+        `unknown Slack source "${name}" (configured: ${configured.join(", ") || "none"})`,
+      );
+    }
+    if (!allowed.includes(name)) {
+      throw new Error(
+        `Slack source "${name}" does not have direct web API enabled (available: ${allowed.join(", ") || "none"})`,
+      );
+    }
+    source = name;
+  } else {
+    if (allowed.length === 0) {
+      throw new Error("no Slack source with direct web API enabled");
+    }
+    source = allowed[0]!;
+  }
+
+  const egress = effectiveEgress(cfg.node);
+  let mode: EgressMode | undefined;
+  if (hasActiveEgress(egress)) {
+    mode = resolveEgressMode(egress, { kind: "slack", source, mcpTool });
+    if (mode === "block" || mode === "metadata_only") {
+      throw new Error(
+        `${mcpTool} targeting slack/${source} is refused under "${mode}" egress policy`,
+      );
+    }
+  }
+  return { source, egress, mode };
+}
+
+function extractUrlItemId(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).searchParams.get("itemid") ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function matchEventBlock(
+  blocks: Block[],
+  opts: { id?: string; url?: string; title?: string },
+): Block | undefined {
+  for (const b of blocks) {
+    if (b.type !== "section" || b.accessory?.type !== "overflow" || !b.text?.text) continue;
+    const actionId = b.accessory.action_id ?? "";
+    const parsedId = OVERFLOW_ID_RE.exec(actionId)?.[1];
+    if (opts.id && parsedId === opts.id) return b;
+    const linkMatch = b.text.text.match(/<(https?:\/\/[^|>]+)\|/);
+    const blockUrl = linkMatch?.[1] ? unescape(linkMatch[1]) : undefined;
+    if (opts.url && blockUrl && blockUrl === opts.url) return b;
+    const targetItemId = extractUrlItemId(opts.url);
+    const blockItemId = extractUrlItemId(blockUrl);
+    if (targetItemId && blockItemId && targetItemId === blockItemId) return b;
+  }
+  if (opts.title) {
+    const parsed = meetings(blocks);
+    const idx = parsed.findIndex((m) => m.title === opts.title && m.id);
+    if (idx >= 0) {
+      const targetId = parsed[idx]!.id!;
+      return blocks.find(
+        (b) =>
+          b.type === "section" &&
+          b.accessory?.type === "overflow" &&
+          b.accessory.action_id?.startsWith(`calendar_event_overflow:${targetId}:`),
+      );
+    }
+  }
+  return undefined;
+}
+
+async function openHomeDateView(
+  api: WebApi,
+  home: OutlookHome,
+  targetDate: Date,
+  opts: { now: Date; sleep: (ms: number) => Promise<void> },
+): Promise<View> {
+  const { channelId, viewId, teamId } = home;
+  const targetStr = formatLocalDate(targetDate);
+  if (sameDay(targetDate, opts.now)) {
+    const { view: beforeView }: { view: View } = await api("views.get", { view_id: viewId });
+    await api("apps.home.dispatchOpenEvent", {
+      id: channelId,
+      type: "home",
+      service_team_id: teamId,
+    });
+    for (let i = 0; i < 15; i++) {
+      await opts.sleep(800);
+      const { view }: { view: View } = await api("views.get", { view_id: viewId });
+      const [shown] = epochs(view.blocks.find((b) => b.type === "section")?.text?.text ?? "");
+      if (view.hash !== beforeView.hash && shown && sameDay(shown, targetDate)) return view;
+    }
+    const { view }: { view: View } = await api("views.get", { view_id: viewId });
+    return view;
+  }
+
+  let { view: current }: { view: View } = await api("views.get", { view_id: viewId });
+  let picker = findDatepicker(current.blocks);
+  if (!picker) {
+    await api("apps.home.dispatchOpenEvent", {
+      id: channelId,
+      type: "home",
+      service_team_id: teamId,
+    });
+    for (let i = 0; i < 8 && !picker; i++) {
+      await opts.sleep(800);
+      ({ view: current } = await api("views.get", { view_id: viewId }));
+      picker = findDatepicker(current.blocks);
+    }
+  }
+  if (!picker) throw new Error("Outlook Calendar Home tab has no datepicker control");
+
+  const before = current.hash;
+  await api("blocks.actions", {
+    actions: JSON.stringify([
+      {
+        type: "datepicker",
+        block_id: picker.blockId,
+        action_id: picker.actionId,
+        selected_date: targetStr,
+      },
+    ]),
+    container: JSON.stringify({ type: "view", view_id: viewId }),
+    service_id: current.bot_id ?? OUTLOOK_CALENDAR,
+    service_team_id: teamId,
+    client_token: `web-${Date.now()}`,
+  });
+
+  for (let i = 0; i < 20; i++) {
+    await opts.sleep(800);
+    const { view }: { view: View } = await api("views.get", { view_id: viewId });
+    const [shown] = epochs(view.blocks.find((b) => b.type === "section")?.text?.text ?? "");
+    if (view.hash !== before && shown && sameDay(shown, targetDate)) return view;
+  }
+  throw new Error(`Outlook Calendar didn't publish Home tab for ${targetStr} within 16s`);
+}
+
+export type CreateCalendarEventOptions = {
+  root?: string;
+  source?: string;
+  title: string;
+  date: string;
+  startTime: string;
+  durationMinutes?: number;
+  description?: string;
+  attendees?: string[];
+  now?: Date;
+  env?: Record<string, string | undefined>;
+  api?: WebApi;
+  waitForModal?: WaitForModalFn;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+/**
+ * Creates an Outlook Calendar event via Slack's Outlook Calendar app modal and records the
+ * created event in `.state/calendar-created.json` so `deleteCalendarEvent` can safely remove it.
+ */
+export async function createCalendarEvent(
+  opts: CreateCalendarEventOptions,
+): Promise<CreatedCalendarEvent> {
+  const root = opts.root ?? resolve(import.meta.dir, "../..");
+  const env = opts.env ?? process.env;
+  const now = opts.now ?? new Date();
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  const title = opts.title.trim();
+  if (!title) throw new Error("event title must be non-empty");
+  const targetDate = parseIsoDate(opts.date);
+  if (!targetDate) throw new Error(`invalid date "${opts.date}" (expected YYYY-MM-DD)`);
+  const dateStr = formatLocalDate(targetDate);
+  const startTime = opts.startTime.trim();
+  if (!HHMM_RE.test(startTime)) {
+    throw new Error(
+      `invalid start_time "${opts.startTime}" (expected HH:MM in 30-minute increments)`,
+    );
+  }
+  const durationMinutes = opts.durationMinutes ?? 30;
+  if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
+    throw new Error(`invalid duration_minutes "${durationMinutes}"`);
+  }
+
+  const { source } = resolveCalendarWriteSource(root, env, opts.source, "calendar_create_event");
+  const api = opts.api ?? webApi(source, env);
+  const waitForModal: WaitForModalFn =
+    opts.waitForModal ?? ((src, a, tok, trig) => defaultWaitForModal(src, a, env, tok, trig));
+
+  const home = await resolveOutlookHome(api);
+  if (!home) throw new Error(`Outlook Calendar isn't installed in slack/${source}`);
+
+  let { view: current }: { view: View } = await api("views.get", { view_id: home.viewId });
+  let createBtn = findCreateButton(current.blocks);
+  if (!createBtn) {
+    await api("apps.home.dispatchOpenEvent", {
+      id: home.channelId,
+      type: "home",
+      service_team_id: home.teamId,
+    });
+    for (let i = 0; i < 8 && !createBtn; i++) {
+      await sleep(800);
+      ({ view: current } = await api("views.get", { view_id: home.viewId }));
+      createBtn = findCreateButton(current.blocks);
+    }
+  }
+  if (!createBtn) {
+    throw new Error("Outlook Calendar Home tab has no Create event button");
+  }
+
+  const openToken = `web-${now.getTime()}-${Math.floor(Math.random() * 1e6)}`;
+  const modalViewId = await waitForModal(source, api, openToken, async () => {
+    await api("blocks.actions", {
+      actions: JSON.stringify([
+        {
+          type: "button",
+          block_id: createBtn!.blockId,
+          action_id: createBtn!.actionId,
+          text: createBtn!.text,
+          value: createBtn!.value,
+        },
+      ]),
+      container: JSON.stringify({ type: "view", view_id: home.viewId }),
+      service_id: current.bot_id ?? OUTLOOK_CALENDAR,
+      service_team_id: home.teamId,
+      client_token: openToken,
+    });
+  });
+
+  const { view: modal }: { view: View } = await api("views.get", { view_id: modalViewId });
+  const startBlock = modal.blocks.find((b) => b.block_id === "CREATE_EVENT_START_TIME");
+  const durBlock = modal.blocks.find((b) => b.block_id === "CREATE_EVENT_DURATION");
+  const startOpt = startBlock?.element?.options?.find((o) => o.value === startTime);
+  if (!startOpt) {
+    throw new Error(
+      `unsupported start_time "${startTime}" (expected HH:MM in 30-minute increments)`,
+    );
+  }
+  const durStr = String(durationMinutes);
+  const durOpt = durBlock?.element?.options?.find((o) => o.value === durStr);
+  if (!durOpt) {
+    const valid = (durBlock?.element?.options ?? []).map((o) => o.value).filter(Boolean);
+    throw new Error(
+      `unsupported duration_minutes ${durationMinutes} (supported: ${valid.join(", ")})`,
+    );
+  }
+
+  const values: Record<string, unknown> = {
+    CREATE_EVENT_TITLE: { title: { type: "plain_text_input", value: title } },
+    CREATE_EVENT_DESC: {
+      description: { type: "plain_text_input", value: opts.description?.trim() || null },
+    },
+    CREATE_EVENT_DATE: { date: { type: "datepicker", selected_date: dateStr } },
+    CREATE_EVENT_START_TIME: {
+      START_TIME: { type: "static_select", selected_option: startOpt },
+    },
+    CREATE_EVENT_DURATION: {
+      DURATION: { type: "static_select", selected_option: durOpt },
+    },
+    CREATE_EVENT_SELECT_ATTENDEES: {
+      attendees: { type: "multi_users_select", selected_users: opts.attendees ?? [] },
+    },
+  };
+
+  const submitRes = (await api("views.submit", {
+    view_id: modal.id ?? modalViewId,
+    state: JSON.stringify({ values }),
+    hash: modal.hash,
+    client_token: `web-${Date.now()}`,
+  })) as {
+    response_action?: string;
+    errors?: Record<string, string>;
+    view?: View;
+  };
+
+  if (submitRes.response_action === "errors" && submitRes.errors) {
+    const details = Object.values(submitRes.errors).join("; ");
+    throw new Error(`Outlook Calendar rejected event: ${details}`);
+  }
+  if (submitRes.view?.title?.text && submitRes.view.title.text.toLowerCase() !== "success") {
+    const msg = submitRes.view.blocks
+      .map((b) => b.text?.text ?? "")
+      .join(" ")
+      .trim();
+    throw new Error(`Outlook Calendar failed to create event: ${msg || submitRes.view.title.text}`);
+  }
+
+  const successText = submitRes.view?.blocks.map((b) => b.text?.text ?? "").join("\n") ?? "";
+  const urlMatch = successText.match(/<(https?:\/\/[^|>]+)\|/);
+  const url = urlMatch?.[1] ? unescape(urlMatch[1]) : undefined;
+
+  // Locate the newly created event on the target date's Home tab to capture its Slack event ID.
+  let eventId: string | undefined;
+  try {
+    const dateView = await openHomeDateView(api, home, targetDate, { now, sleep });
+    const found = matchEventBlock(dateView.blocks, { url, title });
+    eventId = found?.accessory?.action_id
+      ? OVERFLOW_ID_RE.exec(found.accessory.action_id)?.[1]
+      : undefined;
+  } catch {
+    // Non-fatal: fall back to Outlook itemid below so the created event is still tracked.
+  } finally {
+    if (!sameDay(targetDate, now)) {
+      await api("apps.home.dispatchOpenEvent", {
+        id: home.channelId,
+        type: "home",
+        service_team_id: home.teamId,
+      }).catch(() => {});
+    }
+  }
+
+  const id = eventId ?? extractUrlItemId(url) ?? `created-${now.getTime()}`;
+  const record: CreatedCalendarEvent = {
+    id,
+    source,
+    date: dateStr,
+    title,
+    startTime,
+    durationMinutes,
+    ...(url ? { url } : {}),
+    createdAt: now.toISOString(),
+  };
+
+  const existing = readCreatedEvents(root).filter(
+    (e) => !(e.id === record.id && e.source === source),
+  );
+  existing.push(record);
+  writeCreatedEvents(root, existing);
+  return record;
+}
+
+export type DeleteCalendarEventOptions = {
+  root?: string;
+  id: string;
+  source?: string;
+  now?: Date;
+  env?: Record<string, string | undefined>;
+  api?: WebApi;
+  waitForModal?: WaitForModalFn;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+/**
+ * Deletes an Outlook Calendar event via Slack's Outlook Calendar app.
+ * Fail-closed: only events recorded in `.state/calendar-created.json` (created by watch) can be
+ * deleted.
+ */
+export async function deleteCalendarEvent(
+  opts: DeleteCalendarEventOptions,
+): Promise<{ deleted: true; event: CreatedCalendarEvent }> {
+  const root = opts.root ?? resolve(import.meta.dir, "../..");
+  const env = opts.env ?? process.env;
+  const now = opts.now ?? new Date();
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  const id = opts.id.trim();
+  if (!id) throw new Error("event id must be non-empty");
+  const requestedSource = opts.source ? normalizeSourceName(opts.source.trim()) : undefined;
+
+  const created = readCreatedEvents(root);
+  const record = created.find(
+    (e) => e.id === id && (!requestedSource || e.source === requestedSource),
+  );
+  if (!record) {
+    throw new Error(
+      `Refusing to delete event "${id}": only events created by watch can be deleted`,
+    );
+  }
+
+  const { source } = resolveCalendarWriteSource(root, env, record.source, "calendar_delete_event");
+  const api = opts.api ?? webApi(source, env);
+  const waitForModal: WaitForModalFn =
+    opts.waitForModal ?? ((src, a, tok, trig) => defaultWaitForModal(src, a, env, tok, trig));
+
+  const home = await resolveOutlookHome(api);
+  if (!home) throw new Error(`Outlook Calendar isn't installed in slack/${source}`);
+
+  const targetDate = parseIsoDate(record.date);
+  if (!targetDate) throw new Error(`invalid recorded date "${record.date}"`);
+
+  try {
+    const dateView = await openHomeDateView(api, home, targetDate, { now, sleep });
+    const block = matchEventBlock(dateView.blocks, {
+      id: record.id,
+      url: record.url,
+      title: record.title,
+    });
+    if (!block?.block_id || !block.accessory?.action_id) {
+      throw new Error(
+        `event "${record.id}" ("${record.title}") was not found on ${record.date} in slack/${source}`,
+      );
+    }
+    const delOpt = block.accessory.options?.find((o) => o.value === "OVERFLOW_DELETE_EVENT");
+    if (!delOpt) {
+      throw new Error(
+        `Outlook Calendar does not offer Delete event for "${record.id}" ("${record.title}")`,
+      );
+    }
+
+    const delToken = `web-${now.getTime()}-${Math.floor(Math.random() * 1e6)}`;
+    const confirmViewId = await waitForModal(source, api, delToken, async () => {
+      await api("blocks.actions", {
+        actions: JSON.stringify([
+          {
+            type: "overflow",
+            block_id: block.block_id,
+            action_id: block.accessory!.action_id,
+            selected_option: delOpt,
+          },
+        ]),
+        container: JSON.stringify({ type: "view", view_id: home.viewId }),
+        service_id: dateView.bot_id ?? OUTLOOK_CALENDAR,
+        service_team_id: home.teamId,
+        client_token: delToken,
+      });
+    });
+
+    const { view: confirmModal }: { view: View } = await api("views.get", {
+      view_id: confirmViewId,
+    });
+    if (confirmModal.callback_id && confirmModal.callback_id !== "calendar_delete_event_view") {
+      throw new Error(`unexpected delete confirmation modal "${confirmModal.callback_id}"`);
+    }
+
+    await api("views.submit", {
+      view_id: confirmModal.id ?? confirmViewId,
+      state: JSON.stringify({ values: {} }),
+      hash: confirmModal.hash,
+      client_token: `web-${Date.now()}`,
+    });
+  } finally {
+    if (!sameDay(targetDate, now)) {
+      await api("apps.home.dispatchOpenEvent", {
+        id: home.channelId,
+        type: "home",
+        service_team_id: home.teamId,
+      }).catch(() => {});
+    }
+  }
+
+  writeCreatedEvents(
+    root,
+    created.filter((e) => !(e.id === record.id && e.source === record.source)),
+  );
+  return { deleted: true, event: record };
 }
 
 const hhmm = (d: Date) => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
