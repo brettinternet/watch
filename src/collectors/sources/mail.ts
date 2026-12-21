@@ -258,8 +258,9 @@ export function parseOutlookTime(label: string, now: number): number | undefined
     const at = new Date(now);
     for (let i = 0; i < 7; i++, at.setDate(at.getDate() - 1)) {
       if (at.getDay() === want) {
-        const when = hm(+m[2]!, +m[3]!, m[4]!, at).getTime();
-        return when > now + FUTURE_SKEW ? when - 7 * 24 * 60 * 60_000 : when;
+        hm(+m[2]!, +m[3]!, m[4]!, at);
+        if (at.getTime() > now + FUTURE_SKEW) at.setDate(at.getDate() - 7);
+        return at.getTime();
       }
     }
   }
