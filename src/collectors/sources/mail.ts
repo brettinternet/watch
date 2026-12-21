@@ -256,8 +256,13 @@ export function parseOutlookTime(label: string, now: number): number | undefined
   if (m) {
     const want = WEEKDAYS.indexOf(m[1]!.slice(0, 3).toLowerCase());
     const at = new Date(now);
-    for (let i = 0; i < 7; i++, at.setDate(at.getDate() - 1))
-      if (at.getDay() === want) return hm(+m[2]!, +m[3]!, m[4]!, at).getTime();
+    for (let i = 0; i < 7; i++, at.setDate(at.getDate() - 1)) {
+      if (at.getDay() === want) {
+        hm(+m[2]!, +m[3]!, m[4]!, at);
+        if (at.getTime() > now + FUTURE_SKEW) at.setDate(at.getDate() - 7);
+        return at.getTime();
+      }
+    }
   }
   const abs = Date.parse(t);
   return Number.isNaN(abs) ? undefined : abs;
