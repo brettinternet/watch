@@ -668,6 +668,234 @@ export function buildSignalEventWithEgress(
   };
 }
 
+export type FollowupCandidatePayloadInput = {
+  readonly anchorKey: string;
+  readonly sourceKind: string;
+  readonly instance: string;
+  readonly channel: string;
+  readonly author?: string;
+  readonly summary: string;
+  readonly details?: string;
+  readonly url?: string;
+  readonly firstSeenAt: string;
+  readonly lastActivityAt: string;
+  readonly urgencyHint?: Priority;
+  readonly tags?: readonly string[];
+};
+
+export type FollowupResolvedAnchorInput = {
+  readonly anchorKey: string;
+  readonly reason: string;
+};
+
+export type FollowupSweepPayloadInput = {
+  readonly sourceKind: string;
+  readonly instance: string;
+  readonly candidates: readonly FollowupCandidatePayloadInput[];
+  readonly activeAnchors: readonly string[];
+  readonly resolvedAnchors?: readonly FollowupResolvedAnchorInput[];
+  readonly syncedAt: string;
+  readonly complete: boolean;
+};
+
+/**
+ * Outbound Agent Inbox follow-up candidate event (`POST /v1/events`).
+ * Emitted by zero-LLM edge collectors for stale unanswered conversations/items.
+ * Intentionally carries no trust or taint claim; the hub owns triage, lifecycle, and trust policy.
+ */
+export type AgentInboxFollowupCandidateEvent = {
+  version: 1;
+  kind: "followup_candidate";
+  node_id: string;
+  idempotency_key: string;
+  anchor_key: string;
+  source_kind: string;
+  source: string;
+  channel: string;
+  author?: string;
+  summary: string;
+  details?: string;
+  url?: string;
+  first_seen_at: string;
+  last_activity_at: string;
+  urgency_hint: Priority;
+  tags: string[];
+};
+
+/**
+ * Outbound Agent Inbox follow-up sync event (`POST /v1/events`).
+ * Reports deterministic local resolution evidence so the hub can auto-close handled loops.
+ */
+export type AgentInboxFollowupSyncEvent = {
+  version: 1;
+  kind: "followup_sync";
+  node_id: string;
+  idempotency_key: string;
+  source_kind: string;
+  source: string;
+  active_anchors: string[];
+  resolved_anchors?: Array<{ anchor_key: string; reason: string }>;
+  synced_at: string;
+  complete: boolean;
+};
+
+export function followupCandidateIdempotencyKey(
+  nodeId: string,
+  candidate: Pick<FollowupCandidatePayloadInput, "anchorKey" | "lastActivityAt">,
+): string {
+  const hash = createHash("sha256")
+    .update(`${nodeId}\0${candidate.anchorKey}\0${candidate.lastActivityAt}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `fup:cand:${sanitizeIdSegment(nodeId)}:${hash}`;
+}
+
+export function followupSyncIdempotencyKey(
+  nodeId: string,
+  sweep: Pick<
+    FollowupSweepPayloadInput,
+    "sourceKind" | "instance" | "activeAnchors" | "resolvedAnchors" | "syncedAt" | "complete"
+  >,
+): string {
+  const day = sweep.syncedAt.slice(0, 10);
+  const active = [...new Set(sweep.activeAnchors)].sort();
+  const resolved = [...(sweep.resolvedAnchors ?? [])]
+    .map((r) => `${r.anchorKey}\0${r.reason}`)
+    .sort();
+  const hash = createHash("sha256")
+    .update(
+      `${nodeId}\0${sweep.sourceKind}\0${sweep.instance}\0${day}\0${sweep.complete ? "1" : "0"}\0${active.join("\n")}\0${resolved.join("\n")}`,
+    )
+    .digest("hex")
+    .slice(0, 32);
+  return `fup:sync:${sanitizeIdSegment(nodeId)}:${hash}`;
+}
+
+export function buildFollowupCandidateEventWithEgress(
+  candidate: FollowupCandidatePayloadInput,
+  opts: { nodeId: string; egress?: RelayEgress },
+): {
+  event?: AgentInboxFollowupCandidateEvent;
+  mode: EgressMode;
+  redactions: RedactionCounts;
+} {
+  const mode = resolveEgressMode(opts.egress, {
+    kind: candidate.sourceKind,
+    source: candidate.instance,
+    channel: candidate.channel,
+  });
+  const redactions: RedactionCounts = {};
+  if (mode === "block") return { mode, redactions };
+
+  const urgency_hint: Priority = candidate.urgencyHint ?? "normal";
+  const tags = [...new Set([candidate.sourceKind, ...(candidate.tags ?? [])])].sort();
+  const base = {
+    version: 1 as const,
+    kind: "followup_candidate" as const,
+    node_id: opts.nodeId,
+    idempotency_key: followupCandidateIdempotencyKey(opts.nodeId, candidate),
+    anchor_key: candidate.anchorKey.slice(0, 256),
+    source_kind: candidate.sourceKind,
+    source: candidate.instance,
+    channel: clip(candidate.channel, 200),
+    ...(candidate.url ? { url: candidate.url.slice(0, 2048) } : {}),
+    first_seen_at: candidate.firstSeenAt,
+    last_activity_at: candidate.lastActivityAt,
+    urgency_hint,
+    tags,
+  };
+
+  if (mode === "metadata_only") {
+    return {
+      mode,
+      redactions,
+      event: {
+        ...base,
+        summary: clip(
+          `${capitalizeWord(urgency_hint)}-priority follow-up candidate in ${candidate.channel} (redacted on host; inspect locally)`,
+          300,
+        ),
+      },
+    };
+  }
+
+  if (mode === "scrub_local") {
+    const summaryRes = scrubText(candidate.summary, opts.egress);
+    mergeRedactions(redactions, summaryRes.byType);
+    let author: string | undefined;
+    if (candidate.author) {
+      const authorRes = scrubText(candidate.author, opts.egress);
+      mergeRedactions(redactions, authorRes.byType);
+      author = clip(authorRes.text, 120);
+    }
+    let details: string | undefined;
+    if (candidate.details) {
+      const detailsRes = scrubText(candidate.details, opts.egress);
+      mergeRedactions(redactions, detailsRes.byType);
+      details = detailsRes.text.slice(0, 4_096);
+    }
+    return {
+      mode,
+      redactions,
+      event: {
+        ...base,
+        ...(author ? { author } : {}),
+        summary: clip(summaryRes.text.replace(/\s+/g, " ").trim() || "(no text)", 300),
+        ...(details ? { details } : {}),
+      },
+    };
+  }
+
+  const singleLine = candidate.summary.replace(/\s+/g, " ").trim();
+  const details = candidate.details?.slice(0, 4_096);
+  return {
+    mode,
+    redactions,
+    event: {
+      ...base,
+      ...(candidate.author ? { author: clip(candidate.author, 120) } : {}),
+      summary: clip(singleLine || "(no text)", 300),
+      ...(details ? { details } : {}),
+    },
+  };
+}
+
+export function buildFollowupSyncEventWithEgress(
+  sweep: FollowupSweepPayloadInput,
+  opts: { nodeId: string; egress?: RelayEgress },
+): {
+  event?: AgentInboxFollowupSyncEvent;
+  mode: EgressMode;
+} {
+  const mode = resolveEgressMode(opts.egress, {
+    kind: sweep.sourceKind,
+    source: sweep.instance,
+  });
+  if (mode === "block") return { mode };
+
+  const active_anchors = [...new Set(sweep.activeAnchors)].slice(0, 500);
+  const resolved_anchors = sweep.resolvedAnchors?.slice(0, 500).map((r) => ({
+    anchor_key: r.anchorKey.slice(0, 256),
+    reason: clip(r.reason, 160),
+  }));
+
+  return {
+    mode,
+    event: {
+      version: 1,
+      kind: "followup_sync",
+      node_id: opts.nodeId,
+      idempotency_key: followupSyncIdempotencyKey(opts.nodeId, sweep),
+      source_kind: sweep.sourceKind,
+      source: sweep.instance,
+      active_anchors,
+      ...(resolved_anchors && resolved_anchors.length > 0 ? { resolved_anchors } : {}),
+      synced_at: sweep.syncedAt,
+      complete: sweep.complete,
+    },
+  };
+}
+
 /**
  * Builds a deterministic, zero-LLM Tell notification for emergency/passthrough events when
  * Agent Inbox has remained unreachable past `relay.passthrough_after`.

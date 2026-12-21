@@ -1,16 +1,26 @@
 #!/usr/bin/osascript -l JavaScript
 // Reads recent Mail.app inbox messages (all accounts) for watch's `mail` source (client: apple).
-// List mode (default): prints a JSON array of { id, subject, sender, date, unread, snippet }.
+// List mode (default): prints a JSON array of { id, subject, sender, date, unread, replied, flagged, bulk, snippet }.
 // Body mode (--id): prints a JSON object { id, subject, sender, date, unread, body } or null.
 // Read-only.
 // Usage: scripts/mail-apple [--unread-only] [--limit N]
 //        scripts/mail-apple --id <messageId> [--max-chars N]
-// Bulk property reads (one Apple event each) keep listing fast; per-message content() is read only
-// for the top `limit` messages, and any per-message read error falls back to an empty snippet.
+// Bulk property reads (one Apple event each) keep listing fast; per-message content()/allHeaders()
+// are read only for the top `limit` messages, and any per-message read error falls back cleanly.
 ObjC.import("Foundation");
 
 const SNIPPET_CHARS = 400;
 const DEFAULT_BODY_CHARS = 2000;
+const BULK_HEADER_RE =
+  /^(?:list-unsubscribe|list-id):|^precedence:\s*(?:bulk|list|junk)\b|^auto-submitted:\s*(?!no\b)\S+/im;
+const AUTOMATED_SENDER_RE =
+  /(?:^|<|\b)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|alerts?|mailer[-_.]?daemon|newsletter|digest|receipts?|billing|updates?|automated)@/i;
+
+function isBulkMessage(sender, headers) {
+  if (typeof headers === "string" && BULK_HEADER_RE.test(headers)) return true;
+  if (typeof sender === "string" && AUTOMATED_SENDER_RE.test(sender)) return true;
+  return false;
+}
 
 function cleanText(raw, maxChars) {
   if (typeof raw !== "string") return "";
@@ -68,13 +78,23 @@ function run(argv) {
 
   const sel = unreadOnly ? inbox.messages.whose({ readStatus: false }) : inbox.messages;
 
-  let ids, subjects, senders, dates, reads;
+  let ids, subjects, senders, dates, reads, replieds, flaggeds;
   try {
     ids = sel.messageId();
     subjects = sel.subject();
     senders = sel.sender();
     dates = sel.dateReceived();
     reads = sel.readStatus();
+    try {
+      replieds = sel.wasRepliedTo();
+    } catch (e) {
+      replieds = [];
+    }
+    try {
+      flaggeds = sel.flaggedStatus();
+    } catch (e) {
+      flaggeds = [];
+    }
   } catch (e) {
     return "[]"; // no inbox or no matching messages
   }
@@ -87,16 +107,22 @@ function run(argv) {
       sender: senders[i] || "",
       date: dates[i] ? dates[i].toISOString() : null,
       unread: !reads[i],
+      replied: Boolean(replieds[i]),
+      flagged: Boolean(flaggeds[i]),
     }))
     .filter((r) => r.date);
   rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 
   const top = rows.slice(0, limit).map((r) => {
     let snippet = "";
+    let headers = "";
     try {
       const msg = sel.at(r.i);
       if (String(msg.messageId()) === r.id) {
         snippet = cleanText(msg.content(), SNIPPET_CHARS);
+        try {
+          headers = String(msg.allHeaders() || "");
+        } catch (e) {}
       }
     } catch (e) {}
     return {
@@ -105,6 +131,9 @@ function run(argv) {
       sender: r.sender,
       date: r.date,
       unread: r.unread,
+      replied: r.replied,
+      flagged: r.flagged,
+      bulk: isBulkMessage(r.sender, headers),
       snippet,
     };
   });

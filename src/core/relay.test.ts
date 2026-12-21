@@ -15,6 +15,8 @@ import { Config } from "./config";
 import { writeLease } from "./lease";
 import { NOOP, runMain } from "../triage/main";
 import {
+  buildFollowupCandidateEventWithEgress,
+  buildFollowupSyncEventWithEgress,
   buildRelaySnapshot,
   pushRelaySnapshot,
   type RelayFollowups,
@@ -430,4 +432,73 @@ test("deterministic_only relay mode skips local LLM when consumer lease is activ
   const relayInbox = readState<RelayInbox>(relayInboxPath(root));
   expect(relayInbox.items).toHaveLength(1);
   expect(relayInbox.items[0]!.priority).toBe("low");
+});
+
+test("buildFollowupCandidateEventWithEgress and buildFollowupSyncEventWithEgress honor egress modes and idempotency", () => {
+  const candidate = {
+    anchorKey: "imessage:personal:iMessage;-;+15551234567",
+    sourceKind: "imessage",
+    instance: "personal",
+    channel: "Alex",
+    author: "Alex",
+    summary: "Alex: Please call (555) 234-5678 about SSN 123-45-6789",
+    details: "[2026-11-24 12:00Z] Alex: SSN 123-45-6789 and jane@example.com",
+    firstSeenAt: "2026-11-24T12:00:00.000Z",
+    lastActivityAt: "2026-11-24T12:00:00.000Z",
+    urgencyHint: "normal" as const,
+    tags: ["imessage", "stale_unanswered"],
+  };
+
+  const scrubbed = buildFollowupCandidateEventWithEgress(candidate, {
+    nodeId: "work-mac",
+    egress: { default_mode: "scrub_local", rules: [], custom_patterns: [] },
+  });
+  expect(scrubbed.event?.kind).toBe("followup_candidate");
+  expect(scrubbed.event?.summary).not.toContain("123-45-6789");
+  expect(scrubbed.event?.details).not.toContain("123-45-6789");
+  expect(scrubbed.event?.details).not.toContain("jane@example.com");
+
+  const metaOnly = buildFollowupCandidateEventWithEgress(candidate, {
+    nodeId: "work-mac",
+    egress: { default_mode: "metadata_only", rules: [], custom_patterns: [] },
+  });
+  expect(metaOnly.event?.summary).toContain("redacted on host");
+  expect(metaOnly.event?.details).toBeUndefined();
+  expect(metaOnly.event?.author).toBeUndefined();
+
+  const blocked = buildFollowupCandidateEventWithEgress(candidate, {
+    nodeId: "work-mac",
+    egress: { default_mode: "block", rules: [], custom_patterns: [] },
+  });
+  expect(blocked.event).toBeUndefined();
+
+  const sync1 = buildFollowupSyncEventWithEgress(
+    {
+      sourceKind: "imessage",
+      instance: "personal",
+      candidates: [],
+      activeAnchors: ["imessage:personal:a"],
+      resolvedAnchors: [{ anchorKey: "imessage:personal:b", reason: "replied in Messages" }],
+      syncedAt: "2026-11-25T18:00:00.000Z",
+      complete: true,
+    },
+    { nodeId: "work-mac", egress: { default_mode: "scrub_local", rules: [], custom_patterns: [] } },
+  );
+  const sync2 = buildFollowupSyncEventWithEgress(
+    {
+      sourceKind: "imessage",
+      instance: "personal",
+      candidates: [],
+      activeAnchors: [],
+      resolvedAnchors: [
+        { anchorKey: "imessage:personal:a", reason: "replied in Messages" },
+        { anchorKey: "imessage:personal:b", reason: "replied in Messages" },
+      ],
+      syncedAt: "2026-11-25T18:10:00.000Z",
+      complete: true,
+    },
+    { nodeId: "work-mac", egress: { default_mode: "scrub_local", rules: [], custom_patterns: [] } },
+  );
+  expect(sync1.event?.kind).toBe("followup_sync");
+  expect(sync1.event?.idempotency_key).not.toBe(sync2.event?.idempotency_key);
 });
