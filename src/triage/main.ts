@@ -1533,6 +1533,21 @@ async function run(
           advanceCursors(plan.cursors, handledSignals, plan.minTs, plan.windows),
         );
       }
+      const toTrash = uspsMessageIds(handledSignals, cfg.collectors.usps);
+      for (const [name, ids] of toTrash) {
+        if (dryRun) {
+          console.log(`would trash ${ids.length} USPS email(s) for usps/${name}`);
+          continue;
+        }
+        try {
+          const res = await trashUspsMessages(cfg.collectors.usps[name]!, ids);
+          if (res.trashed.length) {
+            console.log(`usps/${name}: trashed ${res.trashed.length} email(s)`);
+          }
+        } catch (e) {
+          failures.push(`usps/${name} trash: ${message(e)}`);
+        }
+      }
       if (!dryRun && (!plan.afterHours || plan.hasScheduled)) {
         writeState(
           join(stateDir, plan.collectedFile),
