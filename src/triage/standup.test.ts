@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../core/config";
 import { leasePath, writeLease } from "../core/lease";
+import { openSpool, spoolPath } from "../core/spool";
 import {
   applyReportEgress,
   consolidate,
@@ -305,6 +306,134 @@ test("runStandup skips tell under an active consumer lease and notifies without 
     expect(sent).toHaveLength(2);
   } finally {
     console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runStandup pushes to Agent Inbox via spool instead of tell when upstream.mode is push", async () => {
+  const dir = standupRoot(
+    [
+      "node:",
+      "  id: work-mac",
+      "upstream:",
+      "  mode: push",
+      "  inbox_url: https://agent.example.test",
+      "  token_env: AGENT_INBOX_TOKEN",
+      "standalone_triage:",
+      "  enabled: true",
+      "collectors: {}",
+    ].join("\n"),
+  );
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const logs: string[] = [];
+  const warns: string[] = [];
+  console.log = (m: string) => logs.push(String(m));
+  console.warn = (m: string) => warns.push(String(m));
+  try {
+    const monday = new Date(2026, 10, 30, 8, 0);
+    const tellCalls: string[][] = [];
+    const posted: { url: string; auth: string | null; body: Record<string, unknown> }[] = [];
+
+    // --dry-run previews spool push without posting or calling tell.
+    expect(
+      await runStandup({
+        dryRun: true,
+        root: dir,
+        now: monday,
+        env: { AGENT_INBOX_TOKEN: "inbox-secret" },
+        collectFn: async () => ({ tasks: 1, done: ["Merged api#1 Fix"], now: [], failed: [] }),
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async (url, init) => {
+          posted.push({
+            url,
+            auth: new Headers(init?.headers).get("Authorization"),
+            body: JSON.parse(String(init?.body)),
+          });
+          return new Response("{}", { status: 200 });
+        },
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(posted).toHaveLength(0);
+    expect(logs.join("\n")).toContain(
+      "would spool standup to https://agent.example.test/v1/events",
+    );
+
+    // Live run delivers via Agent Inbox spool and suppresses local tell.
+    expect(
+      await runStandup({
+        dryRun: false,
+        root: dir,
+        now: monday,
+        env: { AGENT_INBOX_TOKEN: "inbox-secret" },
+        collectFn: async () => ({
+          tasks: 1,
+          done: ["Merged api#1 Fix"],
+          now: ["Open api#2 Next"],
+          failed: [],
+        }),
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async (url, init) => {
+          posted.push({
+            url,
+            auth: new Headers(init?.headers).get("Authorization"),
+            body: JSON.parse(String(init?.body)),
+          });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toEqual({
+      url: "https://agent.example.test/v1/events",
+      auth: "Bearer inbox-secret",
+      body: {
+        kind: "update",
+        node_id: "work-mac",
+        tags: ["watch", "standup"],
+        urgency: "normal",
+        summary: "Standup: Fri, Nov 27",
+        details: "Merged api#1 Fix\nNow:\nOpen api#2 Next",
+        project: "standup",
+        idempotency_key: "standup:work-mac:2026-11-30",
+      },
+    });
+
+    // Transient upstream 503 leaves a new day's event durably spooled without falling back to tell.
+    const tuesday = new Date(2026, 11, 1, 8, 0);
+    expect(
+      await runStandup({
+        dryRun: false,
+        root: dir,
+        now: tuesday,
+        env: { AGENT_INBOX_TOKEN: "inbox-secret" },
+        collectFn: async () => ({ tasks: 1, done: ["Opened api#3 Ship"], now: [], failed: [] }),
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async () => new Response("unavailable", { status: 503 }),
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(warns.join("\n")).toContain("spooled for retry");
+    const spool = openSpool(spoolPath(dir));
+    try {
+      expect(spool.stats().pending).toBe(1);
+    } finally {
+      spool.close();
+    }
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
     rmSync(dir, { recursive: true, force: true });
   }
 });

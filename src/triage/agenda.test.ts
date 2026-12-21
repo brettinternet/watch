@@ -15,6 +15,7 @@ import {
   runAgenda,
 } from "./agenda";
 import { leasePath, writeLease } from "../core/lease";
+import { openSpool, spoolPath } from "../core/spool";
 import type { WebApi } from "../collectors/sources/slack";
 
 const event = (text: string): Block => ({
@@ -621,6 +622,136 @@ test("createCalendarEvent records created events and deleteCalendarEvent only de
     expect(readCreatedEvents(dir)).toHaveLength(0);
     expect(eventExists).toBe(false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runAgenda pushes to Agent Inbox via spool instead of tell when upstream.mode is push", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-agenda-push-"));
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const logs: string[] = [];
+  const warns: string[] = [];
+  console.log = (m: string) => logs.push(String(m));
+  console.warn = (m: string) => warns.push(String(m));
+  try {
+    copyFileSync(resolve(import.meta.dir, "../..", "relay.yaml"), join(dir, "relay.yaml"));
+    writeFileSync(
+      join(dir, "relay.local.yaml"),
+      [
+        "node:",
+        "  id: work-mac",
+        "upstream:",
+        "  mode: push",
+        "  inbox_url: https://agent.example.test",
+        "  token_env: AGENT_INBOX_TOKEN",
+        "standalone_triage:",
+        "  enabled: true",
+        "collectors:",
+        "  slack:",
+        "    acme: {}",
+      ].join("\n"),
+    );
+    const monday = new Date(2026, 10, 30, 7, 32);
+    const env = {
+      ...SLACK_ENV,
+      AGENT_INBOX_TOKEN: "inbox-secret",
+    };
+    const tellCalls: string[][] = [];
+    const posted: { url: string; auth: string | null; body: Record<string, unknown> }[] = [];
+
+    // --dry-run previews spool push without posting or calling tell.
+    expect(
+      await runAgenda({
+        dryRun: true,
+        root: dir,
+        now: monday,
+        env,
+        fetchBlocks: async () => BLOCKS,
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async (url, init) => {
+          posted.push({
+            url,
+            auth: new Headers(init?.headers).get("Authorization"),
+            body: JSON.parse(String(init?.body)),
+          });
+          return new Response("{}", { status: 200 });
+        },
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(posted).toHaveLength(0);
+    expect(logs.join("\n")).toContain("would spool agenda to https://agent.example.test/v1/events");
+
+    // Live run delivers via Agent Inbox spool and suppresses local tell.
+    expect(
+      await runAgenda({
+        dryRun: false,
+        root: dir,
+        now: monday,
+        env,
+        fetchBlocks: async () => BLOCKS,
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async (url, init) => {
+          posted.push({
+            url,
+            auth: new Headers(init?.headers).get("Authorization"),
+            body: JSON.parse(String(init?.body)),
+          });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({
+      url: "https://agent.example.test/v1/events",
+      auth: "Bearer inbox-secret",
+      body: {
+        kind: "update",
+        node_id: "work-mac",
+        tags: ["watch", "agenda", "calendar"],
+        urgency: "normal",
+        project: "agenda",
+        idempotency_key: "agenda:work-mac:2026-11-30",
+      },
+    });
+    expect(String(posted[0]!.body.summary)).toContain("meeting");
+    expect(String(posted[0]!.body.details).length).toBeGreaterThan(0);
+
+    // Transient upstream 503 spools for retry without falling back to tell.
+    expect(
+      await runAgenda({
+        dryRun: false,
+        date: "2026-12-01",
+        root: dir,
+        now: monday,
+        env,
+        fetchBlocks: async () => BLOCKS,
+        notifyFn: async (argv) => {
+          tellCalls.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+        fetchFn: async () => new Response("unavailable", { status: 503 }),
+      }),
+    ).toBe(0);
+    expect(tellCalls).toHaveLength(0);
+    expect(warns.join("\n")).toContain("spooled for retry");
+    const spool = openSpool(spoolPath(dir));
+    try {
+      expect(spool.stats().pending).toBe(1);
+    } finally {
+      spool.close();
+    }
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
     rmSync(dir, { recursive: true, force: true });
   }
 });

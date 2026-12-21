@@ -427,6 +427,46 @@ export type AgentInboxSignalEvent = {
   tags: string[];
 };
 
+/**
+ * Outbound Agent Inbox update event (`POST /v1/events`, standard `InboxEventInput` schema)
+ * for scheduled digests such as morning standup and daily agenda.
+ */
+export type AgentInboxUpdateEvent = {
+  kind: "update";
+  node_id: string;
+  tags: string[];
+  urgency: "low" | "normal" | "high";
+  summary: string;
+  details: string;
+  project: string;
+  idempotency_key: string;
+};
+
+export function buildBriefingInboxEvent(opts: {
+  node?: NodeConfig;
+  kind: "standup" | "agenda";
+  dateKey: string;
+  source?: string;
+  title: string;
+  body: string;
+  tags?: string[];
+  urgency?: "low" | "normal" | "high";
+}): AgentInboxUpdateEvent {
+  const nodeId = relayHost(opts.node);
+  const keyParts = [opts.kind, sanitizeIdSegment(nodeId), sanitizeIdSegment(opts.dateKey)];
+  if (opts.source) keyParts.push(sanitizeIdSegment(opts.source));
+  return {
+    kind: "update",
+    node_id: nodeId,
+    tags: opts.tags ?? ["watch", opts.kind],
+    urgency: opts.urgency ?? "normal",
+    summary: clip(opts.title, 300),
+    details: clip(opts.body, 4096),
+    project: opts.kind,
+    idempotency_key: keyParts.join(":").slice(0, 128),
+  };
+}
+
 const EMERGENCY_WEATHER_RE =
   /\b(tornado warning|flash flood emergency|tsunami warning|extreme wind warning)\b/i;
 

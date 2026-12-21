@@ -18,6 +18,14 @@ import {
 import "../collectors/registry";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";
+import {
+  buildBriefingInboxEvent,
+  isSpoolPushActive,
+  relayInboxUrl,
+  safeRelayUrl,
+} from "../core/relay";
+import { spoolAndDrainEvent } from "../core/spool";
+import { formatLocalDate } from "./agenda";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
 import { gh, repoBatches } from "../collectors/sources/github";
@@ -529,16 +537,20 @@ export async function runStandup(opts: {
   json?: boolean;
   root?: string;
   now?: Date;
+  env?: Env;
   collectFn?: typeof collect;
   notifyFn?: typeof notify;
+  fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<number> {
   const { dryRun, json = false } = opts;
   const root = opts.root ?? resolve(import.meta.dir, "../..");
+  const env = opts.env ?? process.env;
   const cfg = loadConfig(root);
   const now = opts.now ?? new Date();
   const emitJson = (payload: StandupJson) => console.log(JSON.stringify(payload, null, 2));
+  const log = (msg: string) => (json ? console.error(msg) : console.log(msg));
 
-  const result = await fetchStandup({ root, now, collectFn: opts.collectFn });
+  const result = await fetchStandup({ root, now, env, collectFn: opts.collectFn });
   if (result.status === "noop") {
     if (json) emitJson(result);
     else
@@ -548,28 +560,68 @@ export async function runStandup(opts: {
     return NOOP;
   }
   const { title, done, now: open, failed } = result;
-  const body = clip(
-    [
-      ...done,
-      ...(open.length ? ["Now:", ...open] : []),
-      ...(failed.length ? [`Couldn't read ${failed.join(", ")}`] : []),
-    ].join("\n"),
-    900,
-  );
+  const rawBody = [
+    ...done,
+    ...(open.length ? ["Now:", ...open] : []),
+    ...(failed.length ? [`Couldn't read ${failed.join(", ")}`] : []),
+  ].join("\n");
+  const body = clip(rawBody, 900);
   if (json) emitJson(result);
   else console.log(`\n${title}\n${body}\n`);
+  const lease = readLease(root, now.getTime(), { cleanup: !dryRun });
+  const spoolPushActive = isSpoolPushActive(cfg.upstream, lease);
+  const endpoint = spoolPushActive ? relayInboxUrl(cfg.upstream) : undefined;
   const argv = tellArgv(root, cfg.standalone_triage.notify, "low", title!, body);
   if (dryRun) {
-    if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
+    if (!json) {
+      if (spoolPushActive && endpoint) {
+        console.log(`would spool standup to ${safeRelayUrl(endpoint)}`);
+      } else {
+        console.log(`would run: ${argv.slice(0, -1).join(" ")} <standup>`);
+      }
+    }
     return failed.length ? 1 : 0;
   }
-  if (!json && readLease(root, now.getTime())) {
+  if (spoolPushActive) {
+    const event = buildBriefingInboxEvent({
+      node: cfg.node,
+      kind: "standup",
+      dateKey: formatLocalDate(now),
+      title: title!,
+      body: rawBody,
+      tags: ["watch", "standup"],
+    });
+    const res = await spoolAndDrainEvent({
+      root,
+      upstream: cfg.upstream,
+      event,
+      env,
+      now: now.getTime(),
+      ...(opts.fetchFn ? { fetchImpl: opts.fetchFn } : {}),
+    });
+    if (res.missingToken) {
+      console.warn(`standup: spool push skipped: missing bearer token in env ${res.missingToken}`);
+      return 1;
+    }
+    if (res.delivered > 0 && res.endpoint) {
+      log(
+        `standup: delivered ${res.delivered} event(s) to ${safeRelayUrl(res.endpoint)} (${res.pending} pending)`,
+      );
+    } else if (res.failed && res.error) {
+      console.warn(`standup: ${res.error} (spooled for retry)`);
+    } else if (!res.enqueued && res.endpoint) {
+      log(`standup: already spooled for ${safeRelayUrl(res.endpoint)}`);
+    }
+    return failed.length ? 1 : 0;
+  }
+  if (!json && lease) {
     console.log("standup: suppressed by active consumer lease");
     return failed.length ? 1 : 0;
   }
-  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv);
-  if (json) console.error(`tell: ${detail}`);
-  else console.log(`tell: ${detail}`);
+  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv, {
+    upstream: cfg.upstream,
+  });
+  log(`tell: ${detail}`);
   return delivered && !failed.length ? 0 : 1;
 }
 

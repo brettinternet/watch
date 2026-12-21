@@ -16,7 +16,14 @@ import {
 } from "../core/config";
 import { hasActiveEgress, resolveEgressMode, scrubText } from "../core/egress";
 import { readLease } from "../core/lease";
+import {
+  buildBriefingInboxEvent,
+  isSpoolPushActive,
+  relayInboxUrl,
+  safeRelayUrl,
+} from "../core/relay";
 import { serverEnv } from "../core/slack-env";
+import { spoolAndDrainEvent } from "../core/spool";
 import { readState, writeState } from "../core/types";
 import { clip } from "./llm";
 import { notify, tellArgv } from "./notify";
@@ -999,12 +1006,14 @@ export async function runAgenda(opts: {
   env?: Record<string, string | undefined>;
   fetchBlocks?: (source: string, targetDate: Date) => Promise<Block[] | undefined>;
   notifyFn?: typeof notify;
+  fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<number> {
   const { dryRun, json = false } = opts;
   const root = opts.root ?? resolve(import.meta.dir, "../..");
   const env = opts.env ?? process.env;
   const cfg = loadConfig(root);
   const now = opts.now ?? new Date();
+  const log = (msg: string) => (json ? console.error(msg) : console.log(msg));
   const noop = (reason: string) => {
     if (json) console.log("[]");
     else console.log(reason);
@@ -1042,29 +1051,70 @@ export async function runAgenda(opts: {
   if (list.length === 0) return noop(`no meetings ${dayLabel}`);
 
   const title = `${list.length} meeting${list.length === 1 ? "" : "s"} ${dayLabel}`;
-  const body = clip(
-    list
-      .map((m) => {
-        const time = m.start ? `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""}` : "all day";
-        return `${time} ${clip(m.title, 60)}`;
-      })
-      .join("\n"),
-    900,
-  );
+  const rawBody = list
+    .map((m) => {
+      const time = m.start ? `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""}` : "all day";
+      return `${time} ${clip(m.title, 60)}`;
+    })
+    .join("\n");
+  const body = clip(rawBody, 900);
   if (json) console.log(JSON.stringify(list, null, 2));
   else console.log(`\n${title}\n${body}\n`);
+  const lease = readLease(root, now.getTime(), { cleanup: !dryRun });
+  const spoolPushActive = isSpoolPushActive(cfg.upstream, lease);
+  const endpoint = spoolPushActive ? relayInboxUrl(cfg.upstream) : undefined;
   const argv = tellArgv(root, cfg.standalone_triage.notify, "low", title, body);
   if (dryRun) {
-    if (!json) console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
+    if (!json) {
+      if (spoolPushActive && endpoint) {
+        console.log(`would spool agenda to ${safeRelayUrl(endpoint)}`);
+      } else {
+        console.log(`would run: ${argv.slice(0, -1).join(" ")} <agenda>`);
+      }
+    }
     return 0;
   }
-  if (!json && readLease(root, now.getTime())) {
+  if (spoolPushActive) {
+    const event = buildBriefingInboxEvent({
+      node: cfg.node,
+      kind: "agenda",
+      dateKey: result.date,
+      ...(opts.source ? { source: opts.source } : {}),
+      title,
+      body: rawBody,
+      tags: ["watch", "agenda", "calendar"],
+    });
+    const res = await spoolAndDrainEvent({
+      root,
+      upstream: cfg.upstream,
+      event,
+      env,
+      now: now.getTime(),
+      ...(opts.fetchFn ? { fetchImpl: opts.fetchFn } : {}),
+    });
+    if (res.missingToken) {
+      console.warn(`agenda: spool push skipped: missing bearer token in env ${res.missingToken}`);
+      return 1;
+    }
+    if (res.delivered > 0 && res.endpoint) {
+      log(
+        `agenda: delivered ${res.delivered} event(s) to ${safeRelayUrl(res.endpoint)} (${res.pending} pending)`,
+      );
+    } else if (res.failed && res.error) {
+      console.warn(`agenda: ${res.error} (spooled for retry)`);
+    } else if (!res.enqueued && res.endpoint) {
+      log(`agenda: already spooled for ${safeRelayUrl(res.endpoint)}`);
+    }
+    return 0;
+  }
+  if (!json && lease) {
     console.log("agenda: suppressed by active consumer lease");
     return 0;
   }
-  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv);
-  if (json) console.error(`tell: ${detail}`);
-  else console.log(`tell: ${detail}`);
+  const { delivered, detail } = await (opts.notifyFn ?? notify)(argv, {
+    upstream: cfg.upstream,
+  });
+  log(`tell: ${detail}`);
   return delivered ? 0 : 1;
 }
 

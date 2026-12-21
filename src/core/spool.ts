@@ -7,7 +7,8 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { redactSecret, safeRelayUrl } from "./relay";
+import type { UpstreamConfig } from "./config";
+import { redactSecret, relayInboxUrl, relayToken, relayTokenEnvName, safeRelayUrl } from "./relay";
 
 export const DEFAULT_SPOOL_MAX_EVENTS = 5_000;
 export const DEFAULT_BACKOFF_BASE_MS = 30_000;
@@ -398,4 +399,67 @@ export class EventSpool {
 
 export function openSpool(path: string, opts?: { maxEvents?: number }): EventSpool {
   return new EventSpool(path, opts);
+}
+
+export type SpoolPushOutcome = {
+  enqueued: boolean;
+  delivered: number;
+  pending: number;
+  failed: boolean;
+  endpoint?: string;
+  missingToken?: string;
+  error?: string;
+};
+
+/**
+ * Persists a single outbound event in `.state/spool.sqlite` and attempts to drain it to the
+ * configured Agent Inbox endpoint. Leaves the event durably spooled on transient failure.
+ */
+export async function spoolAndDrainEvent(opts: {
+  root: string;
+  upstream: UpstreamConfig;
+  event: { idempotency_key: string } & Record<string, unknown>;
+  env: Record<string, string | undefined>;
+  now: number;
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+}): Promise<SpoolPushOutcome> {
+  const endpoint = relayInboxUrl(opts.upstream);
+  const token = relayToken(opts.upstream, opts.env);
+  const spool = openSpool(spoolPath(opts.root), {
+    maxEvents: opts.upstream.spool_max_events,
+  });
+  try {
+    const enq = spool.enqueue(opts.event, opts.now);
+    if (endpoint && token) {
+      const drainRes = await spool.drain({
+        endpoint,
+        token,
+        timeoutMs: opts.upstream.timeout,
+        now: opts.now,
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      });
+      return {
+        enqueued: enq.inserted,
+        delivered: drainRes.delivered,
+        pending: drainRes.pending,
+        failed: drainRes.failed,
+        endpoint,
+        ...(drainRes.error ? { error: drainRes.error } : {}),
+      };
+    }
+    const pending = spool.stats().pending;
+    if (endpoint && !token) {
+      return {
+        enqueued: enq.inserted,
+        delivered: 0,
+        pending,
+        failed: true,
+        endpoint,
+        missingToken: relayTokenEnvName(opts.upstream),
+      };
+    }
+    return { enqueued: enq.inserted, delivered: 0, pending, failed: false };
+  } finally {
+    spool.close();
+  }
 }
