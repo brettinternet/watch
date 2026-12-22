@@ -3,7 +3,11 @@
 .env.local
 .env.*.local
 *.local.yaml
+*.local.yaml.*
+*.local.yaml~
 *.local.md
+*.local.md.*
+*.local.md~
 .noon.vars
 
 # Runtime state (dedupe cursors, Slack caches)

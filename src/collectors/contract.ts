@@ -308,3 +308,32 @@ export class CollectorRegistry {
 
 /** Singleton central registry that collector modules self-register into on import. */
 export const collectorRegistry = new CollectorRegistry();
+
+/**
+ * Error indicating a collector lacks a host operating-system permission
+ * (e.g. macOS Full Disk Access, Automation / TCC, or filesystem EPERM/EACCES).
+ * Collection runners treat this as a warning rather than a hard run failure so
+ * one missing OS grant cannot hold a scheduled job in a failure streak.
+ */
+export class OsPermissionError extends Error {
+  readonly permission?: string;
+  constructor(message: string, permission?: string) {
+    super(message);
+    this.name = "OsPermissionError";
+    if (permission) this.permission = permission;
+  }
+}
+
+const OS_PERMISSION_RE =
+  /\b(?:EPERM|EACCES|SQLITE_AUTH)\b|operation not permitted|authorization denied|-1743\b|not authorized to send apple events|full disk access/i;
+
+/** Returns true when an error reflects a missing OS permission grant rather than a transient or logic failure. */
+export function isOsPermissionError(err: unknown): boolean {
+  if (err instanceof OsPermissionError) return true;
+  if (typeof err === "object" && err !== null) {
+    const code = (err as { code?: unknown }).code;
+    if (code === "EPERM" || code === "EACCES" || code === "SQLITE_AUTH") return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return OS_PERMISSION_RE.test(msg);
+}

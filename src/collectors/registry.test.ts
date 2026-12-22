@@ -562,3 +562,95 @@ test("adding a new collector requires only its module and one registry entry", a
     collectorRegistry.unregister("smoke");
   }
 });
+
+test("OS permission errors warn without failing the run or holding a failure streak", async () => {
+  const testReg = new CollectorRegistry({ syncConfigSchemas: false });
+  testReg.register({
+    kind: "imessage",
+    configSchema: z.object(CommonSourceFields),
+    async collect() {
+      throw new Error("authorization denied");
+    },
+  });
+  testReg.register({
+    kind: "mail",
+    configSchema: z.object(CommonSourceFields),
+    async collect() {
+      throw new Error("mail-apple: Not authorized to send Apple events to Mail. (-1743)");
+    },
+  });
+  testReg.register({
+    kind: "slack",
+    configSchema: z.object(CommonSourceFields),
+    async collect(ctx) {
+      return {
+        signals: [
+          {
+            id: "ok-1",
+            sourceKind: "slack",
+            instance: ctx.instance,
+            timestamp: "2026-06-08T10:01:00.000Z",
+            title: "Healthy signal",
+            body: "Still delivered while another collector lacks OS permission",
+            channel: "eng",
+            metadata: { ts: "1780912860.000100" },
+          },
+        ],
+      };
+    },
+  });
+
+  const cfg = Config.parse({
+    schema_version: 2,
+    collectors: {
+      imessage: { personal: {} },
+      mail: { personal: { client: "apple" } },
+      slack: { acme: {} },
+    },
+  });
+
+  // Even when a prior streak existed, missing OS permissions clear it and warn instead of hard-failing.
+  const first = await runCollectors({
+    registry: testReg,
+    cfg,
+    env: { PATH: "/usr/bin" },
+    stateDir: tmpdir(),
+    cursors: {},
+    minTs: "1780900000",
+    since: "2026-06-08T00:00:00.000Z",
+    prevSourceFailures: { "imessage/personal": 5 },
+  });
+  expect(first.hardFailures).toEqual([]);
+  expect(first.nextSourceFailures).toEqual({});
+  expect(first.transientWarnings).toHaveLength(2);
+  expect(first.transientWarnings.some((w) => w.includes("imessage/personal"))).toBe(true);
+  expect(first.transientWarnings.some((w) => w.includes("mail/personal"))).toBe(true);
+  expect(first.ran.has("slack/acme")).toBe(true);
+  expect(first.unseen).toHaveLength(1);
+
+  // A non-permission failure (e.g. HTTP 403 API token failure) still surfaces as a hard failure.
+  testReg.register({
+    kind: "linear",
+    configSchema: z.object(CommonSourceFields),
+    async collect() {
+      throw new Error("HTTP 403 Forbidden: invalid API token");
+    },
+  });
+  cfg.collectors.linear = { acme: {} };
+
+  const second = await runCollectors({
+    registry: testReg,
+    cfg,
+    env: { PATH: "/usr/bin" },
+    stateDir: tmpdir(),
+    cursors: {},
+    minTs: "1780900000",
+    since: "2026-06-08T00:00:00.000Z",
+    prevSourceFailures: first.nextSourceFailures,
+  });
+  expect(second.hardFailures).toEqual([
+    "source linear/acme: HTTP 403 Forbidden: invalid API token",
+  ]);
+  expect(second.nextSourceFailures).toEqual({ "linear/acme": 1 });
+  expect(second.transientWarnings).toHaveLength(2);
+});

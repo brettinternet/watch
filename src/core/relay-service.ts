@@ -8,6 +8,7 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -43,6 +44,15 @@ export type RelayServiceStatus = {
   running: boolean;
   pid: number | null;
   health?: RelayDaemonHealth;
+};
+
+export type LegacyHerdrForwarderService = {
+  manager: "launchd" | "systemd";
+  id: string;
+  unitPath: string;
+  loaded: boolean;
+  running: boolean;
+  disableCommand: string;
 };
 
 export const relayDaemonHealthPath = (root: string): string =>
@@ -255,9 +265,116 @@ function currentUid(override?: number): number {
   return typeof process.getuid === "function" ? process.getuid() : 501;
 }
 
+const LEGACY_HERDR_FORWARDER_RE =
+  /\b(?:relay:herdr-forward|src\/host-tools\/herdr\.ts|src\/relay-herdr-forwarder\.ts|herdr-forward)\b/;
+const RELAY_DAEMON_ENTRY_RE = /\bsrc\/host-tools\/relay-daemon\.ts\b/;
+
+/**
+ * Scans user service directories for legacy standalone Herdr forwarder units
+ * (LaunchAgents on macOS, systemd user units on Linux) that supersede or duplicate
+ * the unified relay daemon's built-in Herdr forwarder.
+ */
+export function detectLegacyHerdrForwarderServices(
+  opts: {
+    platform?: NodeJS.Platform;
+    home?: string;
+    uid?: number;
+    runner?: ServiceCommandRunner;
+  } = {},
+): LegacyHerdrForwarderService[] {
+  const platform = opts.platform ?? process.platform;
+  const home = opts.home ?? homedir();
+  const runner = opts.runner ?? defaultServiceRunner;
+  const found: LegacyHerdrForwarderService[] = [];
+
+  if (platform === "darwin") {
+    const dir = join(home, "Library", "LaunchAgents");
+    if (!existsSync(dir)) return found;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      return found;
+    }
+    const uid = currentUid(opts.uid);
+    for (const file of entries) {
+      if (!file.endsWith(".plist") || file === `${RELAY_LAUNCHD_LABEL}.plist`) continue;
+      const unitPath = join(dir, file);
+      let content: string;
+      try {
+        content = readFileSync(unitPath, "utf8");
+      } catch {
+        continue;
+      }
+      if (!LEGACY_HERDR_FORWARDER_RE.test(content) || RELAY_DAEMON_ENTRY_RE.test(content)) {
+        continue;
+      }
+      const labelMatch = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/.exec(content);
+      const id = labelMatch?.[1]?.trim() || file.slice(0, -".plist".length);
+      const target = `gui/${uid}/${id}`;
+      const parsed = parseLaunchctlPrint(runner(["launchctl", "print", target]));
+      found.push({
+        manager: "launchd",
+        id,
+        unitPath,
+        loaded: parsed.loaded,
+        running: parsed.running,
+        disableCommand: `launchctl bootout ${target} (and remove ${unitPath})`,
+      });
+    }
+    return found;
+  }
+
+  if (platform === "linux") {
+    const dir = join(home, ".config", "systemd", "user");
+    if (!existsSync(dir)) return found;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      return found;
+    }
+    for (const file of entries) {
+      if (!file.endsWith(".service") || file === RELAY_SYSTEMD_UNIT) continue;
+      const unitPath = join(dir, file);
+      let content: string;
+      try {
+        content = readFileSync(unitPath, "utf8");
+      } catch {
+        continue;
+      }
+      if (!LEGACY_HERDR_FORWARDER_RE.test(content) || RELAY_DAEMON_ENTRY_RE.test(content)) {
+        continue;
+      }
+      const parsed = parseSystemdShow(
+        runner([
+          "systemctl",
+          "--user",
+          "show",
+          file,
+          "--property=LoadState,ActiveState,MainPID",
+          "--no-pager",
+        ]),
+      );
+      found.push({
+        manager: "systemd",
+        id: file,
+        unitPath,
+        loaded: parsed.loaded,
+        running: parsed.running,
+        disableCommand: `systemctl --user disable --now ${file} (and remove ${unitPath})`,
+      });
+    }
+    return found;
+  }
+
+  return found;
+}
+
 export function installRelayService(opts: ServiceManageOptions): {
   unitPath: string;
   manager: "launchd" | "systemd";
+  legacyHerdrForwarders: LegacyHerdrForwarderService[];
 } {
   const platform = opts.platform ?? process.platform;
   const home = opts.home ?? homedir();
@@ -289,7 +406,13 @@ export function installRelayService(opts: ServiceManageOptions): {
         `launchctl kickstart failed: ${kick.stderr.trim() || `exit ${kick.exitCode}`}`,
       );
     }
-    return { unitPath, manager: "launchd" };
+    const legacyHerdrForwarders = detectLegacyHerdrForwarderServices({
+      platform,
+      home,
+      uid: opts.uid,
+      runner,
+    });
+    return { unitPath, manager: "launchd", legacyHerdrForwarders };
   }
 
   if (platform === "linux") {
@@ -313,7 +436,13 @@ export function installRelayService(opts: ServiceManageOptions): {
         `systemctl restart failed: ${restart.stderr.trim() || `exit ${restart.exitCode}`}`,
       );
     }
-    return { unitPath, manager: "systemd" };
+    const legacyHerdrForwarders = detectLegacyHerdrForwarderServices({
+      platform,
+      home,
+      uid: opts.uid,
+      runner,
+    });
+    return { unitPath, manager: "systemd", legacyHerdrForwarders };
   }
 
   throw new Error(`Relay daemon installation is unsupported on platform "${platform}"`);
@@ -449,8 +578,9 @@ export function relayDaemonCheck(
   const presence = hostTools.presence as { enabled?: boolean } | undefined;
   const wantDaemon = Boolean(herdr?.forward?.enabled || presence?.enabled);
   const st = probeRelayServiceStatus({ root, ...opts });
+  const loadedLegacy = detectLegacyHerdrForwarderServices(opts).filter((s) => s.loaded);
 
-  if (!wantDaemon && !st.installed && !st.running) {
+  if (!wantDaemon && !st.installed && !st.loaded && !st.running) {
     return { status: "ok", detail: "not configured (opt-in)" };
   }
 
@@ -464,7 +594,25 @@ export function relayDaemonCheck(
     if (st.health?.services.herdr_forward) services.push("herdr-forward");
     if (st.health?.services.presence) services.push("presence");
     const svcPart = services.length ? ` · ${services.join(", ")}` : "";
-    return { status: "ok", detail: `${st.manager} ${pidPart}${svcPart}` };
+    const base = `${st.manager} ${pidPart}${svcPart}`;
+    if (loadedLegacy.length > 0) {
+      const ids = loadedLegacy.map((s) => s.id).join(", ");
+      const cmds = loadedLegacy.map((s) => s.disableCommand).join("; ");
+      return {
+        status: "warn",
+        detail: `${base}; legacy standalone Herdr forwarder also loaded (${ids}) — disable with: ${cmds}`,
+      };
+    }
+    return { status: "ok", detail: base };
+  }
+
+  if (st.loaded && loadedLegacy.length > 0) {
+    const ids = loadedLegacy.map((s) => s.id).join(", ");
+    const cmds = loadedLegacy.map((s) => s.disableCommand).join("; ");
+    return {
+      status: "warn",
+      detail: `${st.manager} loaded but not running; legacy standalone Herdr forwarder also loaded (${ids}) — disable with: ${cmds}`,
+    };
   }
 
   if (st.installed) {

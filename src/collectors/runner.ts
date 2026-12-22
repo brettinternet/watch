@@ -18,6 +18,7 @@ import {
   type CollectorRegistry,
   type CollectorRuntimeHooks,
   type FollowupSweep,
+  isOsPermissionError,
   type NormalizedSignal,
   normalizedToSignal,
   scopedCollectorEnv,
@@ -222,6 +223,7 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
   const vips = new Set(Object.keys(cfg.standalone_triage.vips));
   const ran = new Set<string>();
   const sourceFailed = new Map<string, string>();
+  const permissionWarnings: string[] = [];
 
   type Entry = { kind: string; instance: string; id: string; config: unknown };
   const entries: Entry[] = [];
@@ -259,6 +261,12 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
         ran.add(id);
         return filtered;
       } catch (e) {
+        if (isOsPermissionError(e)) {
+          permissionWarnings.push(
+            `source ${id}: missing OS permission (${errorMessage(e)}); run task doctor for details`,
+          );
+          return [];
+        }
         sourceFailed.set(id, errorMessage(e));
         return [];
       }
@@ -333,6 +341,6 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
     sourceCounts,
     nextSourceFailures,
     hardFailures,
-    transientWarnings,
+    transientWarnings: [...permissionWarnings, ...transientWarnings],
   };
 }

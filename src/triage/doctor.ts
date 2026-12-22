@@ -5,8 +5,9 @@
  * `webApi()`: `xoxp` always live-checks, and `xoxc`/`xoxd` live-checks unless direct web API
  * calls are disabled.
  */
-import { existsSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { type Config, effectiveEgress, expand, loadConfig, sourceIds } from "../core/config";
 import { formatLease, readLease } from "../core/lease";
 import { formatPause, readPause } from "../core/pause";
@@ -87,6 +88,202 @@ export function egressCheck(node?: Config["node"]): { status: "ok" | "warn"; det
     status: "ok",
     detail: `default_mode ${egress.default_mode} · ${rulesLabel}${customPart}`,
   };
+}
+
+function extractAuthorizedKeysCommands(content: string): string[] {
+  const commands: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    let i = 0;
+    while (i < line.length) {
+      // Stop once we reach an unquoted space (start of SSH key type/material).
+      if (line[i] === " " || line[i] === "\t") break;
+      if (line.startsWith('command="', i) && (i === 0 || line[i - 1] === ",")) {
+        i += 'command="'.length;
+        let cmd = "";
+        while (i < line.length) {
+          const ch = line[i]!;
+          if (ch === "\\" && i + 1 < line.length) {
+            cmd += line[i + 1]!;
+            i += 2;
+            continue;
+          }
+          if (ch === '"') {
+            i++;
+            break;
+          }
+          cmd += ch;
+          i++;
+        }
+        if (cmd) commands.push(cmd);
+        continue;
+      }
+      if (line[i] === '"') {
+        i++;
+        while (i < line.length) {
+          if (line[i] === "\\" && i + 1 < line.length) {
+            i += 2;
+            continue;
+          }
+          if (line[i] === '"') {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      i++;
+    }
+  }
+  return commands;
+}
+
+function expandHomeVars(text: string, home: string): string {
+  const cleanHome = home.replace(/\/+$/, "");
+  return text
+    .replace(/\$\{HOME\}(?=\/|$|[\s"'`;|&)])/g, cleanHome)
+    .replace(/\$HOME(?=\/|$|[\s"'`;|&)])/g, cleanHome)
+    .replace(/(^|[\s"'`=:(])~(?=\/)/g, `$1${cleanHome}`);
+}
+
+function firstExecutableToken(cmd: string): string | undefined {
+  const tokens = cmd.match(/"(?:\\.|[^"\\])*"|'(?:[^'])*'|\S+/g) ?? [];
+  for (const raw of tokens) {
+    const tok =
+      (raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))
+        ? raw.slice(1, -1)
+        : raw;
+    if (tok === "exec" || tok === "env") continue;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    return tok;
+  }
+  return undefined;
+}
+
+function isInsideRoot(filePath: string, roots: ReadonlySet<string>): boolean {
+  const abs = resolve(filePath);
+  for (const r of roots) {
+    if (abs === r || abs.startsWith(`${r}/`)) return true;
+  }
+  return false;
+}
+
+function referencesAnyRoot(text: string, roots: ReadonlySet<string>): boolean {
+  for (const r of roots) {
+    const escaped = r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?<![A-Za-z0-9_./-])${escaped}(?=/|$|[\\s"'\\x60;|&)])`);
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+function extractCheckoutEntrypoints(text: string, roots: ReadonlySet<string>): string[] {
+  const found = new Set<string>();
+  for (const r of roots) {
+    const escaped = r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const absRe = new RegExp(`${escaped}/((?:src|scripts)/[A-Za-z0-9_./-]+)`, "g");
+    for (const m of text.matchAll(absRe)) {
+      if (m[1]) found.add(m[1]);
+    }
+  }
+  const relRe = /(?<![A-Za-z0-9_./:-])(?:\.\/)?((?:src|scripts)\/[A-Za-z0-9_./-]+)/g;
+  for (const m of text.matchAll(relRe)) {
+    if (m[1]) found.add(m[1]);
+  }
+  return [...found];
+}
+
+/**
+ * Inspects hub SSH forced-command wrappers in `~/.ssh/authorized_keys` (and any local wrapper
+ * scripts they invoke) that target this checkout, flagging any referenced `src/` or `scripts/`
+ * entrypoint that no longer exists.
+ */
+export function sshWrapperCheck(
+  root: string,
+  opts: { home?: string; authorizedKeysPath?: string; primary?: string } = {},
+): { status: "ok" | "warn" | "fail"; detail: string } {
+  const home = opts.home ?? homedir();
+  const authPath = opts.authorizedKeysPath ?? join(home, ".ssh", "authorized_keys");
+  if (!existsSync(authPath)) {
+    return { status: "ok", detail: "no ~/.ssh/authorized_keys" };
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(authPath, "utf8");
+  } catch (e) {
+    return { status: "warn", detail: `cannot read ${authPath}: ${(e as Error).message}` };
+  }
+
+  const roots = new Set<string>([resolve(root)]);
+  try {
+    roots.add(realpathSync(root));
+  } catch {
+    // ignore realpath errors on non-existent test paths
+  }
+  if (opts.primary) {
+    roots.add(resolve(opts.primary));
+    try {
+      roots.add(realpathSync(opts.primary));
+    } catch {
+      // ignore
+    }
+  }
+
+  const commands = extractAuthorizedKeysCommands(content);
+  let matchedWrappers = 0;
+  const missing: Array<{ source: string; entry: string }> = [];
+
+  for (const rawCmd of commands) {
+    const expandedCmd = expandHomeVars(rawCmd, home);
+    const firstTok = firstExecutableToken(expandedCmd);
+    let sourceLabel = authPath;
+    let inspectText = expandedCmd;
+
+    if (firstTok && isAbsolute(firstTok) && !isInsideRoot(firstTok, roots)) {
+      try {
+        if (existsSync(firstTok) && statSync(firstTok).isFile()) {
+          const buf = readFileSync(firstTok);
+          if (buf.length <= 65_536 && !buf.includes(0)) {
+            sourceLabel = firstTok;
+            const uncommented = buf
+              .toString("utf8")
+              .split(/\r?\n/)
+              .filter((line) => !line.trimStart().startsWith("#"))
+              .join("\n");
+            inspectText = expandHomeVars(uncommented, home);
+          }
+        }
+      } catch {
+        // fall back to inspecting the authorized_keys command string
+      }
+    }
+
+    if (!referencesAnyRoot(inspectText, roots)) continue;
+    matchedWrappers++;
+    for (const entry of extractCheckoutEntrypoints(inspectText, roots)) {
+      if (!existsSync(join(root, entry))) {
+        missing.push({ source: sourceLabel, entry });
+      }
+    }
+  }
+
+  if (missing.length > 0) {
+    const summary = missing.map((m) => `${m.source} -> ${m.entry} (missing)`).join("; ");
+    return {
+      status: "fail",
+      detail: `${summary}; update wrapper to call ./scripts/relay-mcp`,
+    };
+  }
+  if (matchedWrappers > 0) {
+    return {
+      status: "ok",
+      detail: `${matchedWrappers} hub SSH wrapper${matchedWrappers === 1 ? "" : "s"} verified`,
+    };
+  }
+  return { status: "ok", detail: "no hub SSH forced-command wrappers found" };
 }
 
 export function configCheck(root: string): {
@@ -340,6 +537,8 @@ export async function runDoctor() {
   report(relayStatus.status, "relay", relayStatus.detail);
   const daemonStatus = relayDaemonCheck(root, cfg?.host_tools ?? {});
   report(daemonStatus.status, "relay daemon", daemonStatus.detail);
+  const sshWrapperStatus = sshWrapperCheck(root, { primary });
+  report(sshWrapperStatus.status, "ssh wrapper", sshWrapperStatus.detail);
   const egressStatus = egressCheck(cfg?.node);
   report(egressStatus.status, "relay egress", egressStatus.detail);
   const hbStatus = heartbeatCheck(process.env, Boolean(Bun.which("noon-healthchecks")));
