@@ -59,39 +59,7 @@ tasks:
   relay:mcp:
     desc: Serve unified host relay MCP over stdio (watch tools + allowlisted local proxies); `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools
     silent: true
-    vars:
-      PRIMARY:
-        sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
-    cmd: |
-      read_only=0
-      no_slack=0
-      case " {{.CLI_ARGS}} " in *" --read-only "*) read_only=1 ;; esac
-      case " {{.CLI_ARGS}} " in *" --no-slack "*) no_slack=1 ;; esac
-      [ "${WATCH_MCP_SLACK:-}" = "false" ] && no_slack=1
-      filter=""
-      if [ "$no_slack" -eq 0 ]; then
-        filter="SLACK_*"
-      fi
-      if [ "$read_only" -eq 0 ]; then
-        filter="${filter:+${filter},}LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*"
-      fi
-      if [ -n "$filter" ] && [ -f "{{.PRIMARY}}/.env.local" ]; then
-        if command -v mise >/dev/null 2>&1; then
-          exec mise exec -- varlock run --no-redact-stdout --filter "$filter" \
-            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-        else
-          exec varlock run --no-redact-stdout --filter "$filter" \
-            -p "{{.PRIMARY}}/.env.schema" -p "{{.PRIMARY}}/.env.local" \
-            -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-        fi
-      else
-        if command -v mise >/dev/null 2>&1; then
-          exec mise exec -- bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-        else
-          exec bun src/relay-server.ts "{{.PRIMARY}}" {{.CLI_ARGS}}
-        fi
-      fi
+    cmd: exec ./scripts/relay-mcp {{.CLI_ARGS}}
 
   relay:mcp:http:
     desc: Serve scoped Streamable HTTP MCP over loopback/Tailscale (`mcp_http` in relay.local.yaml); `-- --read-only` disables state mutations, `-- --no-slack` disables Slack tools

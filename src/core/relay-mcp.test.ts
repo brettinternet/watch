@@ -31,6 +31,7 @@ import {
   parseRelayMcpArgs,
   proxyEnv,
 } from "./relay-mcp";
+import { sshWrapperCheck } from "../triage/doctor";
 
 const BASE_CONFIG = {
   schema_version: 2 as const,
@@ -834,13 +835,10 @@ test("documented hub SSH command in README.md starts the relay MCP over stdio", 
   expect(sshMatch?.[1]).toBeTruthy();
 
   const remoteCmd = sshMatch![1]!;
-  expect(remoteCmd).toContain("src/relay-server.ts");
+  expect(remoteCmd).toContain("scripts/relay-mcp");
   expect(remoteCmd).not.toContain("src/relay-mcp.ts");
 
-  let localCmd = remoteCmd.replace("~/dev/watch", JSON.stringify(repoRoot));
-  if (!Bun.which("mise")) {
-    localCmd = localCmd.replace(/\bmise exec bun --\s+/, "");
-  }
+  const localCmd = remoteCmd.replace("~/dev/watch", JSON.stringify(repoRoot));
   const transport = new StdioClientTransport({
     command: "sh",
     args: ["-c", localCmd],
@@ -859,5 +857,57 @@ test("documented hub SSH command in README.md starts the relay MCP over stdio", 
     expect(names).toContain("inbox_recent");
   } finally {
     await client.close().catch(() => {});
+  }
+});
+
+test("doctor sshWrapperCheck flags hub SSH forced-command wrappers pointing at missing entrypoints", () => {
+  const home = mkdtempSync(join(tmpdir(), "watch-ssh-home-"));
+  const checkout = join(home, "dev", "watch");
+  const sshDir = join(home, ".ssh");
+  const binDir = join(home, "bin");
+  try {
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(checkout, "scripts", "relay-mcp"), "#!/bin/sh\n");
+
+    // 1. No authorized_keys -> ok
+    expect(sshWrapperCheck(checkout, { home }).status).toBe("ok");
+
+    // 2. Stale inline command referencing removed src/relay-mcp.ts -> fail
+    writeFileSync(
+      join(sshDir, "authorized_keys"),
+      `command="cd ~/dev/watch && mise exec bun -- bun src/relay-mcp.ts . --no-slack",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest hub@test\n`,
+    );
+    const staleInline = sshWrapperCheck(checkout, { home });
+    expect(staleInline.status).toBe("fail");
+    expect(staleInline.detail).toContain("src/relay-mcp.ts");
+    expect(staleInline.detail).toContain("./scripts/relay-mcp");
+
+    // 3. External wrapper script referencing removed src/relay-mcp.ts -> fail naming wrapper
+    const wrapperPath = join(binDir, "watch-relay-mcp");
+    writeFileSync(
+      wrapperPath,
+      `#!/bin/sh\ncd "$HOME/dev/watch" || exit 1\nexec bun src/relay-mcp.ts . --no-slack\n`,
+    );
+    writeFileSync(
+      join(sshDir, "authorized_keys"),
+      [
+        `command="/usr/local/bin/unrelated-backup",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIother other@test`,
+        `command="${wrapperPath}",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest hub@test`,
+      ].join("\n"),
+    );
+    const staleExternal = sshWrapperCheck(checkout, { home });
+    expect(staleExternal.status).toBe("fail");
+    expect(staleExternal.detail).toContain(wrapperPath);
+    expect(staleExternal.detail).toContain("src/relay-mcp.ts");
+
+    // 4. Updated wrapper calling stable scripts/relay-mcp -> ok
+    writeFileSync(wrapperPath, `#!/bin/sh\nexec "$HOME/dev/watch/scripts/relay-mcp" --no-slack\n`);
+    const valid = sshWrapperCheck(checkout, { home });
+    expect(valid.status).toBe("ok");
+    expect(valid.detail).toContain("1 hub SSH wrapper verified");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

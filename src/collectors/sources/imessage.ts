@@ -23,6 +23,7 @@ import {
   type FollowupResolvedAnchor,
   type FollowupSweep,
   type NormalizedSignal,
+  OsPermissionError,
 } from "../contract";
 
 /** Nanoseconds/milliseconds offset between Unix epoch (1970-01-01) and Apple Core Data epoch (2001-01-01). */
@@ -388,9 +389,24 @@ export function readChatDbRows(
   opts: { now: number; maxAgeDays: number; maxChats: number },
 ): { rows: ChatDbRow[]; truncated: boolean } {
   if (!existsSync(dbPath)) {
-    throw new Error(`Messages database not found at ${dbPath} (requires Full Disk Access)`);
+    throw new OsPermissionError(
+      `Messages database not found at ${dbPath} (requires Full Disk Access)`,
+      "Full Disk Access",
+    );
   }
-  const db = new Database(dbPath, { readonly: true });
+  let db: Database;
+  try {
+    db = new Database(dbPath, { readonly: true });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/authorization denied|SQLITE_AUTH|EPERM|EACCES|not permitted|unable to open/i.test(msg)) {
+      throw new OsPermissionError(
+        `cannot open ${dbPath} (requires Full Disk Access): ${msg}`,
+        "Full Disk Access",
+      );
+    }
+    throw e;
+  }
   try {
     // Look back slightly past `maxAgeDays` so we can detect replies and include thread context.
     const windowMs = (opts.maxAgeDays + 3) * DAY_MS;

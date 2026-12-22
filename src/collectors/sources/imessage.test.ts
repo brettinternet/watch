@@ -8,11 +8,13 @@ import {
   decodeAttributedBody,
   epochMsToAppleNs,
   evaluateIMessageThreads,
+  imessageCollector,
   imessageConfigSchema,
   isAutomatedHandle,
   isOtpLikeText,
   readChatDbRows,
 } from "./imessage";
+import { isOsPermissionError, OsPermissionError } from "../contract";
 
 /** Builds a realistic Apple NSAttributedString typedstream blob for tests. */
 function makeTypedStreamBlob(text: string): Buffer {
@@ -274,4 +276,29 @@ test("readChatDbRows reads SQLite chat.db including attributedBody and detects t
   const capped = readChatDbRows(dbPath, { now, maxAgeDays: 7, maxChats: 1 });
   expect(capped.truncated).toBe(true);
   expect(capped.rows).toHaveLength(1);
+});
+
+test("missing chat.db throws OsPermissionError and fails imessage doctorChecks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-imessage-missing-"));
+  const missingDb = join(dir, "chat.db");
+
+  let caught: unknown;
+  try {
+    readChatDbRows(missingDb, { now: Date.now(), maxAgeDays: 7, maxChats: 10 });
+  } catch (e) {
+    caught = e;
+  }
+  expect(caught).toBeInstanceOf(OsPermissionError);
+  expect(isOsPermissionError(caught)).toBe(true);
+
+  const checks = await imessageCollector.doctorChecks!({
+    root: dir,
+    stateDir: dir,
+    instance: "personal",
+    config: imessageConfigSchema.parse({ db_path: missingDb }),
+    env: {},
+  });
+  expect(checks).toHaveLength(1);
+  expect(checks[0]!.status).toBe("fail");
+  expect(checks[0]!.detail).toContain("Full Disk Access");
 });

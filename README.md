@@ -785,11 +785,17 @@ Config v2 (`schema_version: 2`) replaces `triage.yaml` / `triage.local.yaml` wit
 
 After migrating your local override to `relay.local.yaml` and removing `triage.local.yaml`, run `task doctor` to verify the configuration.
 
-Invoke over hub-initiated SSH without opening any ports on `home-server`:
+Invoke over hub-initiated SSH without opening any ports on `home-server` using the stable `scripts/relay-mcp` entrypoint (which survives internal `src/` restructures):
 
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=8 -T -- home-server \
-  'cd ~/dev/watch && mise exec bun -- bun src/relay-server.ts . --no-slack'
+  'cd ~/dev/watch && ./scripts/relay-mcp . --no-slack'
+```
+
+When pinning the hub's SSH key with a forced-command wrapper in `~/.ssh/authorized_keys`, call `scripts/relay-mcp` rather than a `src/*.ts` path directly (`task doctor` flags wrappers pointing at missing entrypoints):
+
+```text
+command="/Users/example/dev/watch/scripts/relay-mcp --no-slack",restrict ssh-ed25519 AAAA...
 ```
 
 ## Development

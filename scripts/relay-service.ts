@@ -17,8 +17,18 @@ const root = rawRoot ? resolve(rawRoot) : process.cwd();
 try {
   switch (action) {
     case "install": {
-      const { unitPath, manager } = installRelayService({ root });
+      const { unitPath, manager, legacyHerdrForwarders } = installRelayService({ root });
       console.log(`Installed and started relay daemon (${manager}): ${unitPath}`);
+      if (legacyHerdrForwarders.length > 0) {
+        console.warn(
+          "Warning: detected legacy standalone Herdr forwarder service(s) alongside the relay daemon:",
+        );
+        for (const svc of legacyHerdrForwarders) {
+          const state = svc.running ? "running" : svc.loaded ? "loaded" : "installed";
+          console.warn(`  - ${svc.id} (${svc.unitPath}, ${state})`);
+          console.warn(`    Disable it with: ${svc.disableCommand}`);
+        }
+      }
       break;
     }
     case "restart": {

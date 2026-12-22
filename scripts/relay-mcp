@@ -1,0 +1,60 @@
+#!/bin/sh
+# Stable entrypoint for the unified host relay stdio MCP server (SSH forced-command
+# wrappers and `task relay:mcp`). Survives internal `src/` restructures and keeps stdout
+# strictly JSON-RPC.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+PRIMARY=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" 2>/dev/null || pwd)
+
+read_only=0
+no_slack=0
+has_primary_arg=0
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    -*) ;;
+    *)
+      has_primary_arg=1
+      PRIMARY=$(CDPATH= cd -- "$1" 2>/dev/null && pwd || printf '%s' "$1")
+      ;;
+  esac
+fi
+
+for arg in "$@"; do
+  case "$arg" in
+    --read-only) read_only=1 ;;
+    --no-slack) no_slack=1 ;;
+  esac
+done
+[ "${WATCH_MCP_SLACK:-}" = "false" ] && no_slack=1
+
+filter=""
+if [ "$no_slack" -eq 0 ]; then
+  filter="SLACK_*"
+fi
+if [ "$read_only" -eq 0 ]; then
+  filter="${filter:+${filter},}LINEAR_*,JIRA_*,GH_*,GITHUB_*,PUSHOVER_*"
+fi
+
+if [ "$has_primary_arg" -eq 0 ]; then
+  set -- "$PRIMARY" "$@"
+fi
+
+if [ -n "$filter" ] && [ -f "$PRIMARY/.env.local" ]; then
+  if command -v mise >/dev/null 2>&1; then
+    exec mise exec -- varlock run --no-redact-stdout --filter "$filter" \
+      -p "$PRIMARY/.env.schema" -p "$PRIMARY/.env.local" \
+      -- bun src/relay-server.ts "$@"
+  elif command -v varlock >/dev/null 2>&1; then
+    exec varlock run --no-redact-stdout --filter "$filter" \
+      -p "$PRIMARY/.env.schema" -p "$PRIMARY/.env.local" \
+      -- bun src/relay-server.ts "$@"
+  fi
+fi
+
+if command -v mise >/dev/null 2>&1; then
+  exec mise exec -- bun src/relay-server.ts "$@"
+fi
+exec bun src/relay-server.ts "$@"

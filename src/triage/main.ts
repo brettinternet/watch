@@ -72,6 +72,7 @@ import {
   type CollectorRuntimeHooks,
   collectorRegistry,
   type FollowupSweep,
+  isOsPermissionError,
 } from "../collectors/registry";
 import { advanceCursors, readCursors, runCollectors } from "../collectors/runner";
 import {
@@ -287,6 +288,7 @@ export async function collectPhase(opts: {
 
   const ran = new Set<string>();
   const sourceFailed = new Map<string, string>();
+  const permissionWarnings: string[] = [];
   const collected = await Promise.all(
     collectors.map(async ([id, collect]) => {
       if (plan.skipped.has(id)) return [];
@@ -298,6 +300,12 @@ export async function collectPhase(opts: {
         ran.add(id);
         return signals;
       } catch (e) {
+        if (isOsPermissionError(e)) {
+          permissionWarnings.push(
+            `source ${id}: missing OS permission (${message(e)}); run task doctor for details`,
+          );
+          return [];
+        }
         sourceFailed.set(id, message(e));
         return [];
       }
@@ -314,6 +322,7 @@ export async function collectPhase(opts: {
     skipped: plan.skipped,
     isNonCritical: (kind) => collectorRegistry.isNonCritical(kind),
   });
+  const allWarnings = [...permissionWarnings, ...transientWarnings];
   const all = collected.flat();
   // Each channel's messages stay together in time order, so triage reads them as conversations.
   const unseenSignals = unseen(all, plan.cursors, plan.minTs, plan.windows)
@@ -345,7 +354,7 @@ export async function collectPhase(opts: {
     sourceCounts,
     nextSourceFailures,
     hardFailures,
-    transientWarnings,
+    transientWarnings: allWarnings,
   };
 }
 

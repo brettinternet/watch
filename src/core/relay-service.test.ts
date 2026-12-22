@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "../core/config";
@@ -175,4 +183,129 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
   });
   expect(linuxDoctor.status).toBe("ok");
   expect(linuxDoctor.detail).toContain("systemd pid 7777");
+});
+
+test("relay:install detects legacy standalone Herdr forwarder services and doctor flags the pair when both are loaded", () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-svc-legacy-root-"));
+  const home = mkdtempSync(join(tmpdir(), "watch-svc-legacy-home-"));
+  cleanup.push(root, home);
+
+  // macOS: legacy standalone Herdr forwarder LaunchAgent present & loaded
+  const launchAgentsDir = join(home, "Library", "LaunchAgents");
+  mkdirSync(launchAgentsDir, { recursive: true });
+  const legacyPlist = join(launchAgentsDir, "com.local.watch.herdr-forward.plist");
+  writeFileSync(
+    legacyPlist,
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0"><dict>',
+      "  <key>Label</key><string>com.local.watch.herdr-forward</string>",
+      "  <key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>src/relay-herdr-forwarder.ts</string></array>",
+      "</dict></plist>",
+    ].join("\n"),
+  );
+  // Unrelated plist must be ignored
+  writeFileSync(
+    join(launchAgentsDir, "com.example.other.plist"),
+    `<plist><dict><key>Label</key><string>com.example.other</string></dict></plist>`,
+  );
+
+  let legacyLoaded = true;
+  const macRunner: ServiceCommandRunner = (argv) => {
+    if (argv[0] === "launchctl" && argv[1] === "print") {
+      if (argv[2] === `gui/501/${RELAY_LAUNCHD_LABEL}`) {
+        return { exitCode: 0, stdout: "state = running\npid = 4242\n", stderr: "" };
+      }
+      if (argv[2] === "gui/501/com.local.watch.herdr-forward") {
+        return legacyLoaded
+          ? { exitCode: 0, stdout: "state = running\npid = 3131\n", stderr: "" }
+          : { exitCode: 113, stdout: "", stderr: "Could not find service" };
+      }
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+
+  const macInstall = installRelayService({
+    root,
+    home,
+    platform: "darwin",
+    uid: 501,
+    bunBin: "/usr/local/bin/bun",
+    varlockBin: null,
+    runner: macRunner,
+  });
+  expect(macInstall.legacyHerdrForwarders).toHaveLength(1);
+  expect(macInstall.legacyHerdrForwarders[0]!.id).toBe("com.local.watch.herdr-forward");
+  expect(macInstall.legacyHerdrForwarders[0]!.loaded).toBe(true);
+  expect(macInstall.legacyHerdrForwarders[0]!.disableCommand).toContain(
+    "launchctl bootout gui/501/com.local.watch.herdr-forward",
+  );
+
+  const cfg = Config.parse({
+    schema_version: 2,
+    upstream: { inbox_url: "https://agent.example.test" },
+    host_tools: { herdr: { enabled: true, forward: { enabled: true } } },
+  });
+
+  // Both loaded -> doctor warns and tells operator how to disable the legacy service
+  const bothLoaded = relayDaemonCheck(root, cfg.host_tools, {
+    platform: "darwin",
+    home,
+    uid: 501,
+    runner: macRunner,
+  });
+  expect(bothLoaded.status).toBe("warn");
+  expect(bothLoaded.detail).toContain("com.local.watch.herdr-forward");
+  expect(bothLoaded.detail).toContain("launchctl bootout");
+
+  // Once legacy service is unloaded -> doctor returns ok
+  legacyLoaded = false;
+  const onlyDaemon = relayDaemonCheck(root, cfg.host_tools, {
+    platform: "darwin",
+    home,
+    uid: 501,
+    runner: macRunner,
+  });
+  expect(onlyDaemon.status).toBe("ok");
+
+  // Linux: legacy standalone Herdr forwarder systemd user unit present & loaded
+  const systemdDir = join(home, ".config", "systemd", "user");
+  mkdirSync(systemdDir, { recursive: true });
+  writeFileSync(
+    join(systemdDir, "watch-herdr-forward.service"),
+    `[Service]\nExecStart=/usr/bin/bun /srv/watch/src/host-tools/herdr.ts /srv/watch\n`,
+  );
+
+  const linuxRunner: ServiceCommandRunner = (argv) => {
+    if (argv.includes("show")) {
+      return {
+        exitCode: 0,
+        stdout: "LoadState=loaded\nActiveState=active\nMainPID=8888\n",
+        stderr: "",
+      };
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+
+  const linuxInstall = installRelayService({
+    root,
+    home,
+    platform: "linux",
+    bunBin: "/usr/bin/bun",
+    varlockBin: null,
+    runner: linuxRunner,
+  });
+  expect(linuxInstall.legacyHerdrForwarders).toHaveLength(1);
+  expect(linuxInstall.legacyHerdrForwarders[0]!.id).toBe("watch-herdr-forward.service");
+  expect(linuxInstall.legacyHerdrForwarders[0]!.disableCommand).toContain(
+    "systemctl --user disable --now watch-herdr-forward.service",
+  );
+
+  const linuxBothLoaded = relayDaemonCheck(root, cfg.host_tools, {
+    platform: "linux",
+    home,
+    runner: linuxRunner,
+  });
+  expect(linuxBothLoaded.status).toBe("warn");
+  expect(linuxBothLoaded.detail).toContain("watch-herdr-forward.service");
 });
