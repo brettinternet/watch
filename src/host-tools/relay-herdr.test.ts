@@ -223,6 +223,7 @@ test("allow_mutations exposes mutating tools; they honor roots, kinds, locality,
       "herdr_pane_close",
       "herdr_read",
       "herdr_snapshot",
+      "herdr_unblock",
     ]);
     for (const [tool, args] of [
       ["herdr_open", { cwd: h.outside }],
@@ -473,6 +474,97 @@ test("herdr_agent_start adds a confined git worktree, runs codex without a daemo
     const escaped = await h.tool("herdr_open", { cwd: h.root, branch: "feat/x" });
     expect(escaped.text).toContain("outside relay.herdr.allowed_roots");
     expect(h.core.calls("terminal.run")).toHaveLength(1);
+  } finally {
+    await h.close();
+  }
+});
+
+test("herdr_snapshot exposes CAS fields and herdr_unblock enforces CAS, auth refusal, kind, and key/text delivery", async () => {
+  const h = await harness(
+    (root) => ({
+      allowed_roots: [root],
+      allow_mutations: true,
+      allowed_kinds: ["pi", "claude", "codex"],
+    }),
+    { egress: { default_mode: "scrub_local" } },
+  );
+  try {
+    h.core.state.terminals.push(
+      {
+        address: "t8",
+        name: "blocked-pi",
+        argv: ["pi"],
+        cwd: h.root,
+        status: { state: "blocked", app: "pi", kind: "permission" },
+        status_ms: 4200,
+        turn: 7,
+        labels: { task: "demo" },
+        text: "Allowed; contact jane.doe@example.com\n",
+      },
+      {
+        address: "t9",
+        name: "auth-codex",
+        argv: ["codex"],
+        cwd: h.root,
+        status: { state: "blocked", app: "codex", kind: "auth" },
+        status_ms: 4300,
+        turn: 2,
+      },
+    );
+
+    const snapRes = await h.tool("herdr_snapshot", {});
+    expect(snapRes.error).toBe(false);
+    const snap = JSON.parse(snapRes.text) as { agents: Array<Record<string, unknown>> };
+    expect(snap.agents.find((a) => a.pane_id === "t8")).toMatchObject({
+      status: "blocked",
+      status_kind: "permission",
+      status_ms: 4200,
+      turn: 7,
+      labels: { task: "demo" },
+    });
+
+    // Reject CAS mismatches, auth prompts, invalid keys, and missing/both payload modes.
+    for (const bad of [
+      { target: "t8", expected_status_ms: 9999, expected_turn: 7, keys: ["down", "enter"] },
+      { target: "t8", expected_status_ms: 4200, expected_turn: 6, keys: ["down", "enter"] },
+      { target: "t9", expected_status_ms: 4300, expected_turn: 2, keys: ["enter"] },
+      { target: "t8", expected_status_ms: 4200, expected_turn: 7, keys: ["bad key!"] },
+      { target: "t8", expected_status_ms: 4200, expected_turn: 7 },
+      { target: "t8", expected_status_ms: 4200, expected_turn: 7, keys: ["enter"], text: "yes" },
+      { target: "t1", expected_status_ms: 1, expected_turn: 0, keys: ["enter"] },
+    ]) {
+      expect((await h.tool("herdr_unblock", bad)).error).toBe(true);
+    }
+    expect(h.core.calls("terminal.keys")).toEqual([]);
+    expect(h.core.calls("terminal.send")).toEqual([]);
+
+    // Valid keys unblock delivers via terminal.keys and scrubs tail through relay.egress.
+    const keyRes = await h.tool("herdr_unblock", {
+      target: "t8",
+      expected_status_ms: 4200,
+      expected_turn: 7,
+      keys: ["down", "down", "enter"],
+    });
+    expect(keyRes.error).toBe(false);
+    const parsedKey = JSON.parse(keyRes.text) as { delivered: boolean; mode: string; tail: string };
+    expect(parsedKey.delivered).toBe(true);
+    expect(parsedKey.mode).toBe("keys");
+    expect(parsedKey.tail).not.toContain("jane.doe@example.com");
+    expect(h.core.calls("terminal.keys")).toEqual([
+      { terminal: "t8", keys: ["down", "down", "enter"] },
+    ]);
+
+    // Valid text unblock delivers via terminal.send(force: true).
+    const textRes = await h.tool("herdr_unblock", {
+      name: "blocked-pi",
+      expected_status_ms: 4200,
+      expected_turn: 7,
+      text: "Use staging first",
+    });
+    expect(textRes.error).toBe(false);
+    expect(h.core.calls("terminal.send")).toEqual([
+      { terminal: "t8", text: "Use staging first", force: true },
+    ]);
   } finally {
     await h.close();
   }

@@ -19,6 +19,8 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const SEND_TIMEOUT_MS = 70_000;
 const STATES = new Set(["idle", "working", "done", "blocked", "error"]);
 
+export type HerdrBlockedKind = "permission" | "question" | "auth";
+
 type CoreTerminal = {
   address: string;
   name?: string | null;
@@ -27,8 +29,10 @@ type CoreTerminal = {
   template?: string | null;
   turn?: number | null;
   reported?: boolean;
-  status?: { state?: string; app?: string } | null;
+  status?: { state?: string; app?: string; kind?: string } | null;
   status_ms?: number | null;
+  labels?: Record<string, unknown> | null;
+  parent?: string | null;
   foreground?: { cwd?: string | null } | null;
 };
 
@@ -37,6 +41,11 @@ export type CorePane = {
   name: string | null;
   agent: string | null;
   agent_status: string | null;
+  status_kind: HerdrBlockedKind | null;
+  status_ms: number | null;
+  turn: number | null;
+  labels?: Record<string, string>;
+  parent?: string | null;
   cwd: string | null;
   foreground_cwd: string | null;
   focused: false;
@@ -62,6 +71,28 @@ function assertLocalAddress(address: unknown): string {
   return address;
 }
 
+function normalizeBlockedKind(raw: unknown): HerdrBlockedKind | null {
+  return raw === "permission" || raw === "question" || raw === "auth" ? raw : null;
+}
+
+function normalizeNonNegativeInt(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : null;
+}
+
+function normalizeLabels(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 32) break;
+    const trimmedKey = key.trim();
+    if (!trimmedKey || trimmedKey.length > 64 || typeof value !== "string") continue;
+    out[trimmedKey] = value.slice(0, 256);
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 function toPane(t: CoreTerminal): CorePane {
   const agent = t.status?.app ?? t.template ?? t.argv?.[0] ?? null;
   const state = t.status?.state;
@@ -69,15 +100,25 @@ function toPane(t: CoreTerminal): CorePane {
     Boolean(t.reported) ||
     Boolean(t.status) ||
     (agent !== null && (HERDR_AGENT_KINDS as readonly string[]).includes(basename(agent)));
+  const statusMs = normalizeNonNegativeInt(t.status_ms);
+  const turn = normalizeNonNegativeInt(t.turn);
+  const labels = normalizeLabels(t.labels);
+  const parent =
+    typeof t.parent === "string" && CORE_ADDRESS_RE.test(t.parent.trim()) ? t.parent.trim() : null;
   return {
     pane_id: t.address,
     name: t.name ?? null,
     agent,
     agent_status: state && STATES.has(state) ? state : recognized ? "unknown" : null,
+    status_kind: normalizeBlockedKind(t.status?.kind),
+    status_ms: statusMs,
+    turn,
+    ...(labels ? { labels } : {}),
+    ...(parent ? { parent } : {}),
     cwd: t.cwd ?? null,
     foreground_cwd: t.foreground?.cwd ?? null,
     focused: false,
-    state_change_seq: t.status_ms ?? t.turn ?? 0,
+    state_change_seq: statusMs ?? turn ?? 0,
   };
 }
 
@@ -193,8 +234,16 @@ export function createCoreClient(socketPath: string) {
       });
       return assertLocalAddress(res.address);
     },
-    async send(terminal: string, text: string): Promise<void> {
-      await onTerminal("terminal.send", terminal, { text }, SEND_TIMEOUT_MS);
+    async send(terminal: string, text: string, opts?: { force?: boolean }): Promise<void> {
+      await onTerminal(
+        "terminal.send",
+        terminal,
+        { text, ...(opts?.force ? { force: true } : {}) },
+        SEND_TIMEOUT_MS,
+      );
+    },
+    async keys(terminal: string, keys: readonly string[]): Promise<void> {
+      await onTerminal("terminal.keys", terminal, { keys: [...keys] });
     },
     async wait(terminal: string, timeoutSeconds: number): Promise<CoreWaitResult> {
       return (await onTerminal(

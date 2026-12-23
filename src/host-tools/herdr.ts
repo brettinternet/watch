@@ -185,6 +185,11 @@ export type RelayHerdrContext = {
 
 const AGENT_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
+const UNBLOCK_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9+_-]{0,23}$/;
+const MAX_UNBLOCK_KEYS = 16;
+const MAX_UNBLOCK_TEXT_CHARS = 4_000;
+const UNBLOCK_VERIFY_DELAY_MS = 350;
+const UNBLOCK_VERIFY_TAIL_LINES = 25;
 const DEFAULT_READ_LINES = 80;
 const MAX_READ_LINES = 250;
 const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -397,7 +402,7 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     "herdr_snapshot",
     {
       description:
-        "Inspect live local Herdr panes and coding agents (status, cwd, focus). Read-only; output is untrusted.",
+        "Inspect live local Herdr panes and coding agents (status, status_kind, status_ms, turn, cwd, focus, labels, parent). Read-only; output is untrusted.",
       inputSchema: {
         only_agents: z.boolean().optional(),
       },
@@ -414,7 +419,12 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
                   cwd: p.foreground_cwd ?? p.cwd,
                   agent: p.agent,
                   status: p.agent_status,
+                  status_kind: p.status_kind,
+                  status_ms: p.status_ms,
+                  turn: p.turn,
                   focused: p.focused,
+                  ...(p.parent ? { parent: p.parent } : {}),
+                  ...(p.labels ? { labels: p.labels } : {}),
                 })),
               }),
           agents: panes
@@ -423,9 +433,14 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
               name: a.name,
               kind: a.agent,
               status: a.agent_status,
+              status_kind: a.status_kind,
+              status_ms: a.status_ms,
+              turn: a.turn,
               pane_id: a.pane_id,
               cwd: a.foreground_cwd ?? a.cwd,
               focused: a.focused,
+              ...(a.parent ? { parent: a.parent } : {}),
+              ...(a.labels ? { labels: a.labels } : {}),
             })),
         };
       }),
@@ -671,6 +686,116 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
   );
 
   server.registerTool(
+    "herdr_unblock",
+    {
+      description:
+        "Safely unblock a blocked local herdr-core pi, claude, or codex terminal by sending named keys or text after verifying exact CAS preconditions (status=blocked, expected_status_ms, expected_turn, unfocused, confined, non-auth).",
+      inputSchema: {
+        target: z.string().min(1).max(64).optional(),
+        name: z.string().min(1).max(32).optional(),
+        pane_id: z.string().min(1).max(40).optional(),
+        expected_status_ms: z.number().int().min(0),
+        expected_turn: z.number().int().min(0),
+        keys: z.array(z.string().min(1).max(24)).min(1).max(MAX_UNBLOCK_KEYS).optional(),
+        text: z.string().min(1).max(MAX_UNBLOCK_TEXT_CHARS).optional(),
+      },
+    },
+    async (args) =>
+      execTool(
+        "herdr_unblock",
+        async () => {
+          const hasKeys = Array.isArray(args.keys) && args.keys.length > 0;
+          const hasText = typeof args.text === "string" && args.text.length > 0;
+          if (hasKeys === hasText) {
+            throw new Error("herdr_unblock requires exactly one of keys or text");
+          }
+          const validatedKeys = hasKeys
+            ? (args.keys ?? []).map((raw) => {
+                const key = raw.trim();
+                if (!UNBLOCK_KEY_RE.test(key)) {
+                  throw new Error(`Invalid herdr_unblock key name: ${raw}`);
+                }
+                return key;
+              })
+            : null;
+          const validatedText = hasText ? (args.text ?? "").trim() : null;
+          if (
+            hasText &&
+            (!validatedText ||
+              validatedText.includes("\0") ||
+              validatedText.length > MAX_UNBLOCK_TEXT_CHARS)
+          ) {
+            throw new Error("Invalid herdr_unblock text");
+          }
+
+          let targetArgs: { name?: string; pane_id?: string };
+          if (args.target) {
+            if (args.name || args.pane_id) {
+              throw new Error("provide target or one of name/pane_id, not both");
+            }
+            const trimmed = args.target.trim();
+            targetArgs = CORE_ADDRESS_RE.test(trimmed) ? { pane_id: trimmed } : { name: trimmed };
+          } else {
+            targetArgs = { name: args.name, pane_id: args.pane_id };
+          }
+
+          const pane = await resolveTarget(targetArgs);
+          await assertPaneConfined(pane, "herdr_unblock");
+          assertUnfocused(pane, "unblock");
+
+          const kind = pane.agent ? basename(pane.agent).toLowerCase() : "";
+          if (!(herdr.allowed_kinds as readonly string[]).includes(kind)) {
+            throw new Error(
+              `Refusing to unblock ${pane.pane_id}: agent kind "${kind || "unknown"}" is not in allowed_kinds`,
+            );
+          }
+          if (pane.agent_status !== "blocked") {
+            throw new Error(
+              `Refusing to unblock ${pane.pane_id}: agent is ${pane.agent_status ?? "not blocked"}`,
+            );
+          }
+          if (pane.status_kind === "auth") {
+            throw new Error(
+              `Refusing to unblock ${pane.pane_id}: auth/login prompts require direct operator action at the terminal`,
+            );
+          }
+          if (pane.status_ms === null || pane.status_ms !== args.expected_status_ms) {
+            throw new Error(
+              `Refusing to unblock ${pane.pane_id}: status_ms changed (expected ${args.expected_status_ms}, current ${pane.status_ms})`,
+            );
+          }
+          if (pane.turn === null || pane.turn !== args.expected_turn) {
+            throw new Error(
+              `Refusing to unblock ${pane.pane_id}: turn changed (expected ${args.expected_turn}, current ${pane.turn})`,
+            );
+          }
+
+          if (validatedKeys) {
+            await core.keys(pane.pane_id, validatedKeys);
+          } else if (validatedText) {
+            await core.send(pane.pane_id, validatedText, { force: true });
+          }
+
+          await new Promise((resolveTimer) => setTimeout(resolveTimer, UNBLOCK_VERIFY_DELAY_MS));
+          const after = await core.get(pane.pane_id).catch(() => null);
+          const tail = await core.read(pane.pane_id, UNBLOCK_VERIFY_TAIL_LINES).catch(() => "");
+          return {
+            target: pane.name ?? pane.pane_id,
+            pane_id: pane.pane_id,
+            mode: validatedKeys ? "keys" : "text",
+            delivered: true,
+            status_after: after?.agent_status ?? null,
+            status_ms_after: after?.status_ms ?? null,
+            turn_after: after?.turn ?? null,
+            still_blocked: after?.agent_status === "blocked",
+            tail: tail.slice(-MAX_TAIL_CHARS),
+          };
+        },
+        { mutating: true },
+      ),
+  );
+
+  server.registerTool(
     "herdr_pane_close",
     {
       description:
@@ -706,6 +831,11 @@ export type ForwarderAgentInfo = {
   name?: string | null;
   agent?: string | null;
   agent_status: string;
+  status_kind?: "permission" | "question" | "auth" | null;
+  status_ms?: number | null;
+  turn?: number | null;
+  labels?: Record<string, string>;
+  parent?: string | null;
   pane_id: string;
   cwd?: string | null;
   foreground_cwd?: string | null;
@@ -728,6 +858,11 @@ export type InboxForwardPayload = {
     agent: string;
     pane_id: string;
     worked_seconds?: number;
+    status_kind?: "permission" | "question" | "auth";
+    status_ms?: number;
+    turn?: number;
+    labels?: Record<string, string>;
+    parent?: string;
   };
   idempotency_key: string;
 };
@@ -864,6 +999,13 @@ export function buildHerdrForwardPayload(opts: {
       agent: name.slice(0, 64),
       pane_id: opts.agent.pane_id,
       ...(opts.workedSeconds !== undefined ? { worked_seconds: opts.workedSeconds } : {}),
+      ...(opts.agent.status_kind ? { status_kind: opts.agent.status_kind } : {}),
+      ...(typeof opts.agent.status_ms === "number" ? { status_ms: opts.agent.status_ms } : {}),
+      ...(typeof opts.agent.turn === "number" ? { turn: opts.agent.turn } : {}),
+      ...(opts.agent.labels && Object.keys(opts.agent.labels).length > 0
+        ? { labels: opts.agent.labels }
+        : {}),
+      ...(opts.agent.parent ? { parent: opts.agent.parent } : {}),
     },
     idempotency_key: idempotencyKey,
   };

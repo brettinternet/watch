@@ -8,8 +8,10 @@ export type MockTerminal = {
   cwd?: string;
   turn?: number;
   reported?: boolean;
-  status?: { state: string; app?: string } | null;
+  status?: { state: string; app?: string; kind?: string } | null;
   status_ms?: number | null;
+  labels?: Record<string, string>;
+  parent?: string | null;
   foreground?: { cwd: string } | null;
   text?: string;
 };
@@ -52,6 +54,8 @@ export async function mockHerdrCore(socketPath: string, terminals: MockTerminal[
       }
       case "terminal.send":
         return { turn: 1 };
+      case "terminal.keys":
+        return { ok: true };
       case "terminal.wait":
         return { terminal: params.terminal, ended: true, reason: "status", turn: 0 };
       case "terminal.kill":
