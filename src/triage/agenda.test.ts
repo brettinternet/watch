@@ -755,3 +755,47 @@ test("runAgenda pushes to Agent Inbox via spool instead of tell when upstream.mo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("runAgenda excludes all-day events from the meeting count in title/summary", async () => {
+  const dir = tempRoot(LOCAL_CONFIG());
+  const origLog = console.log;
+  console.log = () => {};
+  try {
+    const monday = new Date(2026, 10, 30, 8, 0);
+    const allDay = event(
+      " *<https://outlook.example.com/allday|Company Holiday>* (_me@example.com_)\nAll day",
+    );
+    const sent: string[][] = [];
+    const run = (blocks: Block[]) =>
+      runAgenda({
+        dryRun: false,
+        source: "acme",
+        root: dir,
+        now: monday,
+        env: SLACK_ENV,
+        fetchBlocks: async () => blocks,
+        notifyFn: async (argv) => {
+          sent.push(argv);
+          return { delivered: true, detail: "ok" };
+        },
+      });
+
+    const titleArg = (argv: string[]) => argv[argv.indexOf("--title") + 1];
+
+    // 1 timed meeting + 1 all-day event -> "1 meeting today", both in body.
+    expect(await run([allDay, ...BLOCKS])).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(titleArg(sent[0]!)).toEndWith("1 meeting today");
+    expect(sent[0]!.at(-1)).toContain("all day Company Holiday");
+    expect(sent[0]!.at(-1)).toContain("Call jane.doe@example.com");
+
+    // Only all-day event -> "no meetings today", still includes the all-day event.
+    expect(await run([allDay])).toBe(0);
+    expect(sent).toHaveLength(2);
+    expect(titleArg(sent[1]!)).toEndWith("no meetings today");
+    expect(sent[1]!.at(-1)).toContain("all day Company Holiday");
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

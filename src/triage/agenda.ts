@@ -1050,7 +1050,11 @@ export async function runAgenda(opts: {
   const list = result.meetings;
   if (list.length === 0) return noop(`no meetings ${dayLabel}`);
 
-  const title = `${list.length} meeting${list.length === 1 ? "" : "s"} ${dayLabel}`;
+  const meetingCount = list.filter((m) => m.start).length;
+  const title =
+    meetingCount === 0
+      ? `no meetings ${dayLabel}`
+      : `${meetingCount} meeting${meetingCount === 1 ? "" : "s"} ${dayLabel}`;
   const rawBody = list
     .map((m) => {
       const time = m.start ? `${hhmm(m.start)}${m.end ? `–${hhmm(m.end)}` : ""}` : "all day";
