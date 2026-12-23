@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Config } from "../core/config";
 import { createHerdrForwarder, type HerdrRunner, type InboxForwardPayload } from "./herdr";
 import { type McpAuditEntry, mcpAuditPath } from "../core/relay-mcp";
+import { mockHerdrCore } from "./herdr-core-mock";
 
 function baseConfig(
   allowedRoots: string[],
@@ -712,6 +713,110 @@ describe("createHerdrForwarder", () => {
       fwd.stop();
       for (const c of clients) c.destroy();
       server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+async function until(done: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!done() && Date.now() < deadline) await Bun.sleep(5);
+  expect(done()).toBe(true);
+}
+
+describe("createHerdrForwarder with herdr-core", () => {
+  it("forwards local blocked, resolved, and long completions from both runtimes, resyncing on missed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hc-fwd-"));
+    const allowed = join(dir, "allowed");
+    mkdirSync(allowed, { recursive: true });
+    const coreSock = join(dir, "core.sock");
+    const legacySock = join(dir, "herdr.sock");
+
+    const terminal = (address: string, state: string, at: number) => ({
+      address,
+      name: `agent-${address.replace("/", "-")}`,
+      cwd: allowed,
+      status: { state, app: "claude" },
+      status_ms: at,
+    });
+    const core = await mockHerdrCore(coreSock, [
+      terminal("t1", "blocked", 1),
+      terminal("work-mac/t7", "blocked", 1),
+      terminal("t2", "working", 1),
+    ]);
+    const legacy = net.createServer((sock) => sock.on("error", () => {}));
+    await new Promise<void>((resolve) => legacy.listen(legacySock, resolve));
+    const runner: HerdrRunner = async (argv) => {
+      const result = argv.includes("list")
+        ? {
+            agents: [
+              {
+                name: "old",
+                pane_id: "w1:p1",
+                agent_status: "blocked",
+                cwd: allowed,
+                state_change_seq: 1,
+              },
+            ],
+          }
+        : { read: { text: "Need approval" } };
+      return { exitCode: 0, stdout: JSON.stringify({ result }), stderr: "" };
+    };
+
+    const posted: InboxForwardPayload[] = [];
+    let clock = 1_700_000_000_000;
+    const cfg = baseConfig([allowed]);
+    cfg.host_tools.herdr!.runtime = "both";
+    const fwd = createHerdrForwarder({
+      cfg,
+      stateDir: join(dir, ".state"),
+      env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
+      dwellMs: 0,
+      forwardLongCompletions: true,
+      minWorkingMs: 300_000,
+      socketPath: legacySock,
+      coreSocketPath: coreSock,
+      now: () => clock,
+      run: runner,
+      fetch: (async (_input, init) => {
+        posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
+        return new Response("{}", { status: 202 });
+      }) as typeof fetch,
+    });
+    const seen = () => posted.map((p) => `${p.kind} ${p.herdr.pane_id}`).sort();
+
+    try {
+      await fwd.start();
+      await until(() => posted.length === 2);
+      expect(seen()).toEqual(["blocked t1", "blocked w1:p1"]);
+      expect(posted.find((p) => p.herdr.pane_id === "t1")?.details).toContain("output of t1");
+
+      // A legacy-only or core-only resync must not resolve the other runtime's panes.
+      clock += 400_000;
+      core.state.terminals = [terminal("t1", "working", 2), terminal("t2", "done", 2)];
+      core.emit("missed");
+      await until(() => posted.length === 4);
+      expect(seen()).toEqual(["blocked t1", "blocked w1:p1", "completed t2", "resolved t1"]);
+      expect(posted.find((p) => p.kind === "completed")?.herdr.worked_seconds).toBe(400);
+
+      // An error state breaks the continuous working duration.
+      for (const [state, at] of [
+        ["error", 3],
+        ["done", 4],
+      ] as const) {
+        clock += 400_000;
+        core.state.terminals = [terminal("t1", state, at), terminal("t2", "done", 2)];
+        const lists = core.calls("terminal.list").length;
+        core.emit("status", "t1");
+        await until(() => core.calls("terminal.list").length > lists);
+        await Bun.sleep(10);
+      }
+      expect(posted).toHaveLength(4);
+      expect(JSON.stringify([posted, core.calls("terminal.read")])).not.toContain("work-mac");
+    } finally {
+      fwd.stop();
+      core.close();
+      legacy.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

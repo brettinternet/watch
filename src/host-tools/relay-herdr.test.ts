@@ -15,7 +15,14 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { Config } from "../core/config";
-import { assertSafePositional, assertValidBranchName, type HerdrRunner, herdrEnv } from "./herdr";
+import {
+  assertSafePositional,
+  assertValidBranchName,
+  bunHerdrRunner,
+  type HerdrRunner,
+  herdrEnv,
+} from "./herdr";
+import { mockHerdrCore } from "./herdr-core-mock";
 import { createRelayServer } from "../relay-server";
 
 const BASE_CONFIG = {
@@ -25,7 +32,11 @@ const BASE_CONFIG = {
 type Call = { argv: string[]; env: Record<string, string> };
 
 /** Harness: temp primary + allowed root with a fake `herdr` runner returning a canned snapshot. */
-async function harness(herdrCfg: (root: string) => object, extra: object = {}) {
+async function harness(
+  herdrCfg: (root: string) => object,
+  extra: object = {},
+  opts: { legacyDown?: boolean } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "watch-relay-herdr-test-"));
   const root = realpathSync(mkdtempSync(join(tmpdir(), "watch-relay-herdr-root-")));
   const outside = realpathSync(mkdtempSync(join(tmpdir(), "watch-relay-herdr-out-")));
@@ -58,9 +69,11 @@ async function harness(herdrCfg: (root: string) => object, extra: object = {}) {
   const handle = await createRelayServer({
     primary: dir,
     noSlack: true,
-    env: { PATH: "/bin", HERDR_PANE_ID: "w9:p9", SLACK_ACME_TOKEN: "xoxp-secret-1234" },
-    runHerdr: async (argv, opts) => {
-      calls.push({ argv, env: opts.env });
+    env: { PATH: "/bin:/usr/bin", HERDR_PANE_ID: "w9:p9", SLACK_ACME_TOKEN: "xoxp-secret-1234" },
+    runHerdr: async (argv, runOpts) => {
+      if (argv[0] === "git") return bunHerdrRunner(argv, runOpts);
+      calls.push({ argv, env: runOpts.env });
+      if (opts.legacyDown) return { exitCode: 1, stdout: "", stderr: "server not running" };
       const sub = argv.slice(3).join(" ");
       if (sub.startsWith("api snapshot")) {
         return { exitCode: 0, stdout: JSON.stringify({ result: { snapshot } }), stderr: "" };
@@ -113,6 +126,9 @@ test("host_tools.herdr config defaults are fail-closed and validated", () => {
     default_worktree: true,
     ignore_focused: true,
     allow_mutations: false,
+    runtime: "herdr",
+    default_runtime: "herdr",
+    core_session: "default",
   });
   expect(() =>
     Config.parse({ ...BASE_CONFIG, host_tools: { herdr: { session: "--machine" } } }),
@@ -133,6 +149,8 @@ test("herdrEnv strips HERDR_*, relay token, and watch credentials", () => {
     WATCH_RELAY_TOKEN: "t",
     SLACK_ACME_TOKEN: "s",
     GITHUB_TOKEN: "g",
+    HC_TERMINAL_ID: "t1",
+    HC_SOCKET: "/tmp/y",
   });
   expect(env).toEqual({ PATH: "/bin" });
 });
@@ -554,5 +572,186 @@ test("long-running Herdr tools return task handles to Tasks-capable 2026-07-28 c
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Temp socket plus a herdr-core mock whose terminals live in the harness roots. */
+async function coreHarness(runtime: "herdr-core" | "both", opts: { legacyDown?: boolean } = {}) {
+  const sockDir = mkdtempSync(join(tmpdir(), "hc-"));
+  const sock = join(sockDir, "core.sock");
+  const h = await harness(
+    (root) => ({ allowed_roots: [root], allow_mutations: true, runtime, core_socket: sock }),
+    {},
+    opts,
+  );
+  const agent = (address: string, name: string, state: string, cwd = h.root) => ({
+    address,
+    name,
+    argv: ["claude"],
+    cwd,
+    status: { state },
+    status_ms: 1,
+  });
+  const core = await mockHerdrCore(sock, [
+    agent("t1", "idle-one", "idle"),
+    agent("t2", "stuck", "blocked"),
+    agent("t3", "private", "idle", h.outside),
+    agent("work-mac/t7", "remote", "idle"),
+    agent("t4", "work-a", "idle"),
+  ]);
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    const res = await h.client.callTool({ name, arguments: args });
+    return { error: Boolean(res.isError), text: h.text(res) };
+  };
+  return {
+    ...h,
+    core,
+    tool,
+    close: async () => {
+      core.close();
+      await h.close();
+      rmSync(sockDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("herdr-core tools stay local-only, confined to allowed_roots, and guard agent state", async () => {
+  const h = await coreHarness("herdr-core");
+  try {
+    const snap = JSON.parse((await h.tool("herdr_snapshot", {})).text);
+    expect(snap.agents.map((a: { pane_id: string }) => a.pane_id)).toEqual([
+      "t1",
+      "t2",
+      "t3",
+      "t4",
+    ]);
+    expect(JSON.stringify(snap)).not.toContain("work-mac");
+
+    expect((await h.tool("herdr_read", { pane_id: "t1" })).text).toContain("output of t1");
+    expect((await h.tool("herdr_read", { pane_id: "t3" })).text).toContain("outside");
+    for (const [tool, args] of [
+      ["herdr_read", { pane_id: "work-mac/t7" }],
+      ["herdr_read", { pane_id: "w1:p1" }],
+      ["herdr_pane_close", { pane_id: "work-mac/t7" }],
+      ["herdr_pane_close", { name: "remote" }],
+      ["herdr_agent_prompt", { name: "remote", prompt: "hi" }],
+      ["herdr_agent_prompt", { pane_id: "t2", prompt: "yes" }],
+      ["herdr_agent_prompt", { pane_id: "t3", prompt: "hi" }],
+    ] as const) {
+      expect((await h.tool(tool, args)).error).toBe(true);
+    }
+    expect(h.core.calls("terminal.send")).toEqual([]);
+    expect(h.core.calls("terminal.kill")).toEqual([]);
+    expect(JSON.stringify(h.core.requests)).not.toContain("work-mac");
+
+    expect((await h.tool("herdr_agent_prompt", { name: "idle-one", prompt: "go" })).error).toBe(
+      false,
+    );
+    expect((await h.tool("herdr_pane_close", { name: "idle-one" })).error).toBe(false);
+    expect(h.core.calls("terminal.send")).toEqual([{ terminal: "t1", text: "go" }]);
+    expect(h.core.calls("terminal.kill")).toEqual([{ terminal: "t1" }]);
+    expect(h.core.calls("terminal.rm")).toEqual([{ terminal: "t1" }]);
+    expect(h.calls).toHaveLength(0);
+  } finally {
+    await h.close();
+  }
+});
+
+test("herdr-core agent_start adds a confined git worktree, runs codex without a daemon, then prompts", async () => {
+  const h = await coreHarness("herdr-core");
+  try {
+    for (const args of [
+      ["init", "-q"],
+      [
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@example.com",
+        "commit",
+        "-qm",
+        "i",
+        "--allow-empty",
+      ],
+    ]) {
+      expect(Bun.spawnSync(["git", "-C", h.root, ...args]).exitCode).toBe(0);
+    }
+    const res = await h.tool("herdr_agent_start", {
+      name: "work-b",
+      cwd: h.root,
+      kind: "codex",
+      prompt: "run checks",
+    });
+    expect(res.error).toBe(false);
+    const cwd = join(h.root, ".worktrees", "agent-work-b");
+    expect(h.core.calls("terminal.run")).toEqual([
+      {
+        argv: ["codex", "--no-daemon"],
+        cwd,
+        name: "work-b",
+        no_parent: true,
+        no_notify: true,
+        outlive_parent: true,
+      },
+    ]);
+    const { pane_id } = JSON.parse(res.text);
+    expect(h.core.calls("terminal.wait")[0]?.terminal).toBe(pane_id);
+    expect(h.core.calls("terminal.send")).toEqual([{ terminal: pane_id, text: "run checks" }]);
+
+    // A `.worktrees` symlink pointing outside the roots must not be followed.
+    rmSync(join(h.root, ".worktrees"), { recursive: true, force: true });
+    symlinkSync(h.outside, join(h.root, ".worktrees"));
+    const escaped = await h.tool("herdr_open", { cwd: h.root, branch: "feat/x" });
+    expect(escaped.text).toContain("outside relay.herdr.allowed_roots");
+    expect(h.core.calls("terminal.run")).toHaveLength(1);
+  } finally {
+    await h.close();
+  }
+});
+
+test("runtime both merges snapshots, routes by pane ID, and refuses ambiguous names", async () => {
+  const h = await coreHarness("both");
+  try {
+    const snap = JSON.parse((await h.tool("herdr_snapshot", {})).text);
+    const tagged = snap.agents.map((a: { runtime: string; pane_id: string }) => [
+      a.runtime,
+      a.pane_id,
+    ]);
+    expect(tagged).toContainEqual(["herdr", "w1:p1"]);
+    expect(tagged).toContainEqual(["herdr-core", "t1"]);
+
+    const clash = await h.tool("herdr_agent_prompt", { name: "work-a", prompt: "hi" });
+    expect(clash.text).toContain("ambiguous");
+    expect((await h.tool("herdr_pane_close", { name: "work-a" })).error).toBe(true);
+    expect(h.core.calls("terminal.send")).toEqual([]);
+    expect(h.calls.some((c) => c.argv.includes("prompt") || c.argv.includes("close"))).toBe(false);
+
+    expect((await h.tool("herdr_pane_close", { pane_id: "t4" })).error).toBe(false);
+    expect((await h.tool("herdr_pane_close", { pane_id: "w1:p1" })).error).toBe(false);
+    expect(h.core.calls("terminal.kill")).toEqual([{ terminal: "t4" }]);
+    expect(h.calls.at(-1)!.argv.slice(3)).toEqual(["pane", "close", "w1:p1"]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("runtime both degrades to the reachable backend", async () => {
+  const legacyDown = await coreHarness("both", { legacyDown: true });
+  const coreDown = await coreHarness("both");
+  try {
+    const onlyCore = JSON.parse((await legacyDown.tool("herdr_snapshot", {})).text);
+    expect(onlyCore.unavailable).toEqual(["herdr"]);
+    expect(onlyCore.agents[0].runtime).toBe("herdr-core");
+    expect(
+      (await legacyDown.tool("herdr_agent_prompt", { name: "work-a", prompt: "hi" })).error,
+    ).toBe(false);
+
+    coreDown.core.close();
+    const onlyLegacy = JSON.parse((await coreDown.tool("herdr_snapshot", {})).text);
+    expect(onlyLegacy.unavailable).toEqual(["herdr-core"]);
+    expect(onlyLegacy.agents[0].runtime).toBe("herdr");
+    expect((await coreDown.tool("herdr_snapshot", { runtime: "herdr-core" })).error).toBe(true);
+  } finally {
+    await legacyDown.close();
+    await coreDown.close();
   }
 });
