@@ -41,7 +41,6 @@ export type CorePane = {
   foreground_cwd: string | null;
   focused: false;
   state_change_seq: number;
-  runtime: "herdr-core";
 };
 
 export type CoreWaitResult = { ended?: boolean; reason?: string; status?: string | null };
@@ -79,7 +78,6 @@ function toPane(t: CoreTerminal): CorePane {
     foreground_cwd: t.foreground?.cwd ?? null,
     focused: false,
     state_change_seq: t.status_ms ?? t.turn ?? 0,
-    runtime: "herdr-core",
   };
 }
 

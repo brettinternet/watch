@@ -16,7 +16,7 @@ import {
   type RelayServerHandle,
   type RelayToolRegistrationContext,
 } from "./core/relay-mcp";
-import { type HerdrRunner, registerRelayHerdrTools } from "./host-tools/herdr";
+import { registerRelayHerdrTools } from "./host-tools/herdr";
 import { registerMacosTools } from "./host-tools/macos";
 import { registerRepoTools } from "./host-tools/repos";
 import type { CommandRunner } from "./host-tools/runner";
@@ -36,7 +36,6 @@ export type HostRelayServerOptions = {
   allowTools?: ReadonlySet<string>;
   enforceScrub?: boolean;
   connectProxy?: ProxyConnector;
-  runHerdr?: HerdrRunner;
   hostRunner?: CommandRunner;
   platform?: NodeJS.Platform;
   registerExtraTools?: (ctx: RelayToolRegistrationContext) => void;
@@ -75,7 +74,6 @@ export function createHostRelayServer(opts: HostRelayServerOptions): RelayServer
       registerRelayHerdrTools(rctx.server, {
         cfg: rctx.cfg,
         env: rctx.env,
-        ...(opts.runHerdr ? { run: opts.runHerdr } : {}),
         tasks: rctx.tasks,
         taskStore: rctx.taskStore,
         boundResult: rctx.boundResult,

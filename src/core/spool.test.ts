@@ -674,6 +674,8 @@ test("Herdr forwarder spools alerts in push mode with node_id, deterministic tag
     host_tools: {
       herdr: {
         enabled: true,
+        // Never the developer's real herdr-core: the forwarder is driven by overrides.
+        socket: join(root, "absent.sock"),
         allowed_roots: [root],
         forward: {
           enabled: true,
@@ -694,11 +696,6 @@ test("Herdr forwarder spools alerts in push mode with node_id, deterministic tag
     token: "tok",
     dwellMs: 0,
     now: () => clock,
-    run: async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ text: "waiting for input" }),
-      stderr: "",
-    }),
     fetch: (async (_url: string, init?: RequestInit) => {
       if (!upstreamUp) return new Response("down", { status: 503 });
       delivered.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
@@ -711,7 +708,7 @@ test("Herdr forwarder spools alerts in push mode with node_id, deterministic tag
     name: "worker-1",
     agent: "pi",
     agent_status: "blocked",
-    pane_id: "pane-7",
+    pane_id: "t7",
     cwd: root,
     focused: false,
     state_change_seq: 1,

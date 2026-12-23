@@ -1,14 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "../core/config";
-import { createHerdrForwarder, type HerdrRunner, type InboxForwardPayload } from "./herdr";
+import { createHerdrForwarder, type InboxForwardPayload } from "./herdr";
 import { type McpAuditEntry, mcpAuditPath } from "../core/relay-mcp";
-import { mockHerdrCore } from "./herdr-core-mock";
+import { type MockTerminal, mockHerdrCore } from "./herdr-core-mock";
 
 function baseConfig(
+  socket: string,
   allowedRoots: string[],
   egressMode?: "allow" | "scrub_local" | "metadata_only",
 ) {
@@ -28,7 +28,7 @@ function baseConfig(
     host_tools: {
       herdr: {
         enabled: true,
-        session: "default",
+        socket,
         allowed_roots: allowedRoots,
         ignore_focused: true,
         forward: {
@@ -42,6 +42,26 @@ function baseConfig(
   });
 }
 
+async function until(done: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!done() && Date.now() < deadline) await Bun.sleep(5);
+  expect(done()).toBe(true);
+}
+
+/** Unnamed, agentless terminals: readable, but neutral when the startup resync lists them. */
+const shells = (text: string, ...ids: string[]): MockTerminal[] =>
+  ids.map((address) => ({ address, text }));
+
+/** Waits for the startup resync so it cannot interleave with `reconcile(override)` calls. */
+async function startForOverrides(
+  fwd: ReturnType<typeof createHerdrForwarder>,
+  core: Awaited<ReturnType<typeof mockHerdrCore>>,
+): Promise<void> {
+  await fwd.start();
+  await until(() => core.calls("terminal.list").length > 0);
+  await Bun.sleep(10);
+}
+
 describe("createHerdrForwarder", () => {
   it("applies local dwell, cancels focused/resumed panes locally, enforces allowed_roots + egress, emits resolved, and writes audit logs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "watch-herdr-fwd-"));
@@ -52,23 +72,15 @@ describe("createHerdrForwarder", () => {
     mkdirSync(outsideDir, { recursive: true });
 
     const posted: Array<{ url: string; auth: string | null; body: InboxForwardPayload }> = [];
-    const runner: HerdrRunner = async (argv) => {
-      if (argv.includes("read")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: {
-              read: {
-                pane_id: argv[4],
-                text: "Deploy failed with SECRET-987654 and token synthetic-inbox-token-0123456789\n",
-              },
-            },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
-    };
+    const sock = join(dir, "core.sock");
+    const core = await mockHerdrCore(
+      sock,
+      shells(
+        "Deploy failed with SECRET-987654 and token synthetic-inbox-token-0123456789\n",
+        "t6",
+        "t7",
+      ),
+    );
 
     const fakeFetch: typeof fetch = (async (input, init) => {
       const headers = new Headers(init?.headers);
@@ -81,24 +93,21 @@ describe("createHerdrForwarder", () => {
     }) as typeof fetch;
 
     const fwd = createHerdrForwarder({
-      cfg: baseConfig([allowedDir], "scrub_local"),
+      cfg: baseConfig(sock, [allowedDir], "scrub_local"),
       stateDir,
       env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
       dwellMs: 35,
-      socketPath: "/nonexistent/not-started.sock",
-      run: runner,
       fetch: fakeFetch,
     });
 
     try {
-      // Mark active without connecting socket (we drive reconcile directly).
-      await fwd.start();
+      await startForOverrides(fwd, core);
 
       // 1. Ignores idle/working/done/focused panes completely.
       await fwd.reconcile([
         {
           name: "a1",
-          pane_id: "w1:p1",
+          pane_id: "t1",
           agent_status: "idle",
           focused: false,
           cwd: allowedDir,
@@ -106,7 +115,7 @@ describe("createHerdrForwarder", () => {
         },
         {
           name: "a2",
-          pane_id: "w1:p2",
+          pane_id: "t2",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -114,7 +123,7 @@ describe("createHerdrForwarder", () => {
         },
         {
           name: "a3",
-          pane_id: "w1:p3",
+          pane_id: "t3",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -122,7 +131,7 @@ describe("createHerdrForwarder", () => {
         },
         {
           name: "a4",
-          pane_id: "w1:p4",
+          pane_id: "t4",
           agent_status: "blocked",
           focused: true,
           cwd: allowedDir,
@@ -136,9 +145,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "quick",
-          pane_id: "w1:p5",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t5",
           agent_status: "blocked",
           focused: false,
           cwd: allowedDir,
@@ -149,9 +156,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "quick",
-          pane_id: "w1:p5",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t5",
           agent_status: "blocked",
           focused: true,
           cwd: allowedDir,
@@ -165,9 +170,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "deploy",
-          pane_id: "w1:p6",
-          tab_id: "w1:t2",
-          workspace_id: "w1",
+          pane_id: "t6",
           agent_status: "blocked",
           focused: false,
           cwd: allowedDir,
@@ -175,9 +178,7 @@ describe("createHerdrForwarder", () => {
         },
         {
           name: "private",
-          pane_id: "w1:p7",
-          tab_id: "w1:t2",
-          workspace_id: "w1",
+          pane_id: "t7",
           agent_status: "blocked",
           focused: false,
           cwd: outsideDir,
@@ -189,19 +190,17 @@ describe("createHerdrForwarder", () => {
       expect(posted[0]?.url).toBe("https://inbox.example.com/v1/events");
       expect(posted[0]?.auth).toBe("Bearer synthetic-inbox-token-0123456789");
 
-      const deployEvt = posted.find((p) => p.body.herdr.pane_id === "w1:p6")?.body;
-      const privateEvt = posted.find((p) => p.body.herdr.pane_id === "w1:p7")?.body;
+      const deployEvt = posted.find((p) => p.body.herdr.pane_id === "t6")?.body;
+      const privateEvt = posted.find((p) => p.body.herdr.pane_id === "t7")?.body;
       expect(deployEvt).toMatchObject({
         kind: "blocked",
         urgency: "high",
         project: "herdr:work-a",
-        idempotency_key: "herdr:work-a:w1:p6:4",
+        idempotency_key: "herdr:work-a:t6:4",
         herdr: {
           machine: "work-a",
           agent: "deploy",
-          pane_id: "w1:p6",
-          tab_id: "w1:t2",
-          workspace_id: "w1",
+          pane_id: "t6",
         },
       });
       expect(deployEvt?.details).toContain("Deploy failed");
@@ -215,9 +214,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "deploy",
-          pane_id: "w1:p6",
-          tab_id: "w1:t2",
-          workspace_id: "w1",
+          pane_id: "t6",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -228,7 +225,7 @@ describe("createHerdrForwarder", () => {
       const resolved = posted
         .filter((p) => p.body.kind === "resolved")
         .map((p) => p.body.herdr.pane_id);
-      expect(resolved.sort()).toEqual(["w1:p6", "w1:p7"]);
+      expect(resolved.sort()).toEqual(["t6", "t7"]);
 
       // 5. Audit log recorded all 4 emitted events without leaking bearer token.
       const auditRaw = readFileSync(mcpAuditPath(stateDir), "utf8");
@@ -241,111 +238,7 @@ describe("createHerdrForwarder", () => {
       expect(entries.every((e) => e.server === "herdr-forward" && e.ok)).toBe(true);
     } finally {
       fwd.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("subscribes to Herdr Unix socket events including focus notifications and triggers reconcile", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "watch-herdr-sock-"));
-    const allowedDir = join(dir, "allowed");
-    mkdirSync(allowedDir, { recursive: true });
-    const sockPath = join(dir, "herdr.sock");
-
-    const receivedSubs: Array<Record<string, string>> = [];
-    const clients: net.Socket[] = [];
-    const server = net.createServer((sock) => {
-      clients.push(sock);
-      sock.on("data", (buf) => {
-        for (const line of buf.toString("utf8").split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          const req = JSON.parse(trimmed) as {
-            id: string;
-            params?: { subscriptions?: Array<Record<string, string>> };
-          };
-          if (req.params?.subscriptions) receivedSubs.push(...req.params.subscriptions);
-          sock.write(
-            `${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`,
-          );
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-
-    let agentStatus = "working";
-    const posted: InboxForwardPayload[] = [];
-    const runner: HerdrRunner = async (argv) => {
-      if (argv.includes("list")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: {
-              agents: [
-                {
-                  name: "worker-1",
-                  pane_id: "w1:p1",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  agent_status: agentStatus,
-                  focused: false,
-                  cwd: allowedDir,
-                  state_change_seq: agentStatus === "blocked" ? 2 : 1,
-                },
-              ],
-            },
-          }),
-          stderr: "",
-        };
-      }
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({ result: { read: { pane_id: "w1:p1", text: "Need approval\n" } } }),
-        stderr: "",
-      };
-    };
-
-    const fakeFetch: typeof fetch = (async (_input, init) => {
-      posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
-      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
-    }) as typeof fetch;
-
-    const fwd = createHerdrForwarder({
-      cfg: baseConfig([allowedDir]),
-      stateDir: join(dir, ".state"),
-      env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
-      dwellMs: 0,
-      socketPath: sockPath,
-      run: runner,
-      fetch: fakeFetch,
-    });
-
-    try {
-      await fwd.start();
-      const deadline = Date.now() + 2000;
-      while (receivedSubs.length === 0 && Date.now() < deadline) {
-        await Bun.sleep(10);
-      }
-      expect(receivedSubs).toContainEqual({ type: "pane.agent_status_changed", pane_id: "w1:p1" });
-      expect(receivedSubs).toContainEqual({ type: "pane.focused" });
-      expect(receivedSubs).toContainEqual({ type: "tab.focused" });
-      expect(receivedSubs).toContainEqual({ type: "workspace.focused" });
-
-      agentStatus = "blocked";
-      for (const c of clients) {
-        c.write(
-          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
-        );
-      }
-      const postDeadline = Date.now() + 2000;
-      while (posted.length === 0 && Date.now() < postDeadline) {
-        await Bun.sleep(10);
-      }
-      expect(posted).toHaveLength(1);
-      expect(posted[0]?.kind).toBe("blocked");
-    } finally {
-      fwd.stop();
-      for (const c of clients) c.destroy();
-      server.close();
+      core.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -357,18 +250,8 @@ describe("createHerdrForwarder", () => {
     mkdirSync(allowedDir, { recursive: true });
 
     const posted: InboxForwardPayload[] = [];
-    const runner: HerdrRunner = async (argv) => {
-      if (argv.includes("read")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: { read: { pane_id: "w1:p9", text: "Build green; call 555-234-5678\n" } },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [] } }), stderr: "" };
-    };
+    const sock = join(dir, "core.sock");
+    const core = await mockHerdrCore(sock, shells("Build green; call 555-234-5678\n", "t9"));
 
     const fakeFetch: typeof fetch = (async (_input, init) => {
       posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
@@ -377,7 +260,7 @@ describe("createHerdrForwarder", () => {
 
     let clock = 1_700_000_000_000;
     const fwd = createHerdrForwarder({
-      cfg: baseConfig([allowedDir], "scrub_local"),
+      cfg: baseConfig(sock, [allowedDir], "scrub_local"),
       stateDir,
       env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
       dwellMs: 40,
@@ -385,18 +268,17 @@ describe("createHerdrForwarder", () => {
       minWorkingMs: 300_000,
       useSpool: true,
       now: () => clock,
-      run: runner,
       fetch: fakeFetch,
     });
 
     try {
-      await fwd.start();
+      await startForOverrides(fwd, core);
 
       // 1. Short working turn (60s < 300s) -> suppressed (0 network calls).
       await fwd.reconcile([
         {
           name: "short-job",
-          pane_id: "w1:p8",
+          pane_id: "t8",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -407,7 +289,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "short-job",
-          pane_id: "w1:p8",
+          pane_id: "t8",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -421,7 +303,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "focus-job",
-          pane_id: "w1:p9",
+          pane_id: "t9",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -432,7 +314,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "focus-job",
-          pane_id: "w1:p9",
+          pane_id: "t9",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -443,7 +325,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "focus-job",
-          pane_id: "w1:p9",
+          pane_id: "t9",
           agent_status: "done",
           focused: true,
           cwd: allowedDir,
@@ -457,7 +339,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "long-job",
-          pane_id: "w1:p9",
+          pane_id: "t9",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -468,7 +350,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "long-job",
-          pane_id: "w1:p9",
+          pane_id: "t9",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -487,7 +369,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "reset-job",
-          pane_id: "w1:p10",
+          pane_id: "t10",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -498,7 +380,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "reset-job",
-          pane_id: "w1:p10",
+          pane_id: "t10",
           agent_status: "blocked",
           focused: true,
           cwd: allowedDir,
@@ -509,7 +391,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "reset-job",
-          pane_id: "w1:p10",
+          pane_id: "t10",
           agent_status: "working",
           focused: false,
           cwd: allowedDir,
@@ -520,7 +402,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "reset-job",
-          pane_id: "w1:p10",
+          pane_id: "t10",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -534,7 +416,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "watched-job",
-          pane_id: "w1:p11",
+          pane_id: "t11",
           agent_status: "working",
           focused: true,
           cwd: allowedDir,
@@ -545,7 +427,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "watched-job",
-          pane_id: "w1:p11",
+          pane_id: "t11",
           agent_status: "done",
           focused: true,
           cwd: allowedDir,
@@ -555,7 +437,7 @@ describe("createHerdrForwarder", () => {
       await fwd.reconcile([
         {
           name: "watched-job",
-          pane_id: "w1:p11",
+          pane_id: "t11",
           agent_status: "done",
           focused: false,
           cwd: allowedDir,
@@ -566,15 +448,16 @@ describe("createHerdrForwarder", () => {
       expect(posted).toHaveLength(1);
     } finally {
       fwd.stop();
+      core.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("BL-37: honors min_working_seconds config across Herdr socket transitions and cancels on socket pane.focused", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "watch-herdr-bl37-sock-"));
+  it("BL-37: honors min_working_seconds across herdr-core events and cancels a completion on resume", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hc-bl37-"));
     const allowedDir = join(dir, "allowed");
     mkdirSync(allowedDir, { recursive: true });
-    const sockPath = join(dir, "herdr.sock");
+    const sock = join(dir, "core.sock");
 
     const cfg = Config.parse({
       schema_version: 2,
@@ -582,9 +465,8 @@ describe("createHerdrForwarder", () => {
       host_tools: {
         herdr: {
           enabled: true,
-          session: "default",
+          socket: sock,
           allowed_roots: [allowedDir],
-          ignore_focused: true,
           forward: {
             enabled: true,
             inbox_url: "https://inbox.example.com",
@@ -597,140 +479,67 @@ describe("createHerdrForwarder", () => {
     });
     expect(cfg.host_tools.herdr?.forward?.min_working).toBe(120_000);
 
-    const clients: net.Socket[] = [];
-    const server = net.createServer((sock) => {
-      clients.push(sock);
-      sock.on("data", (buf) => {
-        for (const line of buf.toString("utf8").split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          const req = JSON.parse(trimmed) as { id: string };
-          sock.write(
-            `${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`,
-          );
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-
-    let agentState = {
+    const builder = (state: string, at: number) => ({
+      address: "t1",
       name: "builder",
-      pane_id: "w1:p1",
-      agent_status: "working",
-      focused: false,
       cwd: allowedDir,
-      state_change_seq: 1,
-    };
+      status: { state, app: "claude" },
+      status_ms: at,
+    });
+    const core = await mockHerdrCore(sock, [builder("working", 1)]);
     const posted: InboxForwardPayload[] = [];
-    const runner: HerdrRunner = async (argv) => {
-      if (argv.includes("list")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ result: { agents: [agentState] } }),
-          stderr: "",
-        };
-      }
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          result: { read: { pane_id: "w1:p1", text: "All tests pass\n" } },
-        }),
-        stderr: "",
-      };
-    };
-
-    const fakeFetch: typeof fetch = (async (_input, init) => {
-      posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
-      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
-    }) as typeof fetch;
-
     let clock = 1_700_000_000_000;
     const fwd = createHerdrForwarder({
       cfg,
       stateDir: join(dir, ".state"),
       env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
       dwellMs: 50,
-      socketPath: sockPath,
       now: () => clock,
-      run: runner,
-      fetch: fakeFetch,
+      fetch: (async (_input, init) => {
+        posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
+        return new Response("{}", { status: 202 });
+      }) as typeof fetch,
     });
+    const change = async (state: string, at: number) => {
+      core.state.terminals = [builder(state, at)];
+      const lists = core.calls("terminal.list").length;
+      core.emit("status", "t1");
+      await until(() => core.calls("terminal.list").length > lists);
+      await Bun.sleep(10);
+    };
 
     try {
-      await fwd.start();
-      const subDeadline = Date.now() + 2000;
-      while (clients.length === 0 && Date.now() < subDeadline) {
-        await Bun.sleep(10);
-      }
-      await Bun.sleep(30);
+      await startForOverrides(fwd, core);
 
-      // Socket event while still working preserves continuous working start time.
+      // An event while still working preserves the continuous working start time.
       clock += 70_000;
-      for (const c of clients) {
-        c.write(`${JSON.stringify({ event: "pane.focused", data: { pane_id: "w1:p2" } })}\n`);
-      }
-      await Bun.sleep(20);
+      await change("working", 1);
 
-      // Transition to done after 130s total (>= 120s), then focus via socket before 50ms dwell elapses.
+      // Done after 130s (>= 120s), then working again before the 50ms dwell elapses.
       clock += 60_000;
-      agentState = { ...agentState, agent_status: "done", state_change_seq: 2 };
-      for (const c of clients) {
-        c.write(
-          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
-        );
-      }
-      await Bun.sleep(15);
-      agentState = { ...agentState, focused: true };
-      for (const c of clients) {
-        c.write(`${JSON.stringify({ event: "pane.focused", data: { pane_id: "w1:p1" } })}\n`);
-      }
+      await change("done", 2);
+      await change("working", 3);
       await Bun.sleep(80);
       expect(posted).toHaveLength(0);
 
-      // Second long turn without focus -> emits kind=completed after dwell.
-      agentState = { ...agentState, agent_status: "working", focused: false, state_change_seq: 3 };
-      for (const c of clients) {
-        c.write(
-          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
-        );
-      }
-      await Bun.sleep(20);
+      // A second long turn that stays done emits kind=completed after dwell.
       clock += 125_000;
-      agentState = { ...agentState, agent_status: "done", focused: false, state_change_seq: 4 };
-      for (const c of clients) {
-        c.write(
-          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1" } })}\n`,
-        );
-      }
-      const postDeadline = Date.now() + 2000;
-      while (posted.length === 0 && Date.now() < postDeadline) {
-        await Bun.sleep(10);
-      }
-      expect(posted).toHaveLength(1);
+      await change("done", 4);
+      await until(() => posted.length === 1);
       expect(posted[0]!.kind).toBe("completed");
       expect(posted[0]!.herdr.worked_seconds).toBe(125);
     } finally {
       fwd.stop();
-      for (const c of clients) c.destroy();
-      server.close();
+      core.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
 
-async function until(done: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2000;
-  while (!done() && Date.now() < deadline) await Bun.sleep(5);
-  expect(done()).toBe(true);
-}
-
-describe("createHerdrForwarder with herdr-core", () => {
-  it("forwards local blocked, resolved, and long completions from both runtimes, resyncing on missed", async () => {
+  it("forwards local blocked, resolved, and long completions, resyncing on missed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hc-fwd-"));
     const allowed = join(dir, "allowed");
     mkdirSync(allowed, { recursive: true });
-    const coreSock = join(dir, "core.sock");
-    const legacySock = join(dir, "herdr.sock");
+    const sock = join(dir, "core.sock");
 
     const terminal = (address: string, state: string, at: number) => ({
       address,
@@ -739,45 +548,22 @@ describe("createHerdrForwarder with herdr-core", () => {
       status: { state, app: "claude" },
       status_ms: at,
     });
-    const core = await mockHerdrCore(coreSock, [
+    const core = await mockHerdrCore(sock, [
       terminal("t1", "blocked", 1),
       terminal("work-mac/t7", "blocked", 1),
       terminal("t2", "working", 1),
     ]);
-    const legacy = net.createServer((sock) => sock.on("error", () => {}));
-    await new Promise<void>((resolve) => legacy.listen(legacySock, resolve));
-    const runner: HerdrRunner = async (argv) => {
-      const result = argv.includes("list")
-        ? {
-            agents: [
-              {
-                name: "old",
-                pane_id: "w1:p1",
-                agent_status: "blocked",
-                cwd: allowed,
-                state_change_seq: 1,
-              },
-            ],
-          }
-        : { read: { text: "Need approval" } };
-      return { exitCode: 0, stdout: JSON.stringify({ result }), stderr: "" };
-    };
 
     const posted: InboxForwardPayload[] = [];
     let clock = 1_700_000_000_000;
-    const cfg = baseConfig([allowed]);
-    cfg.host_tools.herdr!.runtime = "both";
     const fwd = createHerdrForwarder({
-      cfg,
+      cfg: baseConfig(sock, [allowed]),
       stateDir: join(dir, ".state"),
       env: { AGENT_INBOX_TOKEN: "synthetic-inbox-token-0123456789" },
       dwellMs: 0,
       forwardLongCompletions: true,
       minWorkingMs: 300_000,
-      socketPath: legacySock,
-      coreSocketPath: coreSock,
       now: () => clock,
-      run: runner,
       fetch: (async (_input, init) => {
         posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
         return new Response("{}", { status: 202 });
@@ -787,16 +573,15 @@ describe("createHerdrForwarder with herdr-core", () => {
 
     try {
       await fwd.start();
-      await until(() => posted.length === 2);
-      expect(seen()).toEqual(["blocked t1", "blocked w1:p1"]);
-      expect(posted.find((p) => p.herdr.pane_id === "t1")?.details).toContain("output of t1");
+      await until(() => posted.length === 1);
+      expect(seen()).toEqual(["blocked t1"]);
+      expect(posted[0]?.details).toContain("output of t1");
 
-      // A legacy-only or core-only resync must not resolve the other runtime's panes.
       clock += 400_000;
       core.state.terminals = [terminal("t1", "working", 2), terminal("t2", "done", 2)];
       core.emit("missed");
-      await until(() => posted.length === 4);
-      expect(seen()).toEqual(["blocked t1", "blocked w1:p1", "completed t2", "resolved t1"]);
+      await until(() => posted.length === 3);
+      expect(seen()).toEqual(["blocked t1", "completed t2", "resolved t1"]);
       expect(posted.find((p) => p.kind === "completed")?.herdr.worked_seconds).toBe(400);
 
       // An error state breaks the continuous working duration.
@@ -811,12 +596,11 @@ describe("createHerdrForwarder with herdr-core", () => {
         await until(() => core.calls("terminal.list").length > lists);
         await Bun.sleep(10);
       }
-      expect(posted).toHaveLength(4);
+      expect(posted).toHaveLength(3);
       expect(JSON.stringify([posted, core.calls("terminal.read")])).not.toContain("work-mac");
     } finally {
       fwd.stop();
       core.close();
-      legacy.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

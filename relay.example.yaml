@@ -100,10 +100,8 @@ collectors:
 host_tools: {}
   # herdr:
   #   enabled: true
-  #   session: default
-  #   runtime: herdr # herdr | herdr-core (hc) | both; herdr-core terminals on other machines are ignored
-  #   default_runtime: herdr # where herdr_open/agent_start go with runtime: both
-  #   core_session: default # herdr-core session (core_socket overrides its socket path)
+  #   session: default # herdr-core (hc) session; other machines' terminals are ignored
+  #   socket: ~/.local/state/herdr-core/default/default.sock # optional explicit socket path
   #   allowed_roots: [~/dev/acme]
   #   allowed_kinds: [pi, claude, codex]
   #   default_kind: pi

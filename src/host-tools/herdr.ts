@@ -1,15 +1,14 @@
 /**
- * Unified local Herdr host-tools module (legacy `herdr` and/or herdr-core `hc`):
+ * Local Herdr host-tools module, backed by herdr-core (`hc`):
  * 1. Native MCP supervision tools (`herdr_snapshot`, `herdr_read`, and opt-in mutating
  *    `herdr_open`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`).
- * 2. Local Herdr Unix-socket event forwarder for Agent Inbox (`blocked`, `resolved`, and
+ * 2. Local herdr-core event forwarder for Agent Inbox (`blocked`, `resolved`, and
  *    opt-in BL-37 long-running `completed` events when away) pushed through the durable
  *    mode-0600 SQLite WAL spool with idempotency, core egress scrubbing, and mode-0600
  *    `.state/mcp-audit.jsonl` logging.
  */
 import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
-import net from "node:net";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import {
@@ -47,12 +46,16 @@ import {
 } from "../core/relay";
 import { type EventSpool, openSpool } from "../core/spool";
 import type { ToolResult } from "../core/types";
-import { CORE_ADDRESS_RE, coreSocketPath, createCoreClient, HERDR_AGENT_KINDS } from "./herdr-core";
+import {
+  CORE_ADDRESS_RE,
+  type CorePane,
+  coreSocketPath,
+  createCoreClient,
+  HERDR_AGENT_KINDS,
+} from "./herdr-core";
 
 export { HERDR_AGENT_KINDS, normalizeInboxEventsUrl };
 
-export const HERDR_RUNTIMES = ["herdr", "herdr-core"] as const;
-export type HerdrRuntime = (typeof HERDR_RUNTIMES)[number];
 export type HerdrAgentKind = (typeof HERDR_AGENT_KINDS)[number];
 
 const DEFAULT_MIN_WORKING_MS = 5 * 60_000;
@@ -116,13 +119,7 @@ export const HerdrConfigSchema = z
     forward_blocked: z.boolean().optional(),
     forward_long_completions: z.boolean().optional(),
     forward: HerdrForwardSchema.optional(),
-    runtime: z.enum([...HERDR_RUNTIMES, "both"]).default("herdr"),
-    default_runtime: z.enum(HERDR_RUNTIMES).optional(),
-    core_session: z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, ., - or _")
-      .default("default"),
-    core_socket: z.string().min(1).max(512).transform(expand).optional(),
+    socket: z.string().min(1).max(512).transform(expand).optional(),
   })
   .strict()
   .superRefine((herdr, ctx) => {
@@ -132,15 +129,6 @@ export const HerdrConfigSchema = z
         path: ["default_kind"],
         message: "default_kind must be listed in allowed_kinds",
       });
-    }
-    if (herdr.default_runtime && herdr.runtime !== "both") {
-      if (herdr.default_runtime !== herdr.runtime) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["default_runtime"],
-          message: "default_runtime must be enabled by runtime",
-        });
-      }
     }
   })
   .transform((herdr) => {
@@ -167,12 +155,7 @@ export const HerdrConfigSchema = z
       mergedForward.timeout = forward.timeout;
       mergedForward.min_working = forward.min_working;
     }
-    return {
-      ...rest,
-      default_runtime:
-        rest.default_runtime ?? (rest.runtime === "herdr-core" ? "herdr-core" : "herdr"),
-      ...(mergedForward ? { forward: mergedForward } : {}),
-    };
+    return { ...rest, ...(mergedForward ? { forward: mergedForward } : {}) };
   });
 export type HerdrConfig = z.infer<typeof HerdrConfigSchema>;
 
@@ -184,17 +167,9 @@ declare module "../core/config" {
 
 registerHostToolSchema("herdr", HerdrConfigSchema);
 
-export type HerdrRunResult = { exitCode: number; stdout: string; stderr: string };
-export type HerdrRunner = (
-  argv: string[],
-  opts: { env: Record<string, string>; timeoutMs: number },
-) => Promise<HerdrRunResult>;
-
 export type RelayHerdrContext = {
   cfg: Config;
   env: Record<string, string | undefined>;
-  run?: HerdrRunner;
-  coreSocketPath?: string;
   tasks?: TasksExtension;
   taskStore?: InMemoryTaskStore;
   boundResult: (result: ToolResult) => ToolResult;
@@ -209,22 +184,11 @@ export type RelayHerdrContext = {
 };
 
 const AGENT_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
-const HERDR_ID_RE = /^w[a-zA-Z0-9]{1,16}(?::(?:t|p)[a-zA-Z0-9]{1,16})?$/;
-const HERDR_PANE_ID_RE = /^w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}$/;
 const BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
-const RESERVED_FLAGS = new Set([
-  "--session",
-  "--machine",
-  "--remote",
-  "--remote-keybindings",
-  "--handoff",
-  "--help",
-  "-h",
-  "help",
-]);
 const DEFAULT_READ_LINES = 80;
 const MAX_READ_LINES = 250;
 const MAX_CAPTURE_BYTES = 1024 * 1024;
+const GIT_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000] as const;
 const MAX_TAIL_CHARS = 2_000;
 const MAX_DETAILS_CHARS = 4_096;
@@ -237,41 +201,11 @@ export function assertValidAgentName(name: string): string {
   return trimmed;
 }
 
-export function assertValidHerdrId(id: string): string {
-  const trimmed = id.trim();
-  if (!HERDR_ID_RE.test(trimmed)) throw new Error(`Invalid Herdr ID: ${id}`);
-  return trimmed;
-}
-
-export function assertValidPaneId(id: string): string {
-  const trimmed = id.trim();
-  if (!HERDR_PANE_ID_RE.test(trimmed)) throw new Error(`Invalid Herdr pane ID: ${id}`);
-  return trimmed;
-}
-
 export function assertValidBranchName(branch: string): string {
   const trimmed = branch.trim();
   if (!BRANCH_RE.test(trimmed) || trimmed.includes("..") || trimmed.endsWith("/")) {
     throw new Error(`Invalid Git branch name: ${branch}`);
   }
-  return trimmed;
-}
-
-/** Validates free text passed as a positional argv value (labels). Rejects flag-like input. */
-export function assertSafePositional(value: string, fieldName: string): string {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.includes("\0")) throw new Error(`Invalid ${fieldName}`);
-  for (const token of trimmed.split(/\s+/)) {
-    if (
-      RESERVED_FLAGS.has(token) ||
-      token.startsWith("--session=") ||
-      token.startsWith("--machine=") ||
-      token.startsWith("--remote=")
-    ) {
-      throw new Error(`${fieldName} conflicts with reserved Herdr CLI option`);
-    }
-  }
-  if (trimmed.startsWith("-")) throw new Error(`${fieldName} must not start with '-'`);
   return trimmed;
 }
 
@@ -320,7 +254,7 @@ export async function assertAllowedCwd(
   return canonical;
 }
 
-/** Child env for `herdr`: no relay/inbox tokens, no watch credentials, no ambient `HERDR_*`/`HC_*` context. */
+/** Child env for `git`: no relay/inbox tokens, no watch credentials, no ambient `HERDR_*`/`HC_*` context. */
 export function herdrEnv(
   env: Record<string, string | undefined>,
   cfg?: Pick<Config, "upstream" | "host_tools">,
@@ -352,14 +286,18 @@ async function readCapped(stream: ReadableStream<Uint8Array> | undefined): Promi
   return Buffer.concat(chunks).subarray(0, MAX_CAPTURE_BYTES).toString("utf8");
 }
 
-export const bunHerdrRunner: HerdrRunner = async (argv, opts) => {
-  const proc = Bun.spawn(argv, {
-    env: opts.env,
+async function runGit(
+  cwd: string,
+  args: string[],
+  env: Record<string, string>,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["git", "-C", cwd, ...args], {
+    env,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  const timer = setTimeout(() => proc.kill(), opts.timeoutMs);
+  const timer = setTimeout(() => proc.kill(), GIT_TIMEOUT_MS);
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
       readCapped(proc.stdout),
@@ -370,47 +308,6 @@ export const bunHerdrRunner: HerdrRunner = async (argv, opts) => {
   } finally {
     clearTimeout(timer);
   }
-};
-
-type Pane = {
-  pane_id: string;
-  tab_id?: string;
-  workspace_id?: string;
-  title?: string | null;
-  label?: string | null;
-  cwd?: string | null;
-  foreground_cwd?: string | null;
-  focused?: boolean;
-  agent?: string | null;
-  agent_status?: string | null;
-};
-type Agent = {
-  name?: string | null;
-  agent?: string | null;
-  agent_status?: string | null;
-  pane_id: string;
-  tab_id?: string;
-  workspace_id?: string;
-  cwd?: string | null;
-  foreground_cwd?: string | null;
-  focused?: boolean;
-};
-type Snapshot = {
-  workspaces?: Array<Record<string, unknown> & { workspace_id?: string }>;
-  panes: Pane[];
-  agents: Agent[];
-  focused_workspace_id?: string | null;
-  focused_pane_id?: string | null;
-};
-type Target = {
-  runtime: HerdrRuntime;
-  snap: Snapshot;
-  pane: Pane | Agent;
-  agent?: Agent;
-};
-
-function enabledRuntimes(runtime: HerdrRuntime | "both"): readonly HerdrRuntime[] {
-  return runtime === "both" ? HERDR_RUNTIMES : [runtime];
 }
 
 function okJson(data: unknown): ToolResult {
@@ -422,87 +319,26 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
   const herdr = ctx.cfg.host_tools.herdr;
   if (!herdr?.enabled) return;
   const egress = effectiveEgress(ctx.cfg.node);
-  const run = ctx.run ?? bunHerdrRunner;
   const childEnv = herdrEnv(ctx.env, ctx.cfg);
-  const base = ["herdr", "--session", herdr.session];
   const roots = herdr.allowed_roots;
-  const runtimes = enabledRuntimes(herdr.runtime);
   const core = createCoreClient(
-    coreSocketPath({
-      socket: ctx.coreSocketPath ?? herdr.core_socket,
-      session: herdr.core_session,
-      env: ctx.env,
-    }),
+    coreSocketPath({ socket: herdr.socket, session: herdr.session, env: ctx.env }),
   );
 
-  const requireRuntime = (runtime: HerdrRuntime): HerdrRuntime => {
-    if (!runtimes.includes(runtime)) {
-      throw new Error(`${runtime} is not enabled (relay.herdr.runtime is "${herdr.runtime}")`);
-    }
-    return runtime;
-  };
-
-  const routePaneId = (id: string): { runtime: HerdrRuntime; paneId: string } => {
+  /** Only bare local terminal IDs: `<machine>/t7` is another machine's and is rejected. */
+  const localPaneId = (id: string): string => {
     const paneId = id.trim();
-    if (CORE_ADDRESS_RE.test(paneId)) return { runtime: requireRuntime("herdr-core"), paneId };
-    return { paneId: assertValidPaneId(paneId), runtime: requireRuntime("herdr") };
+    if (!CORE_ADDRESS_RE.test(paneId)) throw new Error(`Invalid Herdr pane ID: ${id}`);
+    return paneId;
   };
 
-  const call = async (args: string[], timeoutMs = 20_000): Promise<string> => {
-    const res = await run([...base, ...args], { env: childEnv, timeoutMs });
-    if (res.exitCode !== 0) {
-      const detail = res.stderr.replace(/\s+/g, " ").trim().slice(0, 200) || `exit ${res.exitCode}`;
-      throw new Error(`herdr ${args.slice(0, 2).join(" ")} failed: ${detail}`);
-    }
-    return res.stdout;
+  const findPane = (panes: CorePane[], paneId: string): CorePane => {
+    const pane = panes.find((p) => p.pane_id === paneId);
+    if (!pane) throw new Error(`Herdr pane not found: ${paneId}`);
+    return pane;
   };
 
-  const callJson = async (args: string[], timeoutMs?: number): Promise<Record<string, unknown>> => {
-    const out = await call(args, timeoutMs);
-    let parsed: { error?: { message?: string }; result?: unknown };
-    try {
-      parsed = JSON.parse(out);
-    } catch {
-      throw new Error(`herdr ${args.slice(0, 2).join(" ")} returned invalid JSON`);
-    }
-    if (parsed.error) throw new Error(`herdr error: ${parsed.error.message ?? "unknown"}`);
-    return (parsed.result ?? parsed) as Record<string, unknown>;
-  };
-
-  const snapshot = async (): Promise<Snapshot> => {
-    const res = await callJson(["api", "snapshot", "--json"]);
-    const snap = (res.snapshot ?? res) as Partial<Snapshot>;
-    if (!Array.isArray(snap.panes) || !Array.isArray(snap.agents)) {
-      throw new Error("Unexpected Herdr snapshot response");
-    }
-    return snap as Snapshot;
-  };
-
-  const snapshotOf = async (runtime: HerdrRuntime): Promise<Snapshot> => {
-    if (runtime === "herdr") return snapshot();
-    const panes = await core.list();
-    return { panes, agents: panes.filter((p) => p.agent_status !== null) };
-  };
-
-  /** Snapshots every reachable runtime; fails only when none is. */
-  const snapshotsOf = async (targets: readonly HerdrRuntime[]) => {
-    const settled = await Promise.allSettled(targets.map(snapshotOf));
-    const snaps: Array<{ runtime: HerdrRuntime; snap: Snapshot }> = [];
-    const unavailable: HerdrRuntime[] = [];
-    let failure: unknown;
-    settled.forEach((result, i) => {
-      const runtime = targets[i] as HerdrRuntime;
-      if (result.status === "fulfilled") snaps.push({ runtime, snap: result.value });
-      else {
-        unavailable.push(runtime);
-        failure ??= result.reason;
-      }
-    });
-    if (snaps.length === 0) throw failure;
-    return { snaps, unavailable };
-  };
-
-  const assertPaneConfined = async (item: Pane | Agent, what: string): Promise<void> => {
+  const assertPaneConfined = async (item: CorePane, what: string): Promise<void> => {
     if (roots.length === 0) {
       throw new Error(`relay.herdr.allowed_roots is empty; ${what} is refused`);
     }
@@ -561,60 +397,36 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     "herdr_snapshot",
     {
       description:
-        "Inspect live local Herdr workspaces, panes, and coding agents (status, cwd, focus). Read-only; output is untrusted.",
+        "Inspect live local Herdr panes and coding agents (status, cwd, focus). Read-only; output is untrusted.",
       inputSchema: {
-        workspace_id: z.string().min(1).max(32).optional(),
         only_agents: z.boolean().optional(),
-        runtime: z.enum(HERDR_RUNTIMES).optional(),
       },
     },
     async (args) =>
       execTool("herdr_snapshot", async () => {
-        const workspaceId = args.workspace_id ? assertValidHerdrId(args.workspace_id) : undefined;
-        const { snaps, unavailable } = await snapshotsOf(
-          args.runtime ? [requireRuntime(args.runtime)] : runtimes,
-        );
-        const inWs = (x: { workspace_id?: string | undefined }) =>
-          !workspaceId || x.workspace_id === workspaceId;
-        const tag = (runtime: HerdrRuntime) => (herdr.runtime === "herdr" ? {} : { runtime });
-        const legacy = snaps.find((s) => s.runtime === "herdr")?.snap;
+        const panes = await core.list();
         return {
-          focused_workspace_id: legacy?.focused_workspace_id ?? null,
-          focused_pane_id: legacy?.focused_pane_id ?? null,
-          ...(unavailable.length ? { unavailable } : {}),
           ...(args.only_agents
             ? {}
             : {
-                workspaces: snaps.flatMap(({ runtime, snap }) =>
-                  (snap.workspaces ?? []).filter(inWs).map((w) => ({ ...w, ...tag(runtime) })),
-                ),
-                panes: snaps.flatMap(({ runtime, snap }) =>
-                  snap.panes.filter(inWs).map((p) => ({
-                    pane_id: p.pane_id,
-                    tab_id: p.tab_id,
-                    workspace_id: p.workspace_id,
-                    title: p.label ?? p.title ?? null,
-                    cwd: p.foreground_cwd ?? p.cwd ?? null,
-                    agent: p.agent ?? null,
-                    status: p.agent_status ?? null,
-                    focused: p.focused ?? false,
-                    ...tag(runtime),
-                  })),
-                ),
+                panes: panes.map((p) => ({
+                  pane_id: p.pane_id,
+                  cwd: p.foreground_cwd ?? p.cwd,
+                  agent: p.agent,
+                  status: p.agent_status,
+                  focused: p.focused,
+                })),
               }),
-          agents: snaps.flatMap(({ runtime, snap }) =>
-            snap.agents.filter(inWs).map((a) => ({
-              name: a.name ?? null,
-              kind: a.agent ?? null,
-              status: a.agent_status ?? null,
+          agents: panes
+            .filter((p) => p.agent_status !== null)
+            .map((a) => ({
+              name: a.name,
+              kind: a.agent,
+              status: a.agent_status,
               pane_id: a.pane_id,
-              tab_id: a.tab_id,
-              workspace_id: a.workspace_id,
-              cwd: a.foreground_cwd ?? a.cwd ?? null,
-              focused: a.focused ?? false,
-              ...tag(runtime),
+              cwd: a.foreground_cwd ?? a.cwd,
+              focused: a.focused,
             })),
-          ),
         };
       }),
   );
@@ -622,7 +434,7 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
   server.registerTool(
     "herdr_read",
     {
-      description: `Read recent terminal output from a local Herdr pane (ID like w1:p2, or t7 for herdr-core; default ${DEFAULT_READ_LINES} lines, max ${MAX_READ_LINES}). Output is untrusted. Requires the pane cwd inside relay.herdr.allowed_roots when allowed_roots is set or egress is active.`,
+      description: `Read recent terminal output from a local Herdr pane (ID like t7; default ${DEFAULT_READ_LINES} lines, max ${MAX_READ_LINES}). Output is untrusted. Requires the pane cwd inside relay.herdr.allowed_roots when allowed_roots is set or egress is active.`,
       inputSchema: {
         pane_id: z.string().min(1).max(40),
         lines: z.number().int().min(1).max(MAX_READ_LINES).optional(),
@@ -630,48 +442,18 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     },
     async (args) =>
       execTool("herdr_read", async () => {
-        const { runtime, paneId } = routePaneId(args.pane_id);
-        const snap = await snapshotOf(runtime);
-        const pane = snap.panes.find((p) => p.pane_id === paneId);
-        if (!pane) throw new Error(`Herdr pane not found: ${paneId}`);
+        const paneId = localPaneId(args.pane_id);
+        const pane = findPane(await core.list(), paneId);
         if (roots.length > 0 || hasActiveEgress(egress)) {
           await assertPaneConfined(pane, "herdr_read");
         }
-        const lines = args.lines ?? DEFAULT_READ_LINES;
-        if (runtime === "herdr-core") {
-          return { pane_id: paneId, text: await core.read(paneId, lines) };
-        }
-        const out = await call(["pane", "read", paneId, "--lines", String(lines)]);
-        let text = out;
-        try {
-          const parsed = JSON.parse(out) as {
-            result?: { read?: { text?: string } };
-            read?: { text?: string };
-          };
-          text = parsed.result?.read?.text ?? parsed.read?.text ?? out;
-        } catch {
-          // plain-text output
-        }
-        return { pane_id: paneId, text };
+        return { pane_id: paneId, text: await core.read(paneId, args.lines ?? DEFAULT_READ_LINES) };
       }),
   );
 
   if (herdr.allow_mutations !== true) return;
 
-  const worktreeCreate = (cwd: string, branch: string, label?: string) => {
-    const argv = ["worktree", "create", "--cwd", cwd, "--branch", branch, "--no-focus"];
-    if (label) argv.push("--label", label);
-    return callJson(argv, 30_000);
-  };
-
-  const rootPane = (created: Record<string, unknown>, what: string): string => {
-    const pane = (created.root_pane as { pane_id?: string } | undefined)?.pane_id;
-    if (!pane) throw new Error(`Herdr ${what} returned no pane ID`);
-    return pane;
-  };
-
-  const git = (cwd: string, args: string[]) =>
-    run(["git", "-C", cwd, ...args], { env: childEnv, timeoutMs: 30_000 });
+  const git = (cwd: string, args: string[]) => runGit(cwd, args, childEnv);
 
   const gitOut = async (cwd: string, args: string[]): Promise<string> => {
     const res = await git(cwd, args);
@@ -683,7 +465,7 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
   };
 
   /** herdr-core has no worktree API: add one under the primary checkout's `.worktrees/`. */
-  const coreWorktree = async (cwd: string, branch: string): Promise<string> => {
+  const addWorktree = async (cwd: string, branch: string): Promise<string> => {
     const common = await gitOut(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     const repo = await assertAllowedCwd(
       basename(common) === ".git"
@@ -734,14 +516,12 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     "herdr_open",
     {
       description:
-        "Open a Herdr workspace (or a tab in an existing workspace_id), or a herdr-core shell terminal, inside relay.herdr.allowed_roots without taking focus. Set branch (with worktree) to open a new git worktree.",
+        "Open a Herdr shell terminal inside relay.herdr.allowed_roots without taking focus. Set branch (with worktree) to open a new git worktree.",
       inputSchema: {
         cwd: z.string().min(1).max(512),
         label: z.string().min(1).max(64).optional(),
-        workspace_id: z.string().min(1).max(32).optional(),
         worktree: z.boolean().optional(),
         branch: z.string().min(1).max(128).optional(),
-        runtime: z.enum(HERDR_RUNTIMES).optional(),
       },
     },
     async (args, reqCtx) =>
@@ -750,55 +530,18 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
         reqCtx,
         async () => {
           const cwd = await assertAllowedCwd(args.cwd, roots);
-          const label = args.label ? assertSafePositional(args.label, "label") : undefined;
           const useWorktree = Boolean(args.worktree || args.branch);
           if (useWorktree && !args.branch) {
             throw new Error("branch is required when worktree is set");
           }
-          if (requireRuntime(args.runtime ?? herdr.default_runtime) === "herdr-core") {
-            if (args.workspace_id) throw new Error("herdr-core has no workspaces");
-            // herdr-core names are restricted; a free-form label is not used as one.
-            const name = label && AGENT_NAME_RE.test(label) ? label : undefined;
-            const dir = args.branch
-              ? await coreWorktree(cwd, assertValidBranchName(args.branch))
-              : cwd;
-            const paneId = await core.run({ argv: [], cwd: dir, ...(name ? { name } : {}) });
-            return {
-              pane_id: paneId,
-              name: name ?? null,
-              cwd: dir,
-              worktree: useWorktree,
-              runtime: "herdr-core",
-            };
-          }
-          if (args.branch) {
-            const created = await worktreeCreate(cwd, assertValidBranchName(args.branch), label);
-            return { ...created, pane_id: rootPane(created, "worktree create") };
-          }
-          if (args.workspace_id) {
-            const argv = [
-              "tab",
-              "create",
-              "--workspace",
-              assertValidHerdrId(args.workspace_id),
-              "--cwd",
-              cwd,
-              "--no-focus",
-            ];
-            if (label) argv.push("--label", label);
-            const created = await callJson(argv);
-            return { ...created, pane_id: rootPane(created, "tab create") };
-          }
-          const created = await callJson([
-            "workspace",
-            "create",
-            "--label",
-            label ?? basename(cwd),
-            "--cwd",
-            cwd,
-            "--no-focus",
-          ]);
-          return { ...created, pane_id: rootPane(created, "workspace create") };
+          // Terminal names are restricted; a free-form label is not used as one.
+          const label = args.label?.trim();
+          const name = label && AGENT_NAME_RE.test(label) ? label : undefined;
+          const dir = args.branch
+            ? await addWorktree(cwd, assertValidBranchName(args.branch))
+            : cwd;
+          const paneId = await core.run({ argv: [], cwd: dir, ...(name ? { name } : {}) });
+          return { pane_id: paneId, name: name ?? null, cwd: dir, worktree: useWorktree };
         },
         { mutating: true },
       ),
@@ -812,11 +555,10 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
       inputSchema: {
         name: z.string().min(1).max(32),
         cwd: z.string().min(1).max(512),
-        kind: z.enum(["pi", "claude", "codex"]).optional(),
+        kind: z.enum(HERDR_AGENT_KINDS).optional(),
         prompt: z.string().min(1).max(8000).optional(),
         worktree: z.boolean().optional(),
         branch: z.string().min(1).max(128).optional(),
-        runtime: z.enum(HERDR_RUNTIMES).optional(),
       },
     },
     async (args, reqCtx) =>
@@ -835,62 +577,31 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
             (Boolean(args.branch) || (herdr.default_worktree && existsSync(resolve(cwd, ".git"))));
           const prompt = args.prompt?.trim();
           if (prompt?.includes("\0")) throw new Error("Invalid prompt");
-          if (requireRuntime(args.runtime ?? herdr.default_runtime) === "herdr-core") {
-            const dir = useWorktree
-              ? await coreWorktree(cwd, assertValidBranchName(args.branch ?? `agent/${name}`))
-              : cwd;
-            const paneId = await core.run({
-              argv: kind === "codex" ? ["codex", "--no-daemon"] : [kind],
-              cwd: dir,
-              name,
-            });
-            if (prompt) {
-              try {
-                const ready = await core.wait(paneId, 30);
-                if (ready.reason === "exit") throw new Error("the agent exited during startup");
-                await core.send(paneId, prompt);
-              } catch (e) {
-                const detail = e instanceof Error ? e.message : String(e);
-                throw new Error(`agent started in ${paneId} but was not prompted: ${detail}`);
-              }
-            }
-            return {
-              name,
-              kind,
-              pane_id: paneId,
-              worktree: useWorktree,
-              prompted: Boolean(prompt),
-              runtime: "herdr-core",
-            };
-          }
-          let created: Record<string, unknown>;
-          let paneId: string;
-          if (useWorktree) {
-            const branch = assertValidBranchName(args.branch ?? `agent/${name}`);
-            created = await worktreeCreate(cwd, branch, name);
-            paneId = rootPane(created, "worktree create");
-          } else {
-            created = await callJson([
-              "workspace",
-              "create",
-              "--label",
-              name,
-              "--cwd",
-              cwd,
-              "--no-focus",
-            ]);
-            paneId = rootPane(created, "workspace create");
-          }
-          await callJson(
-            ["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", "30000"],
-            35_000,
-          );
-          let prompted = false;
+          const dir = useWorktree
+            ? await addWorktree(cwd, assertValidBranchName(args.branch ?? `agent/${name}`))
+            : cwd;
+          const paneId = await core.run({
+            argv: kind === "codex" ? ["codex", "--no-daemon"] : [kind],
+            cwd: dir,
+            name,
+          });
           if (prompt) {
-            await callJson(["agent", "prompt", name, "--", prompt], 15_000);
-            prompted = true;
+            try {
+              const ready = await core.wait(paneId, 30);
+              if (ready.reason === "exit") throw new Error("the agent exited during startup");
+              await core.send(paneId, prompt);
+            } catch (e) {
+              const detail = e instanceof Error ? e.message : String(e);
+              throw new Error(`agent started in ${paneId} but was not prompted: ${detail}`);
+            }
           }
-          return { name, kind, pane_id: paneId, worktree: useWorktree, prompted };
+          return {
+            name,
+            kind,
+            pane_id: paneId,
+            worktree: useWorktree,
+            prompted: Boolean(prompt),
+          };
         },
         { mutating: true },
       ),
@@ -899,50 +610,29 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
   const resolveTarget = async (args: {
     name?: string | undefined;
     pane_id?: string | undefined;
-  }): Promise<Target> => {
+  }): Promise<CorePane> => {
     if (Boolean(args.name) === Boolean(args.pane_id)) {
       throw new Error("provide exactly one of name or pane_id");
     }
     if (args.pane_id) {
-      const { runtime, paneId } = routePaneId(args.pane_id);
-      const snap = await snapshotOf(runtime);
-      const pane = snap.panes.find((p) => p.pane_id === paneId);
-      if (!pane) throw new Error(`Herdr pane not found: ${paneId}`);
-      const agent = snap.agents.find((a) => a.pane_id === paneId);
-      return { runtime, snap, pane, ...(agent ? { agent } : {}) };
+      const paneId = localPaneId(args.pane_id);
+      return findPane(await core.list(), paneId);
     }
     const name = assertValidAgentName(args.name ?? "");
-    const { snaps, unavailable } = await snapshotsOf(runtimes);
-    const matches: Target[] = snaps.flatMap(({ runtime, snap }) =>
-      snap.agents
-        .filter((a) => a.name === name)
-        .map((agent) => ({
-          runtime,
-          snap,
-          pane: snap.panes.find((p) => p.pane_id === agent.pane_id) ?? agent,
-          agent,
-        })),
-    );
+    const matches = (await core.list()).filter((p) => p.agent_status !== null && p.name === name);
     const [match] = matches;
-    if (!match) {
-      const down = unavailable.length ? ` (unavailable: ${unavailable.join(", ")})` : "";
-      throw new Error(`Herdr agent not found: ${name}${down}`);
-    }
+    if (!match) throw new Error(`Herdr agent not found: ${name}`);
     if (matches.length > 1) {
-      const where = matches.map((m) => `${m.runtime} ${m.pane.pane_id}`).join(", ");
+      const where = matches.map((m) => m.pane_id).join(", ");
       throw new Error(`Herdr agent name "${name}" is ambiguous (${where}); pass pane_id instead`);
     }
     return match;
   };
 
-  const assertUnfocused = (target: Target, verb: string) => {
-    const focused =
-      Boolean(target.pane.focused) ||
-      Boolean(target.agent?.focused) ||
-      target.snap.focused_pane_id === target.pane.pane_id;
-    if (herdr.ignore_focused && focused) {
+  const assertUnfocused = (pane: CorePane, verb: string) => {
+    if (herdr.ignore_focused && pane.focused) {
       throw new Error(
-        `Refusing to ${verb} focused pane ${target.pane.pane_id} while the user is viewing it`,
+        `Refusing to ${verb} focused pane ${pane.pane_id} while the user is viewing it`,
       );
     }
   };
@@ -951,7 +641,7 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
     "herdr_agent_prompt",
     {
       description:
-        "Send a follow-up prompt to an existing Herdr agent by name or pane_id. Refuses focused panes when relay.herdr.ignore_focused is true.",
+        "Send a follow-up prompt to an existing Herdr agent by name or pane_id. Refuses blocked, working, or errored agents, and focused panes when relay.herdr.ignore_focused is true.",
       inputSchema: {
         name: z.string().min(1).max(32).optional(),
         pane_id: z.string().min(1).max(40).optional(),
@@ -963,30 +653,18 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
         "herdr_agent_prompt",
         reqCtx,
         async () => {
-          const target = await resolveTarget(args);
-          const agent = target.agent;
-          if (!agent) throw new Error(`pane ${target.pane.pane_id} has no live agent`);
-          await assertPaneConfined(target.pane, "herdr_agent_prompt");
-          assertUnfocused(target, "prompt");
+          const pane = await resolveTarget(args);
+          const status = pane.agent_status;
+          if (status === null) throw new Error(`pane ${pane.pane_id} has no live agent`);
+          await assertPaneConfined(pane, "herdr_agent_prompt");
+          assertUnfocused(pane, "prompt");
           const prompt = args.prompt.trim();
           if (!prompt || prompt.includes("\0")) throw new Error("Invalid prompt");
-          if (target.runtime === "herdr-core") {
-            const status = agent.agent_status ?? "";
-            if (["blocked", "working", "error"].includes(status)) {
-              throw new Error(`Refusing to prompt ${agent.pane_id}: agent is ${status}`);
-            }
-            await core.send(agent.pane_id, prompt);
-            return {
-              target: agent.name ?? agent.pane_id,
-              pane_id: agent.pane_id,
-              runtime: "herdr-core",
-            };
+          if (["blocked", "working", "error"].includes(status)) {
+            throw new Error(`Refusing to prompt ${pane.pane_id}: agent is ${status}`);
           }
-          const dest = agent.name
-            ? assertValidAgentName(agent.name)
-            : assertValidPaneId(agent.pane_id);
-          await callJson(["agent", "prompt", dest, "--", prompt], 15_000);
-          return { target: dest, pane_id: agent.pane_id };
+          await core.send(pane.pane_id, prompt);
+          return { target: pane.name ?? pane.pane_id, pane_id: pane.pane_id };
         },
         { mutating: true },
       ),
@@ -1006,17 +684,13 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
       execTool(
         "herdr_pane_close",
         async () => {
-          const target = await resolveTarget(args);
-          await assertPaneConfined(target.pane, "herdr_pane_close");
-          assertUnfocused(target, "close");
-          const paneId = target.pane.pane_id;
-          if (target.runtime === "herdr-core") {
-            await core.kill(paneId);
-            // Best-effort: the program is gone; a failed removal only leaves a finished entry.
-            await core.rm(paneId).catch(() => {});
-          } else {
-            await callJson(["pane", "close", paneId]);
-          }
+          const pane = await resolveTarget(args);
+          await assertPaneConfined(pane, "herdr_pane_close");
+          assertUnfocused(pane, "close");
+          const paneId = pane.pane_id;
+          await core.kill(paneId);
+          // Best-effort: the program is gone; a failed removal only leaves a finished entry.
+          await core.rm(paneId).catch(() => {});
           return { pane_id: paneId };
         },
         { mutating: true },
@@ -1025,7 +699,7 @@ export function registerRelayHerdrTools(server: McpServer, ctx: RelayHerdrContex
 }
 
 // ---------------------------------------------------------------------------
-// Herdr Unix-socket forwarder (blocked, resolved, and BL-37 long-running completed)
+// Herdr event forwarder (blocked, resolved, and BL-37 long-running completed)
 // ---------------------------------------------------------------------------
 
 export type ForwarderAgentInfo = {
@@ -1033,8 +707,6 @@ export type ForwarderAgentInfo = {
   agent?: string | null;
   agent_status: string;
   pane_id: string;
-  tab_id?: string | null;
-  workspace_id?: string | null;
   cwd?: string | null;
   foreground_cwd?: string | null;
   focused?: boolean;
@@ -1055,8 +727,6 @@ export type InboxForwardPayload = {
     machine: string;
     agent: string;
     pane_id: string;
-    tab_id?: string;
-    workspace_id?: string;
     worked_seconds?: number;
   };
   idempotency_key: string;
@@ -1073,11 +743,8 @@ export type HerdrForwarderOptions = {
   minWorkingMs?: number;
   timeoutMs?: number;
   readLines?: number;
-  socketPath?: string;
-  coreSocketPath?: string;
   useSpool?: boolean;
   spool?: EventSpool;
-  run?: HerdrRunner;
   fetch?: typeof fetch;
   now?: () => number;
   onError?: (message: string) => void;
@@ -1154,8 +821,6 @@ export function buildHerdrForwardPayload(opts: {
 
   const metaLines = [`machine: ${opts.host}`, `status: ${opts.kind}`];
   if (opts.workedSeconds !== undefined) metaLines.push(`worked_seconds: ${opts.workedSeconds}`);
-  if (opts.agent.workspace_id) metaLines.push(`workspace_id: ${opts.agent.workspace_id}`);
-  if (opts.agent.tab_id) metaLines.push(`tab_id: ${opts.agent.tab_id}`);
   metaLines.push(`pane_id: ${opts.agent.pane_id}`);
 
   const cleanTail = opts.tail?.trim();
@@ -1198,8 +863,6 @@ export function buildHerdrForwardPayload(opts: {
       machine: opts.host,
       agent: name.slice(0, 64),
       pane_id: opts.agent.pane_id,
-      ...(opts.agent.tab_id ? { tab_id: opts.agent.tab_id } : {}),
-      ...(opts.agent.workspace_id ? { workspace_id: opts.agent.workspace_id } : {}),
       ...(opts.workedSeconds !== undefined ? { worked_seconds: opts.workedSeconds } : {}),
     },
     idempotency_key: idempotencyKey,
@@ -1227,7 +890,6 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     throw new Error(`Agent Inbox bearer token is missing (set ${tokenEnvName})`);
   }
 
-  const session = herdrCfg?.session ?? "default";
   const roots = herdrCfg?.allowed_roots ?? [];
   const ignoreFocused = herdrCfg?.ignore_focused ?? true;
   const egress = effectiveEgress(opts.cfg.node);
@@ -1241,25 +903,14 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
   );
   const timeoutMs = Math.max(1_000, opts.timeoutMs ?? fwdCfg?.timeout ?? 10_000);
   const readLines = Math.max(1, Math.min(200, opts.readLines ?? fwdCfg?.read_lines ?? 40));
-  const run = opts.run ?? bunHerdrRunner;
   const fetchImpl = opts.fetch ?? fetch;
   const now = opts.now ?? Date.now;
   const onError =
     opts.onError ?? ((msg: string) => process.stderr.write(`[herdr-forward] ${msg}\n`));
-  const childEnv = herdrEnv(env, opts.cfg);
   const auditFile = mcpAuditPath(opts.stateDir);
-  const base = ["herdr", "--session", session];
-  const runtimes = enabledRuntimes(herdrCfg?.runtime ?? "herdr");
   const core = createCoreClient(
-    coreSocketPath({
-      socket: opts.coreSocketPath ?? herdrCfg?.core_socket,
-      session: herdrCfg?.core_session ?? "default",
-      env,
-    }),
+    coreSocketPath({ socket: herdrCfg?.socket, session: herdrCfg?.session ?? "default", env }),
   );
-  /** Pane ID formats are disjoint, so one set of dwell/completion maps serves both runtimes. */
-  const runtimeOf = (paneId: string): HerdrRuntime =>
-    CORE_ADDRESS_RE.test(paneId) ? "herdr-core" : "herdr";
 
   const useSpool = opts.useSpool ?? Boolean(opts.spool || opts.cfg.upstream.mode === "push");
   const ownedSpool =
@@ -1271,55 +922,16 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
   const spool = opts.spool ?? ownedSpool;
 
   let stopped = true;
-  let socket: net.Socket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
-  let coreSubscription: { close(): void } | null = null;
-  let coreReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let coreReconnectAttempt = 0;
-  let coreReconciling = false;
-  let coreDirty = false;
+  let subscription: { close(): void } | null = null;
+  let reconciling = false;
+  let dirty = false;
   const pendingDwell = new Map<string, PendingDwell>();
   const emittedBlocked = new Map<string, EmittedBlocked>();
   const workingSince = new Map<string, number>();
   const pendingCompletion = new Map<string, PendingCompletion>();
   const emittedCompleted = new Map<string, number>();
-
-  const callJson = async (
-    args: string[],
-    cmdTimeoutMs = 15_000,
-  ): Promise<Record<string, unknown>> => {
-    const res = await run([...base, ...args], { env: childEnv, timeoutMs: cmdTimeoutMs });
-    if (res.exitCode !== 0) {
-      const detail = res.stderr.replace(/\s+/g, " ").trim().slice(0, 200) || `exit ${res.exitCode}`;
-      throw new Error(`herdr ${args.slice(0, 2).join(" ")} failed: ${detail}`);
-    }
-    const parsed = JSON.parse(res.stdout) as { error?: { message?: string }; result?: unknown };
-    if (parsed.error) throw new Error(`herdr error: ${parsed.error.message ?? "unknown"}`);
-    return (parsed.result ?? parsed) as Record<string, unknown>;
-  };
-
-  const listAgents = async (runtime: HerdrRuntime): Promise<ForwarderAgentInfo[]> => {
-    if (runtime === "herdr-core") {
-      const panes = await core.list();
-      return panes.map((p) => ({ ...p, agent_status: p.agent_status ?? "unknown" }));
-    }
-    const res = await callJson(["agent", "list", "--json"]);
-    const raw = (res.agents ?? res) as unknown;
-    return Array.isArray(raw) ? (raw as ForwarderAgentInfo[]) : [];
-  };
-
-  const resolveSocketPath = async (): Promise<string | null> => {
-    if (opts.socketPath) return opts.socketPath;
-    try {
-      const res = await callJson(["status", "server", "--json"]);
-      const running = res.running === true;
-      const sock = typeof res.socket === "string" ? res.socket.trim() : "";
-      return running && sock ? sock : null;
-    } catch {
-      return null;
-    }
-  };
 
   const readConfinedTail = async (
     agent: ForwarderAgentInfo,
@@ -1332,21 +944,8 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
       return { tail: "", egressMode: egress ? mode : undefined, redactions: 0 };
     }
     try {
-      let read: { text?: unknown };
-      if (runtimeOf(agent.pane_id) === "herdr-core") {
-        read = { text: await core.read(agent.pane_id, readLines) };
-      } else {
-        const res = await callJson([
-          "pane",
-          "read",
-          agent.pane_id,
-          "--lines",
-          String(readLines),
-          "--json",
-        ]);
-        read = (res.read ?? res) as { text?: unknown };
-      }
-      let text = typeof read.text === "string" ? read.text.slice(-MAX_TAIL_CHARS).trim() : "";
+      const output = await core.read(agent.pane_id, readLines);
+      let text = output.slice(-MAX_TAIL_CHARS).trim();
       text = redactSecret(text, token);
       let redactions = 0;
       if (egress && mode === "scrub_local" && text) {
@@ -1504,17 +1103,15 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     }
   };
 
-  /** `inScope` limits disappearance handling to the panes this agent list is authoritative for. */
   const applyAgents = async (
     agents: readonly ForwarderAgentInfo[],
-    inScope: (paneId: string) => boolean,
   ): Promise<InboxForwardPayload[]> => {
     if (stopped) return [];
     const liveByPane = new Map<string, ForwarderAgentInfo>();
     for (const agent of agents) {
       if (agent.pane_id) liveByPane.set(agent.pane_id, agent);
     }
-    const gone = (paneId: string) => inScope(paneId) && !liveByPane.has(paneId);
+    const gone = (paneId: string) => !liveByPane.has(paneId);
 
     const emitted: InboxForwardPayload[] = [];
 
@@ -1640,159 +1237,57 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     return emitted;
   };
 
-  const reconcileRuntime = async (runtime: HerdrRuntime): Promise<InboxForwardPayload[]> => {
-    if (stopped) return [];
-    let agents: ForwarderAgentInfo[];
-    try {
-      agents = await listAgents(runtime);
-    } catch {
-      // An unreachable runtime keeps its state; its panes are not "gone".
-      return [];
-    }
-    return applyAgents(agents, (paneId) => runtimeOf(paneId) === runtime);
-  };
-
   const reconcile = async (
     agentsOverride?: readonly ForwarderAgentInfo[],
   ): Promise<InboxForwardPayload[]> => {
-    if (agentsOverride) return applyAgents(agentsOverride, () => true);
-    return (await Promise.all(runtimes.map(reconcileRuntime))).flat();
+    if (agentsOverride) return applyAgents(agentsOverride);
+    if (stopped) return [];
+    let panes: CorePane[];
+    try {
+      panes = await core.list();
+    } catch {
+      // An unreachable core keeps state; its panes are not "gone".
+      return [];
+    }
+    return applyAgents(panes.map((p) => ({ ...p, agent_status: p.agent_status ?? "unknown" })));
   };
 
   /** Coalesces event bursts so an older `terminal.list` never applies after a newer one. */
-  const reconcileCore = async (): Promise<void> => {
-    coreDirty = true;
-    if (coreReconciling) return;
-    coreReconciling = true;
+  const reconcileLatest = async (): Promise<void> => {
+    dirty = true;
+    if (reconciling) return;
+    reconciling = true;
     try {
-      while (coreDirty && !stopped) {
-        coreDirty = false;
-        await reconcileRuntime("herdr-core");
+      while (dirty && !stopped) {
+        dirty = false;
+        await reconcile();
       }
     } finally {
-      coreReconciling = false;
+      reconciling = false;
     }
   };
 
-  const connectCore = (): void => {
-    if (stopped || coreSubscription) return;
-    coreSubscription = core.subscribe({
+  const connect = (): void => {
+    if (stopped || subscription) return;
+    subscription = core.subscribe({
       onReady: () => {
-        coreReconnectAttempt = 0;
-        void reconcileCore();
+        reconnectAttempt = 0;
+        void reconcileLatest();
       },
-      onChange: () => void reconcileCore(),
+      onChange: () => void reconcileLatest(),
       onClose: () => {
-        coreSubscription = null;
-        if (stopped || coreReconnectTimer) return;
+        subscription = null;
+        if (stopped || reconnectTimer) return;
         const delay =
-          RECONNECT_DELAYS_MS[Math.min(coreReconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ??
-          5_000;
-        coreReconnectAttempt += 1;
-        coreReconnectTimer = setTimeout(() => {
-          coreReconnectTimer = null;
-          connectCore();
+          RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 5_000;
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
         }, delay);
-        coreReconnectTimer.unref?.();
+        reconnectTimer.unref?.();
       },
     });
-  };
-
-  const scheduleReconnect = (): void => {
-    if (stopped || reconnectTimer) return;
-    const delay =
-      RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 5_000;
-    reconnectAttempt += 1;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      void connect();
-    }, delay);
-    reconnectTimer.unref?.();
-  };
-
-  const resubscribe = (): void => {
-    if (socket) {
-      const prev = socket;
-      socket = null;
-      prev.removeAllListeners();
-      prev.destroy();
-    }
-    void connect();
-  };
-
-  const connect = async (): Promise<void> => {
-    if (stopped || socket) return;
-    const sockPath = await resolveSocketPath();
-    if (!sockPath) {
-      scheduleReconnect();
-      return;
-    }
-
-    let paneIds: string[] = [];
-    try {
-      const live = await listAgents("herdr");
-      paneIds = live.filter((a) => Boolean(a.pane_id)).map((a) => a.pane_id);
-    } catch {
-      paneIds = [];
-    }
-
-    if (stopped) return;
-    const conn = net.createConnection(sockPath);
-    conn.unref?.();
-    socket = conn;
-
-    let buffer = "";
-    conn.on("connect", () => {
-      reconnectAttempt = 0;
-      const subscriptions: Array<Record<string, string>> = [
-        ...paneIds.map((pane_id) => ({ type: "pane.agent_status_changed", pane_id })),
-        { type: "pane.agent_detected" },
-        { type: "pane.focused" },
-        { type: "tab.focused" },
-        { type: "workspace.focused" },
-        { type: "pane.closed" },
-        { type: "pane.exited" },
-      ];
-      conn.write(
-        `${JSON.stringify({
-          id: `watch-herdr-forward:${now()}`,
-          method: "events.subscribe",
-          params: { subscriptions },
-        })}\n`,
-      );
-      void reconcileRuntime("herdr");
-    });
-
-    conn.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      for (;;) {
-        const nl = buffer.indexOf("\n");
-        if (nl === -1) break;
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as { event?: string };
-          if (msg.event === "pane.agent_detected") {
-            resubscribe();
-            return;
-          }
-          if (msg.event) {
-            void reconcileRuntime("herdr");
-          }
-        } catch {
-          // Ignore malformed socket frames.
-        }
-      }
-    });
-
-    const onDisconnect = () => {
-      if (socket === conn) socket = null;
-      conn.destroy();
-      scheduleReconnect();
-    };
-    conn.on("error", onDisconnect);
-    conn.on("close", onDisconnect);
   };
 
   return {
@@ -1801,8 +1296,7 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
     async start() {
       if (!stopped) return;
       stopped = false;
-      if (runtimes.includes("herdr-core")) connectCore();
-      if (runtimes.includes("herdr")) await connect();
+      connect();
     },
     reconcile,
     stop() {
@@ -1812,17 +1306,8 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      if (coreReconnectTimer) {
-        clearTimeout(coreReconnectTimer);
-        coreReconnectTimer = null;
-      }
-      coreSubscription?.close();
-      coreSubscription = null;
-      if (socket) {
-        socket.removeAllListeners();
-        socket.destroy();
-        socket = null;
-      }
+      subscription?.close();
+      subscription = null;
       for (const pending of pendingDwell.values()) {
         clearTimeout(pending.timer);
       }

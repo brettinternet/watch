@@ -11,6 +11,7 @@ export type MockTerminal = {
   status?: { state: string; app?: string } | null;
   status_ms?: number | null;
   foreground?: { cwd: string } | null;
+  text?: string;
 };
 
 export type MockRequest = { method: string; params: Record<string, unknown> };
@@ -31,7 +32,13 @@ export async function mockHerdrCore(socketPath: string, terminals: MockTerminal[
       case "terminal.get":
         return state.terminals.find((t) => t.address === params.terminal);
       case "terminal.read":
-        return { text: `output of ${String(params.terminal)}\n`, complete: true, how: "history" };
+        return {
+          text:
+            state.terminals.find((t) => t.address === params.terminal)?.text ??
+            `output of ${String(params.terminal)}\n`,
+          complete: true,
+          how: "history",
+        };
       case "terminal.run": {
         const address = `t${state.terminals.length + 10}`;
         const terminal = {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
+import { mockHerdrCore } from "../host-tools/herdr-core-mock";
 import { startHostRelayHttpServer } from "../relay-server";
 import { type McpAuditEntry, mcpAuditPath } from "./audit";
 import { isAllowedMcpHttpBind, isLoopbackBind, isTailscaleBind, parseConfig } from "./config";
@@ -339,10 +340,20 @@ test("fail-closed auth, Origin, and Host validation on Streamable HTTP endpoint"
 });
 
 test("per-client tool allowlists isolate agent, pi, and claude over MCP 2026-07-28 and legacy 2025, with mandatory egress scrubbing and mode-0600 audit", async () => {
+  const sockDir = mkdtempSync(join(tmpdir(), "hc-"));
+  const sock = join(sockDir, "core.sock");
+  const core = await mockHerdrCore(sock, [
+    {
+      address: "t1",
+      name: "Patient Jane SSN 123-45-6789 email jane.doe@clinic.example phone (555) 234-5678 MRN-987654 secret xoxc-top-secret-slack-value token pi-secret-token-bbbb",
+      argv: ["pi"],
+      status: { state: "idle" },
+    },
+  ]);
   const dir = seedPrimary({
     node: { egress_mode: "standard" },
     host_tools: {
-      herdr: { enabled: true },
+      herdr: { enabled: true, socket: sock },
       tell: { enabled: true },
     },
     mcp_http: {
@@ -382,30 +393,6 @@ test("per-client tool allowlists isolate agent, pi, and claude over MCP 2026-07-
     noSlack: true,
     noTriage: true,
     env,
-    runHerdr: async (argv) => {
-      if (argv.includes("snapshot")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: {
-              snapshot: {
-                workspaces: [
-                  {
-                    workspace_id: "w1",
-                    label:
-                      "Patient Jane SSN 123-45-6789 email jane.doe@clinic.example phone (555) 234-5678 MRN-987654 secret xoxc-top-secret-slack-value token pi-secret-token-bbbb",
-                  },
-                ],
-                panes: [],
-                agents: [],
-              },
-            },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 0, stdout: "pane output ok", stderr: "" };
-    },
     hostRunner: {
       exec: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" }),
     },
@@ -536,5 +523,7 @@ test("per-client tool allowlists isolate agent, pi, and claude over MCP 2026-07-
     ).toBe(true);
   } finally {
     await srv.close();
+    core.close();
+    rmSync(sockDir, { recursive: true, force: true });
   }
 });
