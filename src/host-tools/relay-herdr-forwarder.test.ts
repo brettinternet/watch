@@ -604,4 +604,82 @@ describe("createHerdrForwarder", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("defers blocked child alerts to live supervisor parent and escalates only parent or orphaned child", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "watch-herdr-parent-"));
+    const allowedDir = join(dir, "repo");
+    mkdirSync(allowedDir, { recursive: true });
+    const cfg = Config.parse({
+      schema_version: 2,
+      node: { id: "work-mac" },
+      host_tools: {
+        herdr: {
+          enabled: true,
+          allowed_roots: [allowedDir],
+          forward: { enabled: true, inbox_url: "https://inbox.example.com", dwell: "0s" },
+        },
+      },
+    });
+    const posted: InboxForwardPayload[] = [];
+    const fwd = createHerdrForwarder({
+      cfg,
+      stateDir: join(dir, ".state"),
+      env: { AGENT_INBOX_TOKEN: "tok-secret" },
+      dwellMs: 0,
+      useSpool: false,
+      fetch: (async (_url, init) => {
+        posted.push(JSON.parse(String(init?.body)) as InboxForwardPayload);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    try {
+      await fwd.start();
+      const child = {
+        name: "child-worker",
+        pane_id: "t4k",
+        parent: "t21",
+        agent_status: "blocked",
+        status_kind: "permission" as const,
+        status_ms: 5000,
+        turn: 2,
+        cwd: allowedDir,
+        state_change_seq: 5000,
+      };
+      // Parent t21 is alive (done / waiting on herdr_watch): child t4k must NOT forward.
+      await fwd.reconcile([
+        {
+          name: "supervisor",
+          pane_id: "t21",
+          agent_status: "done",
+          cwd: allowedDir,
+          state_change_seq: 1,
+        },
+        child,
+      ]);
+      expect(posted).toHaveLength(0);
+
+      // Parent t21 blocks (asking the operator): ONLY parent t21 forwards.
+      await fwd.reconcile([
+        {
+          name: "supervisor",
+          pane_id: "t21",
+          agent_status: "blocked",
+          status_kind: "question",
+          status_ms: 6000,
+          turn: 3,
+          cwd: allowedDir,
+          state_change_seq: 6000,
+        },
+        child,
+      ]);
+      expect(posted.map((p) => p.herdr.pane_id)).toEqual(["t21"]);
+
+      // Parent t21 exits: orphaned child t4k now forwards with full CAS metadata.
+      await fwd.reconcile([child]);
+      expect(posted.some((p) => p.kind === "blocked" && p.herdr.pane_id === "t4k")).toBe(true);
+    } finally {
+      fwd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

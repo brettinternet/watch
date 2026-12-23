@@ -911,6 +911,18 @@ type EmittedBlocked = {
   seq: number;
 };
 
+const LIVE_SUPERVISOR_STATES = new Set(["working", "idle", "done", "blocked"]);
+
+function hasLiveSupervisorParent(
+  agent: ForwarderAgentInfo,
+  liveByPane: ReadonlyMap<string, ForwarderAgentInfo>,
+): boolean {
+  const parentAddr = agent.parent?.trim();
+  if (!parentAddr) return false;
+  const parent = liveByPane.get(parentAddr);
+  return parent !== undefined && LIVE_SUPERVISOR_STATES.has(parent.agent_status);
+}
+
 function sanitizeSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._:/-]+/g, "_").slice(0, 48) || "unknown";
 }
@@ -1290,7 +1302,10 @@ export function createHerdrForwarder(opts: HerdrForwarderOptions): HerdrForwarde
 
       const seq = live.state_change_seq ?? 0;
       const isFocused = Boolean(live.focused);
-      const isBlockedUnfocused = live.agent_status === "blocked" && (!ignoreFocused || !isFocused);
+      const isBlockedUnfocused =
+        live.agent_status === "blocked" &&
+        (!ignoreFocused || !isFocused) &&
+        !hasLiveSupervisorParent(live, liveByPane);
 
       // BL-37: track continuous working duration and long-running completions when unfocused.
       if (live.agent_status === "working") {
