@@ -438,7 +438,21 @@ const JXA_IMESSAGE_SEND = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
   const Messages = Application("Messages");
-  const service = Messages.services.whose({ serviceType: "iMessage" })[0];
+  const accounts = Messages.accounts();
+  let service = null;
+  for (let i = 0; i < accounts.length; i++) {
+    const account = accounts[i];
+    try {
+      if (account.serviceType() !== "iMessage") continue;
+      if (!service) service = account;
+      try {
+        if (account.enabled()) {
+          service = account;
+          break;
+        }
+      } catch (_) {}
+    } catch (_) {}
+  }
   if (!service) throw new Error("iMessage service unavailable");
   const buddy = service.participants.byName(req.to);
   Messages.send(req.text, { to: buddy });
