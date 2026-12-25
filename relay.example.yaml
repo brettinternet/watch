@@ -48,18 +48,8 @@ collectors:
   # mail:
   #   personal:
   #     client: apple # Mail.app's inboxes (all accounts), read locally
-  #     # Emit age-gated stale Inbox follow-up candidates + deterministic resolution syncs to Agent Inbox:
-  #     # followups: { enabled: true, min_age_hours: 24, max_age_days: 7, include_flagged: true, ignore_bulk: true }
   #   work: { client: outlook } # inbox open in a Chrome signed in to Outlook on the web
   #   # work: { client: outlook, url: https://outlook.cloud.microsoft/mail/, cdp: http://127.0.0.1:9222 }
-  # imessage:
-  #   personal: # reads ~/Library/Messages/chat.db (requires Full Disk Access); emits stale follow-up candidates + syncs
-  #     min_age_hours: 24
-  #     max_age_days: 7
-  #     include_groups: false
-  #     ignore_shortcodes: true
-  #     tapback_resolves: true
-  #     schedule: "0 * * * *"
   # usps:
   #   home: { trash: true } # Mail.app Informed Delivery digests with local Vision OCR; optionally trash after triage
   #   # home: { mailbox: USPS, ocr: true, trash: true }
@@ -116,6 +106,13 @@ host_tools: {}
   # presence:
   #   enabled: false
   #   interval_seconds: 60
+  # followups: # macOS relay daemon sweeps; grant the relay bundle access (README "Follow-up sweeps")
+  #   enabled: false
+  #   interval: 15m
+  #   imessage:
+  #     personal: { min_age_hours: 24, max_age_days: 7, include_groups: false, ignore_shortcodes: true, tapback_resolves: true }
+  #   mail:
+  #     personal: { min_age_hours: 24, max_age_days: 7, include_flagged: true, ignore_bulk: true }
   # repos:
   #   enabled: false
   #   roots: [~/dev/acme]

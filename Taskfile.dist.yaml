@@ -124,7 +124,7 @@ tasks:
       fi
 
   relay:daemon:
-    desc: Run the unified per-host relay daemon in the foreground (Herdr forwarder + desk presence heartbeat via SQLite spool)
+    desc: Run the unified per-host relay daemon in the foreground (Herdr forwarder, desk presence, macOS follow-up sweeps via SQLite spool)
     silent: true
     vars:
       PRIMARY:
@@ -139,7 +139,7 @@ tasks:
       fi
 
   relay:install:
-    desc: Install and start the LaunchAgent (macOS) or systemd user service (Linux) for the host relay daemon
+    desc: Install and start the LaunchAgent (macOS, via the signed Watch Relay.app launcher) or systemd user service (Linux) for the host relay daemon
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
@@ -167,7 +167,7 @@ tasks:
     cmd: mise exec bun -- bun scripts/relay-service.ts uninstall "{{.PRIMARY}}"
 
   macos:permissions:
-    desc: Trigger and verify macOS TCC permissions (Automation, Full Disk Access, Files & Folders) for enabled relay.macos integrations
+    desc: Trigger and verify macOS TCC permissions for enabled relay.macos integrations and report the relay bundle grants the follow-up sweeps need
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"

@@ -7,9 +7,12 @@ import { resolve } from "node:path";
 import {
   installRelayService,
   probeRelayServiceStatus,
+  RELAY_APP_NAME,
+  RELAY_BUNDLE_ID,
   restartRelayService,
   uninstallRelayService,
 } from "../src/core/relay-service";
+import { ensureMacosAppBundle } from "../src/host-tools/app-bundle";
 
 const [action, rawRoot] = process.argv.slice(2);
 const root = rawRoot ? resolve(rawRoot) : process.cwd();
@@ -17,8 +20,23 @@ const root = rawRoot ? resolve(rawRoot) : process.cwd();
 try {
   switch (action) {
     case "install": {
-      const { unitPath, manager, legacyHerdrForwarders } = installRelayService({ root });
+      // On macOS the LaunchAgent starts a signed launcher app so privacy grants attach to it.
+      const bundle =
+        process.platform === "darwin"
+          ? ensureMacosAppBundle({ appName: RELAY_APP_NAME, bundleId: RELAY_BUNDLE_ID })
+          : undefined;
+      const { unitPath, manager, legacyHerdrForwarders } = installRelayService({
+        root,
+        ...(bundle ? { launcher: bundle.executablePath } : {}),
+      });
       console.log(`Installed and started relay daemon (${manager}): ${unitPath}`);
+      if (bundle) {
+        console.log(
+          bundle.rebuilt
+            ? `Built and signed ${bundle.appPath}; grant it Full Disk Access and Mail automation as needed (task macos:permissions)`
+            : `Reused unchanged ${bundle.appPath}; existing grants still apply`,
+        );
+      }
       if (legacyHerdrForwarders.length > 0) {
         console.warn(
           "Warning: detected legacy standalone Herdr forwarder service(s) alongside the relay daemon:",

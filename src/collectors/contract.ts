@@ -62,45 +62,8 @@ export interface CollectorContext<TConfig = unknown> {
   readonly hooks?: CollectorRuntimeHooks;
 }
 
-export interface FollowupCandidate {
-  /** Stable conversation/item anchor key, e.g. `imessage:personal:<chat_guid>` or `mail:personal:<id>`. */
-  readonly anchorKey: string;
-  readonly sourceKind: string;
-  readonly instance: string;
-  readonly channel: string;
-  readonly author?: string;
-  readonly summary: string;
-  readonly details?: string;
-  readonly url?: string;
-  /** ISO-8601 UTC timestamp of earliest unresolved ask in the thread/item. */
-  readonly firstSeenAt: string;
-  /** ISO-8601 UTC timestamp of latest unanswered activity (used for dedupe and re-opening). */
-  readonly lastActivityAt: string;
-  readonly urgencyHint?: UrgencyHint;
-  readonly tags?: readonly string[];
-}
-
-export interface FollowupResolvedAnchor {
-  readonly anchorKey: string;
-  readonly reason: string;
-}
-
-export interface FollowupSweep {
-  readonly sourceKind: string;
-  readonly instance: string;
-  readonly candidates: readonly FollowupCandidate[];
-  /** All currently unresolved anchors within the collector window (enables auto-close when `complete: true`). */
-  readonly activeAnchors: readonly string[];
-  /** Explicit resolution evidence observed during this sweep (e.g. replied in Messages/Mail). */
-  readonly resolvedAnchors?: readonly FollowupResolvedAnchor[];
-  readonly syncedAt: string;
-  /** True when the sweep covered the full window without hitting truncation caps. */
-  readonly complete: boolean;
-}
-
 export interface CollectorResult {
   readonly signals: readonly NormalizedSignal[];
-  readonly followupSweep?: FollowupSweep;
 }
 
 export interface CollectorDoctorContext<TConfig = unknown> {

@@ -425,6 +425,23 @@ test("src/ modules and composition roots satisfy import boundaries and zero-LLM 
   expect(violations).toEqual([]);
 });
 
+test("follow-up sweep readers live in src/host-tools, so scheduled collectors never need Full Disk Access for chat.db", () => {
+  const srcRoot = resolve(import.meta.dir, "..");
+  const files = collectNonTestTsFiles(srcRoot);
+  const touchesChatDb = (f: SourceFile) => /chat\.db|Library\/Messages|"Messages"/.test(f.content);
+  expect(
+    files
+      .filter((f) => moduleOf(f.relPath) !== "host-tools" && touchesChatDb(f))
+      .map((f) => f.relPath),
+  ).toEqual([]);
+  expect(files.some((f) => f.relPath === "host-tools/imessage.ts" && touchesChatDb(f))).toBe(true);
+  expect(
+    files.some(
+      (f) => /\bscripts\/mail-apple\b/.test(f.content) && f.relPath === "host-tools/followups.ts",
+    ),
+  ).toBe(true);
+});
+
 test("relay-server.ts static import graph loads only core and host-tools when triage tools are not enabled", () => {
   const srcRoot = resolve(import.meta.dir, "..");
   const files = collectNonTestTsFiles(srcRoot);

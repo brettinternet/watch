@@ -8,37 +8,10 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { CommonSourceFields } from "../../core/config";
 import { fetchJson } from "../../core/http";
-import { clip } from "../../core/types";
-import {
-  type CollectorModule,
-  collectorRegistry,
-  type FollowupCandidate,
-  type FollowupResolvedAnchor,
-  type FollowupSweep,
-  signalToNormalized,
-} from "../contract";
+import { type AppleRow, parseSender } from "../../core/types";
+import { type CollectorModule, collectorRegistry, signalToNormalized } from "../contract";
 import { type CollectCtx, readState, type Signal, writeState } from "../signal";
 import type { Resolver } from "../resolver";
-
-export const mailFollowupsConfigSchema = z
-  .object({
-    /** Emit age-gated stale Inbox follow-up candidates + deterministic resolution syncs to Agent Inbox. */
-    enabled: z.boolean().default(false),
-    /** Hours an unanswered Inbox email must sit before becoming a follow-up candidate. */
-    min_age_hours: z.number().min(0).max(168).default(24),
-    /** Maximum age (days) of Inbox emails inspected for follow-ups. */
-    max_age_days: z.number().min(1).max(30).default(7),
-    /** Treat flagged Inbox emails as follow-up candidates even when bulk headers are present. */
-    include_flagged: z.boolean().default(true),
-    /** Minimum age (hours) before a flagged Inbox email becomes a follow-up candidate. */
-    flagged_min_age_hours: z.number().min(0).max(168).default(12),
-    /** Drop newsletters / List-Unsubscribe / Precedence: bulk / noreply automated senders. */
-    ignore_bulk: z.boolean().default(true),
-    /** Maximum Inbox messages inspected during a follow-up sweep (controls `complete` flag). */
-    max_messages: z.number().int().positive().max(200).default(80),
-  })
-  .strict();
-export type MailFollowupsConfig = z.infer<typeof mailFollowupsConfigSchema>;
 
 const MailCommon = {
   unread_only: z.boolean().default(true), // only unread mail; bounds how much is read each run
@@ -48,7 +21,6 @@ const MailCommon = {
 export const appleMailConfigSchema = z
   .object({
     client: z.literal("apple"),
-    followups: mailFollowupsConfigSchema.optional(),
     ...MailCommon,
   })
   .strict();
@@ -90,31 +62,7 @@ export function collectMail(
     : collectOutlook(name, source, ctx, Date.now(), opts?.onRead);
 }
 
-/** "Display Name <addr@host>" → its name and lowercased address, so `vips` can match by email. */
-export function parseSender(raw: string): { name: string; email?: string } {
-  const s = raw.trim();
-  const m = /^(.*?)<([^>]+)>$/.exec(s);
-  if (m) {
-    const email = m[2]!.trim().toLowerCase();
-    return { name: m[1]!.trim().replace(/^"|"$/g, "").trim() || email, email };
-  }
-  return s.includes("@") ? { name: s, email: s.toLowerCase() } : { name: s };
-}
-
 // --- Apple Mail ---
-
-/** One inbox message from scripts/mail-apple. */
-export type AppleRow = {
-  id: string;
-  subject: string;
-  sender: string;
-  date: string;
-  unread: boolean;
-  replied?: boolean;
-  flagged?: boolean;
-  bulk?: boolean;
-  snippet?: string;
-};
 
 /** One full-body message read from scripts/mail-apple --id. */
 export type AppleBodyRow = {
@@ -190,97 +138,6 @@ async function runAppleMail(args: string[]): Promise<string> {
     throw new Error(`mail-apple: ${err}`);
   }
   return stdout.trim();
-}
-
-const HOUR_MS = 3_600_000;
-const DAY_MS = 24 * HOUR_MS;
-const AUTOMATED_SENDER_RE =
-  /(?:^|<|\b)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|alerts?|mailer[-_.]?daemon|newsletter|digest|receipts?|billing|updates?|automated)@/i;
-
-/**
- * Pure Mail stale-follow-up evaluator.
- *
- * Uses `replied` (`wasRepliedTo`), Inbox presence, `flagged`, and `bulk` header classification
- * instead of `readStatus`, so reading an email without replying or archiving does not drop it.
- */
-export function buildMailFollowupSweep(opts: {
-  name: string;
-  rows: readonly AppleRow[];
-  followups: MailFollowupsConfig;
-  vips?: ReadonlySet<string>;
-  now: number;
-}): FollowupSweep {
-  const { name, rows, followups, now } = opts;
-  const vips = opts.vips ?? new Set<string>();
-  const minAgeMs = followups.min_age_hours * HOUR_MS;
-  const flaggedMinAgeMs = followups.flagged_min_age_hours * HOUR_MS;
-  const maxAgeMs = followups.max_age_days * DAY_MS;
-
-  const candidates: FollowupCandidate[] = [];
-  const activeAnchors: string[] = [];
-  const resolvedAnchors: FollowupResolvedAnchor[] = [];
-
-  for (const row of rows) {
-    if (!row.id) continue;
-    const when = Date.parse(row.date);
-    if (Number.isNaN(when)) continue;
-    const ageMs = now - when;
-    const isFlagged = Boolean(row.flagged && followups.include_flagged);
-    const effectiveMaxAgeMs = isFlagged ? maxAgeMs * 2 : maxAgeMs;
-    if (ageMs < 0 || ageMs > effectiveMaxAgeMs) continue;
-
-    const anchorKey = `mail:${name}:${row.id}`;
-    if (row.replied) {
-      resolvedAnchors.push({ anchorKey, reason: "replied in Mail" });
-      continue;
-    }
-
-    const { name: author, email } = parseSender(row.sender);
-    const isVip = Boolean(email && vips.has(email));
-    const isBulk = Boolean(row.bulk) || AUTOMATED_SENDER_RE.test(row.sender);
-    if (followups.ignore_bulk && isBulk && !isFlagged && !isVip) continue;
-
-    activeAnchors.push(anchorKey);
-
-    const thresholdMs = isFlagged ? flaggedMinAgeMs : minAgeMs;
-    if (ageMs < thresholdMs) continue;
-
-    const subject = row.subject?.trim() || "(no subject)";
-    const snippet = row.snippet?.replace(/\s+/g, " ").trim() ?? "";
-    const summary = clip(`${author || row.sender || "unknown"}: ${subject}`, 280);
-    const details = snippet ? `${subject}\nFrom: ${row.sender}\n\n${snippet}` : undefined;
-    const tags = ["mail", "email", "stale_unanswered"];
-    if (isFlagged) tags.push("flagged");
-    tags.push(row.unread ? "unread" : "read");
-
-    candidates.push({
-      anchorKey,
-      sourceKind: "mail",
-      instance: name,
-      channel: "Inbox",
-      author: author || row.sender || "unknown",
-      summary,
-      ...(details ? { details: details.slice(0, 3_500) } : {}),
-      firstSeenAt: new Date(when).toISOString(),
-      lastActivityAt: new Date(when).toISOString(),
-      urgencyHint: isFlagged || isVip ? "normal" : "low",
-      tags,
-    });
-  }
-
-  candidates.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-  activeAnchors.sort();
-  resolvedAnchors.sort((a, b) => a.anchorKey.localeCompare(b.anchorKey));
-
-  return {
-    sourceKind: "mail",
-    instance: name,
-    candidates,
-    activeAnchors,
-    ...(resolvedAnchors.length > 0 ? { resolvedAnchors } : {}),
-    syncedAt: new Date(now).toISOString(),
-    complete: rows.length < followups.max_messages,
-  };
 }
 
 async function collectAppleMailRows(limit: number, unreadOnly: boolean): Promise<AppleRow[]> {
@@ -550,26 +407,6 @@ export const mailCollector: CollectorModule<MailSource> = {
   kind: "mail",
   configSchema: mailConfigSchema,
   async collect(ctx) {
-    if (ctx.config.client === "apple" && ctx.config.followups?.enabled) {
-      const followupsCfg = ctx.config.followups;
-      const limit = Math.max(ctx.config.max_messages, followupsCfg.max_messages);
-      const allRows = await collectAppleMailRows(limit, false);
-      ctx.hooks?.onMailRead?.(ctx.instance);
-      const signalRows = (ctx.config.unread_only ? allRows.filter((r) => r.unread) : allRows).slice(
-        0,
-        ctx.config.max_messages,
-      );
-      const signals = appleToSignals(ctx.instance, signalRows);
-      const followupSweep = buildMailFollowupSweep({
-        name: ctx.instance,
-        rows: allRows.slice(0, followupsCfg.max_messages),
-        followups: followupsCfg,
-        vips: ctx.vips,
-        now: Date.now(),
-      });
-      return { signals: signals.map(signalToNormalized), followupSweep };
-    }
-
     const signals = await collectMail(
       ctx.instance,
       ctx.config,

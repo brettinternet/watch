@@ -1,40 +1,40 @@
 /**
- * Apple Messages (`~/Library/Messages/chat.db`) stale-thread collector.
+ * Apple Messages (`~/Library/Messages/chat.db`) stale-thread reader for the relay daemon's
+ * follow-up sweep (`host_tools.followups.imessage`).
  *
  * Reads `chat.db` strictly read-only with parameterized SQL, decodes modern macOS
  * `attributedBody` (`NSAttributedString` typedstream) blobs when `message.text` is null,
  * groups messages by conversation (`chat.guid`), filters out automated shortcodes/OTP messages
- * and (by default) group chats, and emits zero-LLM age-gated `followupSweep` candidates plus
- * deterministic resolution evidence (`is_from_me = 1` reply or tapback) for the agent hub.
+ * and (by default) group chats, and emits zero-LLM age-gated follow-up candidates plus
+ * deterministic resolution evidence (`is_from_me = 1` reply or tapback) for Agent Inbox.
  *
- * Message text is untrusted. Reading `~/Library/Messages/chat.db` requires Full Disk Access.
+ * Message text is untrusted. Reading `chat.db` requires Full Disk Access, which belongs to the
+ * relay daemon's signed app bundle (`src/host-tools/app-bundle.ts`), not the job scheduler.
  */
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { CommonSourceFields } from "../../core/config";
-import { clip } from "../../core/types";
-import {
-  type CollectorModule,
-  collectorRegistry,
-  type FollowupCandidate,
-  type FollowupResolvedAnchor,
-  type FollowupSweep,
-  type NormalizedSignal,
-  OsPermissionError,
-} from "../contract";
+import { expand } from "../core/config";
+import type {
+  FollowupCandidatePayloadInput,
+  FollowupResolvedAnchorInput,
+  FollowupSweepPayloadInput,
+} from "../core/relay";
+import { clip } from "../core/types";
+import { type CommandRunner, runJxa } from "./runner";
 
 /** Nanoseconds/milliseconds offset between Unix epoch (1970-01-01) and Apple Core Data epoch (2001-01-01). */
 export const APPLE_EPOCH_OFFSET_MS = 978_307_200_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
+/** One `host_tools.followups.imessage.<name>` sweep; `<name>` becomes the anchor and source name. */
 export const imessageConfigSchema = z
   .object({
     /** Override path to Messages `chat.db` (defaults to `~/Library/Messages/chat.db`). */
-    db_path: z.string().min(1).optional(),
+    db_path: z.string().min(1).transform(expand).optional(),
     /** Minimum hours a thread must sit unanswered before becoming a follow-up candidate. */
     min_age_hours: z.number().min(0).max(168).default(24),
     /** Maximum age (days) of unanswered messages to inspect and track. */
@@ -53,19 +53,10 @@ export const imessageConfigSchema = z
     max_chats: z.number().int().positive().max(500).default(100),
     /** Number of recent messages per conversation included in candidate `details` for triage context. */
     context_messages: z.number().int().min(1).max(12).default(5),
-    /** Also emit unseen incoming messages as normal Watch signals (off by default to keep Messages quiet). */
-    emit_signals: z.boolean().default(false),
-    ...CommonSourceFields,
   })
   .strict();
 
-export type IMessageSource = z.infer<typeof imessageConfigSchema>;
-
-declare module "../../core/config" {
-  interface SourceConfigMap {
-    imessage: IMessageSource;
-  }
-}
+export type IMessageSweepConfig = z.infer<typeof imessageConfigSchema>;
 
 const NSSTRING_MARKER = Buffer.from("NSString");
 const OTP_TEXT_RE =
@@ -206,18 +197,15 @@ function resolveDisplayName(handle: string | null, contacts: ReadonlyMap<string,
   return mapped || handle;
 }
 
-/**
- * Pure thread evaluator: transforms joined `chat.db` rows into an age-gated `FollowupSweep`
- * (plus optional `NormalizedSignal`s if `emit_signals: true`).
- */
+/** Pure thread evaluator: transforms joined `chat.db` rows into an age-gated follow-up sweep. */
 export function evaluateIMessageThreads(opts: {
   instance: string;
   rows: readonly ChatDbRow[];
-  config: IMessageSource;
+  config: IMessageSweepConfig;
   now: number;
   contacts?: ReadonlyMap<string, string>;
   truncated?: boolean;
-}): { signals: NormalizedSignal[]; followupSweep: FollowupSweep } {
+}): FollowupSweepPayloadInput {
   const { instance, rows, config, now } = opts;
   const contacts = opts.contacts ?? new Map<string, string>();
   const minAgeMs = config.min_age_hours * HOUR_MS;
@@ -234,10 +222,9 @@ export function evaluateIMessageThreads(opts: {
     else byChat.set(row.chatGuid, [row]);
   }
 
-  const candidates: FollowupCandidate[] = [];
+  const candidates: FollowupCandidatePayloadInput[] = [];
   const activeAnchors: string[] = [];
-  const resolvedAnchors: FollowupResolvedAnchor[] = [];
-  const signals: NormalizedSignal[] = [];
+  const resolvedAnchors: FollowupResolvedAnchorInput[] = [];
 
   for (const [chatGuid, chatRows] of byChat) {
     chatRows.sort((a, b) => a.dateMs - b.dateMs || a.messageId - b.messageId);
@@ -304,31 +291,6 @@ export function evaluateIMessageThreads(opts: {
         [...new Set(streak.map((m) => resolveDisplayName(m.handle, contacts)))].join(", ")
       : authorName;
 
-    if (config.emit_signals) {
-      for (const m of streak) {
-        const sender = resolveDisplayName(m.handle, contacts);
-        const text = (m.text ?? "").trim();
-        if (!text) continue;
-        signals.push({
-          id: `${instance}:${m.messageId}`,
-          sourceKind: "imessage",
-          instance,
-          timestamp: new Date(m.dateMs).toISOString(),
-          title: clip(`${sender}: ${text}`, 120),
-          body: text,
-          author: sender,
-          channel: channelName,
-          urgencyHint: "normal",
-          tags: ["imessage", isGroup ? "group_chat" : "direct_message"],
-          metadata: {
-            ts: (m.dateMs / 1000).toFixed(3),
-            stream: chatGuid,
-            to: isGroup ? "group_dm" : "dm",
-          },
-        });
-      }
-    }
-
     // Unanswered thread inside window → always in `activeAnchors` so younger unanswered threads
     // don't falsely auto-close if previously tracked.
     activeAnchors.push(anchorKey);
@@ -367,16 +329,13 @@ export function evaluateIMessageThreads(opts: {
   resolvedAnchors.sort((a, b) => a.anchorKey.localeCompare(b.anchorKey));
 
   return {
-    signals,
-    followupSweep: {
-      sourceKind: "imessage",
-      instance,
-      candidates,
-      activeAnchors,
-      ...(resolvedAnchors.length > 0 ? { resolvedAnchors } : {}),
-      syncedAt: new Date(now).toISOString(),
-      complete: !opts.truncated,
-    },
+    sourceKind: "imessage",
+    instance,
+    candidates,
+    activeAnchors,
+    ...(resolvedAnchors.length > 0 ? { resolvedAnchors } : {}),
+    syncedAt: new Date(now).toISOString(),
+    complete: !opts.truncated,
   };
 }
 
@@ -389,10 +348,7 @@ export function readChatDbRows(
   opts: { now: number; maxAgeDays: number; maxChats: number },
 ): { rows: ChatDbRow[]; truncated: boolean } {
   if (!existsSync(dbPath)) {
-    throw new OsPermissionError(
-      `Messages database not found at ${dbPath} (requires Full Disk Access)`,
-      "Full Disk Access",
-    );
+    throw new Error(`Messages database not found at ${dbPath} (requires Full Disk Access)`);
   }
   let db: Database;
   try {
@@ -400,10 +356,7 @@ export function readChatDbRows(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/authorization denied|SQLITE_AUTH|EPERM|EACCES|not permitted|unable to open/i.test(msg)) {
-      throw new OsPermissionError(
-        `cannot open ${dbPath} (requires Full Disk Access): ${msg}`,
-        "Full Disk Access",
-      );
+      throw new Error(`cannot open ${dbPath} (requires Full Disk Access): ${msg}`);
     }
     throw e;
   }
@@ -533,19 +486,10 @@ function run() {
 }
 `;
 
-async function loadMacosContactsMap(): Promise<Map<string, string>> {
-  if (process.platform !== "darwin") return new Map();
+async function loadMacosContactsMap(runner: CommandRunner): Promise<Map<string, string>> {
   try {
-    const proc = Bun.spawn(["osascript", "-l", "JavaScript", "-e", JXA_CONTACTS_MAP], {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 8_000,
-    });
-    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    if (code !== 0 || !stdout.trim()) return new Map();
-    const parsed = JSON.parse(stdout.trim()) as Record<string, string>;
-    return new Map(Object.entries(parsed));
+    const parsed = await runJxa<Record<string, string> | null>(runner, JXA_CONTACTS_MAP, {}, 8_000);
+    return new Map(Object.entries(parsed ?? {}));
   } catch {
     return new Map();
   }
@@ -555,66 +499,27 @@ export function defaultChatDbPath(): string {
   return join(homedir(), "Library", "Messages", "chat.db");
 }
 
-export const imessageCollector: CollectorModule<IMessageSource> = {
-  kind: "imessage",
-  configSchema: imessageConfigSchema,
-  async collect(ctx) {
-    const dbPath = ctx.config.db_path ?? defaultChatDbPath();
-    const now = Date.now();
-    const { rows, truncated } = readChatDbRows(dbPath, {
-      now,
-      maxAgeDays: ctx.config.max_age_days,
-      maxChats: ctx.config.max_chats,
-    });
-    const contacts = ctx.config.resolve_contacts
-      ? await loadMacosContactsMap()
-      : new Map<string, string>();
-    return evaluateIMessageThreads({
-      instance: ctx.instance,
-      rows,
-      config: ctx.config,
-      now,
-      contacts,
-      truncated,
-    });
-  },
-  async doctorChecks(ctx) {
-    const name = `imessage/${ctx.instance}`;
-    const dbPath = ctx.config.db_path ?? defaultChatDbPath();
-    if (!existsSync(dbPath)) {
-      return [
-        {
-          status: "fail",
-          name,
-          detail: `${dbPath} not found (macOS Messages database missing or Full Disk Access denied)`,
-        },
-      ];
-    }
-    try {
-      const db = new Database(dbPath, { readonly: true });
-      try {
-        db.query("SELECT ROWID FROM message LIMIT 1").get();
-      } finally {
-        db.close();
-      }
-      return [
-        {
-          status: "ok",
-          name,
-          detail: `chat.db readable · stale threshold ${ctx.config.min_age_hours}h..${ctx.config.max_age_days}d`,
-        },
-      ];
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return [
-        {
-          status: "fail",
-          name,
-          detail: `cannot read ${dbPath} (grant Full Disk Access): ${msg}`,
-        },
-      ];
-    }
-  },
-};
-
-collectorRegistry.register(imessageCollector);
+/** Reads `chat.db` and evaluates one configured iMessage follow-up sweep. */
+export async function sweepIMessage(opts: {
+  instance: string;
+  config: IMessageSweepConfig;
+  runner: CommandRunner;
+  now: number;
+}): Promise<FollowupSweepPayloadInput> {
+  const { rows, truncated } = readChatDbRows(opts.config.db_path ?? defaultChatDbPath(), {
+    now: opts.now,
+    maxAgeDays: opts.config.max_age_days,
+    maxChats: opts.config.max_chats,
+  });
+  const contacts = opts.config.resolve_contacts
+    ? await loadMacosContactsMap(opts.runner)
+    : new Map<string, string>();
+  return evaluateIMessageThreads({
+    instance: opts.instance,
+    rows,
+    config: opts.config,
+    now: opts.now,
+    contacts,
+    truncated,
+  });
+}

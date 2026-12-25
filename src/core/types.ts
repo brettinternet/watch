@@ -46,6 +46,30 @@ export function writeState(path: string, state: object): void {
 
 export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
+/** One inbox message from scripts/mail-apple. */
+export type AppleRow = {
+  id: string;
+  subject: string;
+  sender: string;
+  date: string;
+  unread: boolean;
+  replied?: boolean;
+  flagged?: boolean;
+  bulk?: boolean;
+  snippet?: string;
+};
+
+/** "Display Name <addr@host>" → its name and lowercased address, so `vips` can match by email. */
+export function parseSender(raw: string): { name: string; email?: string } {
+  const s = raw.trim();
+  const m = /^(.*?)<([^>]+)>$/.exec(s);
+  if (m) {
+    const email = m[2]!.trim().toLowerCase();
+    return { name: m[1]!.trim().replace(/^"|"$/g, "").trim() || email, email };
+  }
+  return s.includes("@") ? { name: s, email: s.toLowerCase() } : { name: s };
+}
+
 export function joinSummary(lines: string[]): string {
   return clip((lines.length > 1 ? lines.map((l) => `• ${l}`) : lines).join("\n"), 900);
 }

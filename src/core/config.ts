@@ -182,6 +182,26 @@ const CollectorsSchema = z.preprocess(
       for (const kind of sourceSchemas.keys()) out[kind] = {};
 
       for (const [kind, instances] of Object.entries(raw)) {
+        // Sweeps that need macOS privacy grants moved into the relay daemon (BL-52).
+        if (kind === "imessage" && sourceSchemas.size > 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: [kind],
+            message: `moved to host_tools.followups.imessage (with enabled: true); the relay daemon now runs the iMessage sweep. See README "Follow-up sweeps"`,
+          });
+          continue;
+        }
+        if (kind === "mail") {
+          for (const [name, value] of Object.entries(instances)) {
+            if (isPlain(value) && "followups" in value) {
+              ctx.addIssue({
+                code: "custom",
+                path: [kind, name, "followups"],
+                message: `moved to host_tools.followups.mail.${name} (drop its enabled key and set host_tools.followups.enabled: true); the relay daemon now runs the Apple Mail follow-up sweep. See README "Follow-up sweeps"`,
+              });
+            }
+          }
+        }
         const schema = sourceSchemas.get(kind);
         if (!schema) {
           if (sourceSchemas.size > 0) {

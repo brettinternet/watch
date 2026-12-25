@@ -12,7 +12,6 @@ import { jiraCollector } from "./sources/jira";
 import { betterstackCollector } from "./sources/betterstack";
 import { rootlyCollector } from "./sources/rootly";
 import { mailCollector } from "./sources/mail";
-import { imessageCollector } from "./sources/imessage";
 import { uspsCollector } from "./sources/usps";
 import { weatherCollector } from "./sources/weather";
 import { trafficCollector } from "./sources/traffic";
@@ -32,7 +31,6 @@ export const BUILTIN_COLLECTORS: readonly CollectorModule<any>[] = [
   betterstackCollector,
   rootlyCollector,
   mailCollector,
-  imessageCollector,
   uspsCollector,
   weatherCollector,
   trafficCollector,
@@ -58,9 +56,6 @@ export {
   type CollectorResult,
   type CollectorRuntimeHooks,
   type DoctorCheck,
-  type FollowupCandidate,
-  type FollowupResolvedAnchor,
-  type FollowupSweep,
   isOsPermissionError,
   type NormalizedSignal,
   normalizedToSignal,

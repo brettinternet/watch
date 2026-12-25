@@ -20,9 +20,27 @@ import type { Config } from "./config";
 
 export const RELAY_LAUNCHD_LABEL = "com.local.watch.relay";
 export const RELAY_SYSTEMD_UNIT = "watch-relay.service";
+/** Signed launcher app the macOS LaunchAgent starts; Full Disk Access and Automation grants belong to it. */
+export const RELAY_APP_NAME = "Watch Relay";
+export const RELAY_BUNDLE_ID = RELAY_LAUNCHD_LABEL;
+
+export const relayAppBundlePath = (home = homedir()): string =>
+  join(home, "Applications", `${RELAY_APP_NAME}.app`);
+export const relayAppExecutablePath = (home = homedir()): string =>
+  join(relayAppBundlePath(home), "Contents", "MacOS", RELAY_APP_NAME);
 
 export type ServiceCommandResult = { exitCode: number; stdout: string; stderr: string };
 export type ServiceCommandRunner = (argv: string[]) => ServiceCommandResult;
+
+/** macOS privacy grant a relay daemon sweep last observed (`granted` means the sweep read its data). */
+export type RelayGrantStatus = {
+  grant: "full_disk_access" | "mail_automation";
+  /** Sweep that observed it, as kind/name, e.g. `imessage/personal`. */
+  sweep: string;
+  status: "granted" | "denied" | "error";
+  detail: string;
+  checked_at: string;
+};
 
 export type RelayDaemonHealth = {
   pid: number;
@@ -32,7 +50,9 @@ export type RelayDaemonHealth = {
   services: {
     herdr_forward: boolean;
     presence: boolean;
+    followups?: boolean;
   };
+  grants?: RelayGrantStatus[];
 };
 
 export type RelayServiceStatus = {
@@ -155,9 +175,11 @@ export function renderLaunchAgentPlist(opts: {
   varlockBin?: string | null;
   hasEnvLocal?: boolean;
   label?: string;
+  /** Signed app launcher executable that spawns and parents the daemon command. */
+  launcher?: string;
 }): string {
   const label = opts.label ?? RELAY_LAUNCHD_LABEL;
-  const argv = relayDaemonProgramArgs(opts);
+  const argv = [...(opts.launcher ? [opts.launcher] : []), ...relayDaemonProgramArgs(opts)];
   const stdoutLog = join(opts.root, ".state", "relay-daemon.out.log");
   const stderrLog = join(opts.root, ".state", "relay-daemon.err.log");
   const argsXml = argv.map((a) => `    <string>${xmlEscape(a)}</string>`).join("\n");
@@ -169,6 +191,12 @@ export function renderLaunchAgentPlist(opts: {
     "<dict>",
     "  <key>Label</key>",
     `  <string>${xmlEscape(label)}</string>`,
+    ...(opts.launcher
+      ? [
+          "  <key>AssociatedBundleIdentifiers</key>",
+          `  <string>${xmlEscape(RELAY_BUNDLE_ID)}</string>`,
+        ]
+      : []),
     "  <key>ProgramArguments</key>",
     "  <array>",
     argsXml,
@@ -258,6 +286,8 @@ export type ServiceManageOptions = {
   bunBin?: string;
   varlockBin?: string | null;
   runner?: ServiceCommandRunner;
+  /** macOS only: signed app launcher executable (see `src/host-tools/app-bundle.ts`). */
+  launcher?: string;
 };
 
 function currentUid(override?: number): number {
@@ -391,7 +421,13 @@ export function installRelayService(opts: ServiceManageOptions): {
   if (platform === "darwin") {
     const domain = `gui/${currentUid(opts.uid)}`;
     const target = `${domain}/${RELAY_LAUNCHD_LABEL}`;
-    const plist = renderLaunchAgentPlist({ root: opts.root, bunBin, varlockBin, hasEnvLocal });
+    const plist = renderLaunchAgentPlist({
+      root: opts.root,
+      bunBin,
+      varlockBin,
+      hasEnvLocal,
+      ...(opts.launcher ? { launcher: opts.launcher } : {}),
+    });
     writeFileSync(unitPath, plist, { mode: 0o644 });
     runner(["launchctl", "bootout", target]);
     const boot = runner(["launchctl", "bootstrap", domain, unitPath]);
@@ -576,7 +612,9 @@ export function relayDaemonCheck(
 ): { status: "ok" | "warn"; detail: string } {
   const herdr = hostTools.herdr as { forward?: { enabled?: boolean } } | undefined;
   const presence = hostTools.presence as { enabled?: boolean } | undefined;
-  const wantDaemon = Boolean(herdr?.forward?.enabled || presence?.enabled);
+  const followups =
+    (opts.platform ?? process.platform) === "darwin" && followupGrantsWanted(hostTools).length > 0;
+  const wantDaemon = Boolean(herdr?.forward?.enabled || presence?.enabled || followups);
   const st = probeRelayServiceStatus({ root, ...opts });
   const loadedLegacy = detectLegacyHerdrForwarderServices(opts).filter((s) => s.loaded);
 
@@ -593,6 +631,7 @@ export function relayDaemonCheck(
     const services: string[] = [];
     if (st.health?.services.herdr_forward) services.push("herdr-forward");
     if (st.health?.services.presence) services.push("presence");
+    if (st.health?.services.followups) services.push("followups");
     const svcPart = services.length ? ` · ${services.join(", ")}` : "";
     const base = `${st.manager} ${pidPart}${svcPart}`;
     if (loadedLegacy.length > 0) {
@@ -626,4 +665,109 @@ export function relayDaemonCheck(
     status: "warn",
     detail: `relay daemon services enabled in config but ${st.manager} unit not installed; run task relay:install`,
   };
+}
+
+const GRANT_LABEL: Record<RelayGrantStatus["grant"], string> = {
+  full_disk_access: "Full Disk Access",
+  mail_automation: "Mail automation",
+};
+
+/** Grants the configured relay daemon sweeps need (`host_tools.followups`). */
+export function followupGrantsWanted(hostTools: Config["host_tools"]): RelayGrantStatus["grant"][] {
+  const f = hostTools.followups as
+    | { enabled?: boolean; imessage?: Record<string, unknown>; mail?: Record<string, unknown> }
+    | undefined;
+  if (!f?.enabled) return [];
+  const out: RelayGrantStatus["grant"][] = [];
+  if (Object.keys(f.imessage ?? {}).length) out.push("full_disk_access");
+  if (Object.keys(f.mail ?? {}).length) out.push("mail_automation");
+  return out;
+}
+
+/** Exactly where to grant one missing permission, naming the relay bundle. */
+export function relayGrantInstruction(grant: RelayGrantStatus["grant"], home = homedir()): string {
+  const bundle = relayAppBundlePath(home);
+  return grant === "full_disk_access"
+    ? `grant Full Disk Access to ${bundle} (System Settings > Privacy & Security > Full Disk Access > + > ${bundle}), then run task relay:restart`
+    : `allow ${RELAY_APP_NAME} to control Mail (System Settings > Privacy & Security > Automation > ${RELAY_APP_NAME} > Mail, or click OK on the prompt), then run task relay:restart`;
+}
+
+function launchAgentProgram(unitPath: string): string | undefined {
+  if (!existsSync(unitPath)) return undefined;
+  try {
+    const xml = readFileSync(unitPath, "utf8");
+    const first = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(xml);
+    return first?.[1]
+      ?.replaceAll("&apos;", "'")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&gt;", ">")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&amp;", "&");
+  } catch {
+    return undefined;
+  }
+}
+
+export type RelayGrantFinding = { status: "ok" | "warn"; name: string; detail: string };
+
+/**
+ * Findings for `task doctor` and `task macos:permissions`: whether the macOS LaunchAgent starts
+ * the daemon under the relay bundle, and the last grant each daemon sweep observed.
+ */
+export function relayGrantFindings(
+  root: string,
+  hostTools: Config["host_tools"],
+  opts: { platform?: NodeJS.Platform; home?: string } = {},
+): RelayGrantFinding[] {
+  const platform = opts.platform ?? process.platform;
+  const home = opts.home ?? homedir();
+  const wanted = followupGrantsWanted(hostTools);
+  if (platform !== "darwin" || wanted.length === 0) return [];
+
+  const bundle = relayAppBundlePath(home);
+  const program = launchAgentProgram(serviceUnitPath(platform, home));
+  if (program !== relayAppExecutablePath(home)) {
+    return [
+      {
+        status: "warn",
+        name: "relay bundle",
+        detail: program
+          ? `LaunchAgent starts ${program}, not ${bundle}; run task relay:install so grants attach to the bundle`
+          : `LaunchAgent not installed; run task relay:install to create ${bundle}`,
+      },
+    ];
+  }
+
+  const findings: RelayGrantFinding[] = [{ status: "ok", name: "relay bundle", detail: bundle }];
+  const health = readRelayDaemonHealth(root);
+  for (const grant of wanted) {
+    const name = `relay ${GRANT_LABEL[grant]}`;
+    const seen = (health?.grants ?? []).filter((g) => g.grant === grant);
+    if (seen.length === 0) {
+      findings.push({
+        status: "warn",
+        name,
+        detail: `not reported yet; the daemon checks it on each sweep (task relay:restart runs one now). If missing: ${relayGrantInstruction(grant, home)}`,
+      });
+      continue;
+    }
+    const bad = seen.filter((g) => g.status !== "granted");
+    if (bad.length === 0) {
+      findings.push({
+        status: "ok",
+        name,
+        detail: `granted to ${bundle} (${seen.map((g) => g.sweep).join(", ")}; checked ${seen[0]!.checked_at})`,
+      });
+      continue;
+    }
+    const sweeps = bad.map((g) => `${g.sweep}: ${g.detail}`).join("; ");
+    findings.push({
+      status: "warn",
+      name,
+      detail: bad.some((g) => g.status === "denied")
+        ? `missing for ${bundle} (${sweeps}); ${relayGrantInstruction(grant, home)}`
+        : `sweep failed (${sweeps})`,
+    });
+  }
+  return findings;
 }

@@ -18,7 +18,7 @@ import {
   relayTokenEnvName,
   safeRelayUrl,
 } from "../core/relay";
-import { relayDaemonCheck } from "../core/relay-service";
+import { relayDaemonCheck, relayGrantFindings } from "../core/relay-service";
 import { DEFAULT_SPOOL_MAX_EVENTS, openSpool, spoolPath } from "../core/spool";
 import { collectorRegistry, scopedCollectorEnv } from "../collectors/registry";
 import { readUsers } from "../collectors/sources/slack";
@@ -537,6 +537,8 @@ export async function runDoctor() {
   report(relayStatus.status, "relay", relayStatus.detail);
   const daemonStatus = relayDaemonCheck(root, cfg?.host_tools ?? {});
   report(daemonStatus.status, "relay daemon", daemonStatus.detail);
+  for (const f of relayGrantFindings(root, cfg?.host_tools ?? {}))
+    report(f.status, f.name, f.detail);
   const sshWrapperStatus = sshWrapperCheck(root, { primary });
   report(sshWrapperStatus.status, "ssh wrapper", sshWrapperStatus.detail);
   const egressStatus = egressCheck(cfg?.node);
