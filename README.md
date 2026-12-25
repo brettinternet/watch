@@ -373,6 +373,32 @@ task followups -- done <id>
 task followups -- snooze <id> 1d
 ```
 
+### Follow-up sweeps
+
+On macOS the relay daemon sweeps Messages (`chat.db`) and Apple Mail for conversations still waiting on your reply and pushes them to Agent Inbox through the spool (`upstream.mode: push`). The scheduled triage job never reads `chat.db` or automates Mail for them. Linux hosts ignore the block.
+
+```yaml
+host_tools:
+    followups:
+        enabled: true
+        interval: 15m
+        imessage:
+            personal: { min_age_hours: 24, max_age_days: 7, include_groups: false } # db_path, allowed_groups, ignore_shortcodes, tapback_resolves, resolve_contacts
+        mail:
+            personal:
+                { min_age_hours: 24, max_age_days: 7, include_flagged: true, ignore_bulk: true }
+```
+
+The names (`personal`) become the anchor and source names, so keep the ones you used before. These blocks replace `collectors.imessage` and `collectors.mail.<name>.followups`; config validation names the move.
+
+`task relay:install` starts the daemon through `~/Applications/Watch Relay.app`, a small ad-hoc signed launcher that stays the daemon's parent, so macOS charges Full Disk Access and Automation to the bundle instead of the scheduler, Bun, or varlock. Reinstalling reuses an unchanged bundle byte for byte, so grants survive upgrades; rerun `task relay:install` after a Bun or varlock upgrade.
+
+1. `task relay:install`
+2. System Settings › Privacy & Security › Full Disk Access: add `~/Applications/Watch Relay.app` (⌘⇧G to type the path).
+3. Allow Watch Relay to control Mail when prompted, or under Automation › Watch Relay › Mail.
+4. `task relay:restart`, then `task macos:permissions` (or `task doctor`) until each relay grant reads OK. Both name the bundle and any missing grant.
+5. Remove the scheduler (`noon` or whatever runs `task triage`) from Full Disk Access; it no longer needs it.
+
 ### Todo app
 
 ```yaml

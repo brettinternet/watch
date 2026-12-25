@@ -100,13 +100,18 @@ export interface CollectorModule<TConfig = unknown> {
 Absorbs `../agent/src/mcp/host-bridge.ts` and unifies it with the existing `relay-herdr*` and
 `relay-mcp.ts` under one mode-0600 audit log (`.state/mcp-audit.jsonl`) and one egress scrubber:
 
-| Module     | Capability                                                                               | Gate                                                 |
-| ---------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `herdr`    | Workspace snapshots, pane read and control, blocked and long-running forwarder (`BL-37`) | macOS or Linux; explicit allowlist                   |
-| `macos`    | Argv-only JXA tools (Calendar, Reminders, Notes, Mail, Contacts, iMessage), TCC check    | macOS only; opt-in per tool group                    |
-| `presence` | Desk idle heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool     | Opt-in; sends only `active \| away` and idle seconds |
-| `repos`    | Read-only `git_inspect` with a sensitive-path denylist                                   | Allowlisted repository roots only                    |
-| `tell`     | Local notification escalation (`tell --json notify`)                                     | Opt-in                                               |
+| Module      | Capability                                                                                    | Gate                                                         |
+| ----------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `followups` | iMessage (`chat.db`) and Apple Mail stale follow-up sweeps pushed through the spool (`BL-52`) | macOS only; opt-in; grants belong to the signed relay bundle |
+| `herdr`     | Workspace snapshots, pane read and control, blocked and long-running forwarder (`BL-37`)      | macOS or Linux; explicit allowlist                           |
+| `macos`     | Argv-only JXA tools (Calendar, Reminders, Notes, Mail, Contacts, iMessage), TCC check         | macOS only; opt-in per tool group                            |
+| `presence`  | Desk idle heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool          | Opt-in; sends only `active \| away` and idle seconds         |
+| `repos`     | Read-only `git_inspect` with a sensitive-path denylist                                        | Allowlisted repository roots only                            |
+| `tell`      | Local notification escalation (`tell --json notify`)                                          | Opt-in                                                       |
+
+On macOS `task relay:install` starts the daemon through a small ad-hoc signed launcher app
+(`src/host-tools/app-bundle.ts`, ported from `../agent`) that stays the daemon's parent, so Full
+Disk Access and Automation attach to that stable bundle rather than the job scheduler.
 
 Tests move with the code: the host bridge's unauthorized-path and unsafe-argument tests come with
 each tool. Once this has soaked, `../agent` retires its host bridge (`../agent` `BL-66`).

@@ -16,8 +16,11 @@ import {
   installRelayService,
   RELAY_LAUNCHD_LABEL,
   RELAY_SYSTEMD_UNIT,
+  relayAppBundlePath,
+  relayAppExecutablePath,
   relayDaemonCheck,
   relayDaemonHealthPath,
+  relayGrantFindings,
   renderLaunchAgentPlist,
   renderSystemdUserUnit,
   restartRelayService,
@@ -183,6 +186,91 @@ test("install, restart, uninstall, and doctor health-check work argv-only on mac
   });
   expect(linuxDoctor.status).toBe("ok");
   expect(linuxDoctor.detail).toContain("systemd pid 7777");
+});
+
+test("macOS LaunchAgent starts the daemon under the relay bundle and doctor names the bundle and missing grant", () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-svc-grants-root-"));
+  const home = mkdtempSync(join(tmpdir(), "watch-svc-grants-home-"));
+  cleanup.push(root, home);
+  const runner: ServiceCommandRunner = () => ({ exitCode: 0, stdout: "", stderr: "" });
+  const bundle = relayAppBundlePath(home);
+  const launcher = relayAppExecutablePath(home);
+  const cfg = Config.parse({
+    schema_version: 2,
+    upstream: { mode: "push", inbox_url: "https://agent.example.test" },
+    host_tools: {
+      followups: { enabled: true, imessage: { personal: {} }, mail: { personal: {} } },
+    },
+  });
+  const findings = () =>
+    Object.fromEntries(
+      relayGrantFindings(root, cfg.host_tools, { platform: "darwin", home }).map((f) => [
+        f.name,
+        f,
+      ]),
+    );
+  const install = (extra: { launcher?: string }) =>
+    installRelayService({
+      root,
+      home,
+      platform: "darwin",
+      uid: 501,
+      bunBin: "/usr/local/bin/bun",
+      varlockBin: null,
+      runner,
+      ...extra,
+    });
+
+  // Installed without the launcher, grants would attach to whatever launchd started.
+  install({});
+  expect(findings()["relay bundle"]?.status).toBe("warn");
+  expect(findings()["relay bundle"]?.detail).toContain(`not ${bundle}; run task relay:install`);
+
+  const { unitPath } = install({ launcher });
+  const plist = readFileSync(unitPath, "utf8");
+  expect(plist).toContain(
+    `<array>\n    <string>${launcher}</string>\n    <string>/usr/local/bin/bun</string>`,
+  );
+  expect(plist).toContain(
+    `<key>AssociatedBundleIdentifiers</key>\n  <string>${RELAY_LAUNCHD_LABEL}</string>`,
+  );
+  expect(findings()["relay bundle"]).toEqual({
+    status: "ok",
+    name: "relay bundle",
+    detail: bundle,
+  });
+
+  writeRelayDaemonHealth(root, {
+    pid: 4242,
+    host: "home-mac",
+    started_at: "2026-06-08T15:00:00.000Z",
+    last_heartbeat_at: "2026-06-08T15:01:00.000Z",
+    services: { herdr_forward: false, presence: false, followups: true },
+    grants: [
+      {
+        grant: "full_disk_access",
+        sweep: "imessage/personal",
+        status: "denied",
+        detail: "cannot open chat.db (requires Full Disk Access): authorization denied",
+        checked_at: "2026-06-08T15:00:30.000Z",
+      },
+      {
+        grant: "mail_automation",
+        sweep: "mail/personal",
+        status: "granted",
+        detail: "read",
+        checked_at: "2026-06-08T15:00:30.000Z",
+      },
+    ],
+  });
+  const fda = findings()["relay Full Disk Access"]!;
+  expect(fda.status).toBe("warn");
+  expect(fda.detail).toContain(`grant Full Disk Access to ${bundle}`);
+  expect(findings()["relay Mail automation"]?.status).toBe("ok");
+
+  // Linux and hosts without sweeps are unchanged.
+  expect(relayGrantFindings(root, cfg.host_tools, { platform: "linux", home })).toEqual([]);
+  expect(relayGrantFindings(root, {}, { platform: "darwin", home })).toEqual([]);
 });
 
 test("relay:install detects legacy standalone Herdr forwarder services and doctor flags the pair when both are loaded", () => {

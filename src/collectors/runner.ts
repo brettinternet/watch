@@ -17,7 +17,6 @@ import type { HttpCache } from "../core/http";
 import {
   type CollectorRegistry,
   type CollectorRuntimeHooks,
-  type FollowupSweep,
   isOsPermissionError,
   type NormalizedSignal,
   normalizedToSignal,
@@ -190,7 +189,6 @@ export type RunCollectorsResult = {
   egressMetadataOnly: number;
   all: Signal[];
   unseen: Signal[];
-  followupSweeps: FollowupSweep[];
   ran: Set<string>;
   sourceCounts: Record<string, number>;
   nextSourceFailures: SourceFailures;
@@ -233,7 +231,6 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
     }
   }
 
-  const followupSweeps: FollowupSweep[] = [];
   const perSource = await Promise.all(
     entries.map(async ({ kind, instance, id, config }): Promise<NormalizedSignal[]> => {
       if (skipped.has(id)) return [];
@@ -257,7 +254,6 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
           ...(hooks ? { hooks } : {}),
         });
         const filtered = mod.prefilter ? mod.prefilter(res.signals, config) : [...res.signals];
-        if (res.followupSweep) followupSweeps.push(res.followupSweep);
         ran.add(id);
         return filtered;
       } catch (e) {
@@ -336,7 +332,6 @@ export async function runCollectors(opts: RunCollectorsOpts): Promise<RunCollect
     egressMetadataOnly: scrubbed.metadataOnly,
     all,
     unseen: unseenSignals,
-    followupSweeps,
     ran,
     sourceCounts,
     nextSourceFailures,

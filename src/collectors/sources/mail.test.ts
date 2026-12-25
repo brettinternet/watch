@@ -5,19 +5,16 @@ import { join } from "node:path";
 import { advance, type CollectCtx, prune, unseen } from "../signal";
 import {
   type AppleBodyRow,
-  type AppleRow,
   appleBodyToSignal,
   appleToSignals,
-  buildMailFollowupSweep,
   collectMail,
   isOutlookTab,
-  mailFollowupsConfigSchema,
   type OutlookRow,
   parseOutlookTime,
-  parseSender,
   rowsToSignals,
   type SeenTimes,
 } from "./mail";
+import { type AppleRow, parseSender } from "../../core/types";
 
 test("parseSender splits a name and address for VIP matching", () => {
   expect(parseSender('"Doe, Jane" <Jane.Doe@acme.com>')).toEqual({
@@ -247,95 +244,4 @@ test("collectMail warns without failing when Chrome DevTools or the Outlook tab 
     server.stop(true);
     warn.mockRestore();
   }
-});
-
-test("buildMailFollowupSweep retains read-but-unreplied mail, resolves replied mail, and filters bulk", () => {
-  const now = Date.parse("2026-11-25T18:00:00Z");
-  const hour = 3_600_000;
-  const followups = mailFollowupsConfigSchema.parse({
-    enabled: true,
-    min_age_hours: 24,
-    max_age_days: 7,
-    include_flagged: true,
-    flagged_min_age_hours: 12,
-    ignore_bulk: true,
-    max_messages: 50,
-  });
-
-  const rows: AppleRow[] = [
-    // Read 30h ago, NOT replied -> should still become a follow-up candidate!
-    {
-      id: "<read-unreplied@acme.com>",
-      subject: "Contract redlines",
-      sender: "Jane Doe <jane@acme.com>",
-      date: new Date(now - 30 * hour).toISOString(),
-      unread: false,
-      replied: false,
-      flagged: false,
-      bulk: false,
-      snippet: "Could you review section 4 by Friday?",
-    },
-    // Replied -> resolvedAnchor, not active
-    {
-      id: "<replied@acme.com>",
-      subject: "Lunch?",
-      sender: "Sam <sam@acme.com>",
-      date: new Date(now - 40 * hour).toISOString(),
-      unread: false,
-      replied: true,
-      flagged: false,
-      bulk: false,
-      snippet: "Want to grab tacos?",
-    },
-    // Bulk newsletter -> dropped
-    {
-      id: "<newsletter@example.com>",
-      subject: "Weekly digest",
-      sender: "Newsletter <newsletter@example.com>",
-      date: new Date(now - 36 * hour).toISOString(),
-      unread: true,
-      replied: false,
-      flagged: false,
-      bulk: true,
-      snippet: "Top 10 links",
-    },
-    // Flagged bulk item aged 14h -> kept because flagged bypasses bulk & uses 12h threshold
-    {
-      id: "<flagged-receipt@example.com>",
-      subject: "Action required: invoice",
-      sender: "Billing <billing@example.com>",
-      date: new Date(now - 14 * hour).toISOString(),
-      unread: false,
-      replied: false,
-      flagged: true,
-      bulk: true,
-      snippet: "Please confirm wire details",
-    },
-    // Fresh non-flagged human email aged 3h -> activeAnchor, not yet candidate
-    {
-      id: "<fresh@acme.com>",
-      subject: "Quick question",
-      sender: "Pat <pat@acme.com>",
-      date: new Date(now - 3 * hour).toISOString(),
-      unread: true,
-      replied: false,
-      flagged: false,
-      bulk: false,
-    },
-  ];
-
-  const sweep = buildMailFollowupSweep({ name: "personal", rows, followups, now });
-  expect(sweep.complete).toBe(true);
-  expect(sweep.candidates.map((c) => c.anchorKey)).toEqual([
-    "mail:personal:<flagged-receipt@example.com>",
-    "mail:personal:<read-unreplied@acme.com>",
-  ]);
-  expect(sweep.activeAnchors).toEqual([
-    "mail:personal:<flagged-receipt@example.com>",
-    "mail:personal:<fresh@acme.com>",
-    "mail:personal:<read-unreplied@acme.com>",
-  ]);
-  expect(sweep.resolvedAnchors).toEqual([
-    { anchorKey: "mail:personal:<replied@acme.com>", reason: "replied in Mail" },
-  ]);
 });

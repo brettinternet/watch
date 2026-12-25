@@ -3,6 +3,8 @@
  * Trigger and verify macOS TCC (Automation, Files & Folders, Full Disk Access)
  * permissions for enabled `relay.macos` integrations ahead of time (`task macos:permissions`).
  * Strictly read-only, non-destructive JXA count probes (never returns personal content).
+ * Also reports the relay daemon's follow-up sweep grants, which belong to the signed relay
+ * bundle rather than this terminal, naming exactly what to grant to which bundle.
  */
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
@@ -10,6 +12,7 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadConfig } from "../core/config";
+import { relayGrantFindings } from "../core/relay-service";
 import type { MacosConfig } from "./macos";
 import "./registry";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner";
@@ -256,19 +259,27 @@ if (import.meta.main) {
 
   const cfg = loadConfig(root);
   const targets = buildMacosPermissionTargets(cfg.host_tools.macos, { includeAll });
-  if (targets.length === 0) {
-    console.log("No relay.macos integrations enabled (pass --all to probe all macOS targets).");
+  const relay = relayGrantFindings(root, cfg.host_tools);
+  if (targets.length === 0 && relay.length === 0) {
+    console.log(
+      "No relay.macos integrations or host_tools.followups sweeps enabled (pass --all to probe all macOS targets).",
+    );
     process.exit(0);
   }
 
-  const results = await runMacosPermissionProbes(targets);
+  const results = targets.length ? await runMacosPermissionProbes(targets) : [];
   if (jsonOut) {
-    console.log(JSON.stringify(results, null, 2));
+    console.log(JSON.stringify({ probes: results, relay_daemon: relay }, null, 2));
   } else {
     for (const r of results) {
       console.log(`[${r.status.toUpperCase()}] ${r.label}: ${r.detail}`);
     }
+    for (const f of relay) {
+      console.log(`[${f.status === "ok" ? "OK" : "MISSING"}] ${f.name}: ${f.detail}`);
+    }
   }
-  const hasFailure = results.some((r) => r.status === "denied" || r.status === "error");
+  const hasFailure =
+    results.some((r) => r.status === "denied" || r.status === "error") ||
+    relay.some((f) => f.status !== "ok");
   process.exit(hasFailure ? 1 : 0);
 }

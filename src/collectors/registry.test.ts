@@ -24,7 +24,7 @@ import {
   scrubNormalizedSignals,
 } from "./runner";
 
-const EXPECTED_18_KINDS = [
+const EXPECTED_17_KINDS = [
   "slack",
   "github",
   "linear",
@@ -32,7 +32,6 @@ const EXPECTED_18_KINDS = [
   "betterstack",
   "rootly",
   "mail",
-  "imessage",
   "usps",
   "weather",
   "traffic",
@@ -53,7 +52,6 @@ const EXPECTED_SECRET_PREFIXES: Record<string, string | undefined> = {
   betterstack: "BETTERSTACK_",
   rootly: "ROOTLY_",
   mail: undefined,
-  imessage: undefined,
   usps: undefined,
   weather: undefined,
   traffic: "TRAFFIC_",
@@ -68,11 +66,11 @@ const EXPECTED_SECRET_PREFIXES: Record<string, string | undefined> = {
 
 const FORBIDDEN_TRUST_KEYS = ["trust", "taint", "trusted", "trustProfile", "trust_profile"];
 
-test("all 18 built-in sources self-register with Zod configSchema, secretEnvPrefix, and schedules", () => {
-  expect(BUILTIN_COLLECTORS.length).toBe(18);
-  expect(collectorRegistry.kinds()).toEqual([...EXPECTED_18_KINDS]);
+test("all 17 built-in sources self-register with Zod configSchema, secretEnvPrefix, and schedules", () => {
+  expect(BUILTIN_COLLECTORS.length).toBe(17);
+  expect(collectorRegistry.kinds()).toEqual([...EXPECTED_17_KINDS]);
 
-  for (const kind of EXPECTED_18_KINDS) {
+  for (const kind of EXPECTED_17_KINDS) {
     const mod = collectorRegistry.require(kind);
     expect(mod.kind).toBe(kind);
     expect(typeof mod.configSchema.safeParse).toBe("function");
@@ -566,7 +564,7 @@ test("adding a new collector requires only its module and one registry entry", a
 test("OS permission errors warn without failing the run or holding a failure streak", async () => {
   const testReg = new CollectorRegistry({ syncConfigSchemas: false });
   testReg.register({
-    kind: "imessage",
+    kind: "usps",
     configSchema: z.object(CommonSourceFields),
     async collect() {
       throw new Error("authorization denied");
@@ -603,7 +601,7 @@ test("OS permission errors warn without failing the run or holding a failure str
   const cfg = Config.parse({
     schema_version: 2,
     collectors: {
-      imessage: { personal: {} },
+      usps: { personal: {} },
       mail: { personal: { client: "apple" } },
       slack: { acme: {} },
     },
@@ -618,12 +616,12 @@ test("OS permission errors warn without failing the run or holding a failure str
     cursors: {},
     minTs: "1780900000",
     since: "2026-06-08T00:00:00.000Z",
-    prevSourceFailures: { "imessage/personal": 5 },
+    prevSourceFailures: { "usps/personal": 5 },
   });
   expect(first.hardFailures).toEqual([]);
   expect(first.nextSourceFailures).toEqual({});
   expect(first.transientWarnings).toHaveLength(2);
-  expect(first.transientWarnings.some((w) => w.includes("imessage/personal"))).toBe(true);
+  expect(first.transientWarnings.some((w) => w.includes("usps/personal"))).toBe(true);
   expect(first.transientWarnings.some((w) => w.includes("mail/personal"))).toBe(true);
   expect(first.ran.has("slack/acme")).toBe(true);
   expect(first.unseen).toHaveLength(1);

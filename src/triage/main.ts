@@ -32,14 +32,10 @@ import type { HttpCache } from "../core/http";
 import { type ConsumerLease, formatLease, readLease } from "../core/lease";
 import { formatPause, type PauseState, readPause } from "../core/pause";
 import {
-  type AgentInboxFollowupCandidateEvent,
-  type AgentInboxFollowupSyncEvent,
   type AgentInboxSignalEvent,
   type AgentInboxUpdateEvent,
   buildBriefingInboxEvent,
   buildEmergencyPassthroughNotification,
-  buildFollowupCandidateEventWithEgress,
-  buildFollowupSyncEventWithEgress,
   buildRelaySnapshotWithEgress,
   buildSignalEventWithEgress,
   effectivePassthroughPriority,
@@ -71,7 +67,6 @@ import { refreshOwners } from "../collectors/owners";
 import {
   type CollectorRuntimeHooks,
   collectorRegistry,
-  type FollowupSweep,
   isOsPermissionError,
 } from "../collectors/registry";
 import { advanceCursors, readCursors, runCollectors } from "../collectors/runner";
@@ -233,7 +228,6 @@ export type CollectResult = {
   unseen: Signal[];
   fresh: Signal[];
   dropped: Signal[];
-  followupSweeps: FollowupSweep[];
   totalNew: number;
   truncated: number;
   ran: Set<string>;
@@ -275,7 +269,6 @@ export async function collectPhase(opts: {
       unseen: result.unseen,
       fresh: capped.signals,
       dropped: capped.dropped,
-      followupSweeps: result.followupSweeps,
       totalNew: result.unseen.length,
       truncated: capped.truncated,
       ran: result.ran,
@@ -347,7 +340,6 @@ export async function collectPhase(opts: {
     unseen: unseenSignals,
     fresh: capped.signals,
     dropped: capped.dropped,
-    followupSweeps: [],
     totalNew: unseenSignals.length,
     truncated: capped.truncated,
     ran,
@@ -1299,7 +1291,6 @@ async function run(
     const nodeId = relayHost(cfg.node);
     const token = relayToken(cfg.upstream, runEnv);
     const events: AgentInboxSignalEvent[] = [];
-    const followupEvents: (AgentInboxFollowupCandidateEvent | AgentInboxFollowupSyncEvent)[] = [];
     const extraEvents: AgentInboxUpdateEvent[] = [];
     const redactions: RedactionCounts = {};
     let blockedCount = 0;
@@ -1309,18 +1300,6 @@ async function run(
       mergeRedactions(redactions, built.redactions);
       if (built.event) events.push(built.event);
       else if (built.mode === "block") blockedCount++;
-    }
-
-    for (const sweep of collected.followupSweeps) {
-      for (const candidate of sweep.candidates) {
-        const built = buildFollowupCandidateEventWithEgress(candidate, { nodeId, egress });
-        mergeRedactions(redactions, built.redactions);
-        if (built.event) followupEvents.push(built.event);
-        else if (built.mode === "block") blockedCount++;
-      }
-      const sync = buildFollowupSyncEventWithEgress(sweep, { nodeId, egress });
-      if (sync.event) followupEvents.push(sync.event);
-      else if (sync.mode === "block") blockedCount++;
     }
 
     // In push-only mode (`!standalone_triage.enabled`), also forward loud triggers and due
@@ -1397,7 +1376,6 @@ async function run(
 
     const outboundEvents: ({ idempotency_key: string } & Record<string, unknown>)[] = [
       ...events,
-      ...followupEvents,
       ...extraEvents,
     ];
     let deliveredCount = 0;
