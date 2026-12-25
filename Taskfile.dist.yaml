@@ -304,7 +304,10 @@ tasks:
           sh -ec '
             apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null
             mkdir -p /tmp/work
-            tar -C /work --exclude=node_modules --exclude=.git --exclude=.state -cf - . | tar -C /tmp/work -xf -
+            tar -C /work \
+              --exclude=node_modules --exclude=.git --exclude=.state --exclude=.worktrees \
+              --exclude=.env.local --exclude=relay.local.yaml --exclude=triage.local.md --exclude=.noon.vars \
+              -cf - . | tar -C /tmp/work -xf -
             bun install --frozen-lockfile
             bun x tsc
             bun test
