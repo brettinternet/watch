@@ -429,8 +429,19 @@ export function installRelayService(opts: ServiceManageOptions): {
       ...(opts.launcher ? { launcher: opts.launcher } : {}),
     });
     writeFileSync(unitPath, plist, { mode: 0o644 });
-    runner(["launchctl", "bootout", target]);
-    const boot = runner(["launchctl", "bootstrap", domain, unitPath]);
+    const bootout = runner(["launchctl", "bootout", target]);
+    // launchctl bootout tears down the previous job asynchronously on macOS, so an immediate
+    // bootstrap can transiently fail with exit 5 (EIO) while the old service is still unloading.
+    let boot = runner(["launchctl", "bootstrap", domain, unitPath]);
+    const retryDelayMs = opts.runner ? 0 : 200;
+    for (
+      let attempt = 0;
+      bootout.exitCode === 0 && boot.exitCode === 5 && attempt < 15;
+      attempt++
+    ) {
+      if (retryDelayMs > 0) Bun.sleepSync(retryDelayMs);
+      boot = runner(["launchctl", "bootstrap", domain, unitPath]);
+    }
     if (boot.exitCode !== 0) {
       throw new Error(
         `launchctl bootstrap failed: ${boot.stderr.trim() || `exit ${boot.exitCode}`}`,

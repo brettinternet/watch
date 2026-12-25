@@ -397,3 +397,32 @@ test("relay:install detects legacy standalone Herdr forwarder services and docto
   expect(linuxBothLoaded.status).toBe("warn");
   expect(linuxBothLoaded.detail).toContain("watch-herdr-forward.service");
 });
+
+test("macOS relay:install retries transient launchctl bootstrap exit 5 after bootout", () => {
+  const root = mkdtempSync(join(tmpdir(), "watch-svc-retry-root-"));
+  const home = mkdtempSync(join(tmpdir(), "watch-svc-retry-home-"));
+  cleanup.push(root, home);
+
+  let bootstrapCalls = 0;
+  const runner: ServiceCommandRunner = (argv) => {
+    if (argv[1] === "bootstrap") {
+      bootstrapCalls += 1;
+      if (bootstrapCalls < 3) {
+        return { exitCode: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" };
+      }
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+
+  const res = installRelayService({
+    root,
+    home,
+    platform: "darwin",
+    uid: 501,
+    bunBin: "/usr/local/bin/bun",
+    varlockBin: null,
+    runner,
+  });
+  expect(res.manager).toBe("launchd");
+  expect(bootstrapCalls).toBe(3);
+});
