@@ -139,7 +139,7 @@ tasks:
       fi
 
   relay:install:
-    desc: Install and start the LaunchAgent (macOS, via the signed Watch Relay.app launcher) or systemd user service (Linux) for the host relay daemon
+    desc: Install and start the LaunchAgent (macOS, via the signed Agent Relay.app launcher) or systemd user service (Linux) for the host relay daemon
     vars:
       PRIMARY:
         sh: dirname "$(git rev-parse --path-format=absolute --git-common-dir)"

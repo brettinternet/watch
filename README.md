@@ -391,11 +391,11 @@ host_tools:
 
 The names (`personal`) become the anchor and source names, so keep the ones you used before. These blocks replace `collectors.imessage` and `collectors.mail.<name>.followups`; config validation names the move.
 
-`task relay:install` starts the daemon through `~/Applications/Watch Relay.app`, a small ad-hoc signed launcher that stays the daemon's parent, so macOS charges Full Disk Access and Automation to the bundle instead of the scheduler, Bun, or varlock. Reinstalling reuses an unchanged bundle byte for byte, so grants survive upgrades; rerun `task relay:install` after a Bun or varlock upgrade.
+`task relay:install` starts the daemon through `~/Applications/Agent Relay.app`, a small ad-hoc signed launcher that stays the daemon's parent, so macOS charges Full Disk Access and Automation to the bundle instead of the scheduler, Bun, or varlock. Reinstalling reuses an unchanged bundle byte for byte, so grants survive upgrades; rerun `task relay:install` after a Bun or varlock upgrade.
 
 1. `task relay:install`
-2. System Settings › Privacy & Security › Full Disk Access: add `~/Applications/Watch Relay.app` (⌘⇧G to type the path).
-3. Allow Watch Relay to control Mail when prompted, or under Automation › Watch Relay › Mail.
+2. System Settings › Privacy & Security › Full Disk Access: add `~/Applications/Agent Relay.app` (⌘⇧G to type the path).
+3. Allow Agent Relay to control Mail when prompted, or under Automation › Agent Relay › Mail.
 4. `task relay:restart`, then `task macos:permissions` (or `task doctor`) until each relay grant reads OK. Both name the bundle and any missing grant.
 5. Remove the scheduler (`noon` or whatever runs `task triage`) from Full Disk Access; it no longer needs it.
 

@@ -21,7 +21,7 @@ import type { Config } from "./config";
 export const RELAY_LAUNCHD_LABEL = "com.local.watch.relay";
 export const RELAY_SYSTEMD_UNIT = "watch-relay.service";
 /** Signed launcher app the macOS LaunchAgent starts; Full Disk Access and Automation grants belong to it. */
-export const RELAY_APP_NAME = "Watch Relay";
+export const RELAY_APP_NAME = "Agent Relay";
 export const RELAY_BUNDLE_ID = RELAY_LAUNCHD_LABEL;
 
 export const relayAppBundlePath = (home = homedir()): string =>

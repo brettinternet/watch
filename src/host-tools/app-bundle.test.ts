@@ -24,7 +24,7 @@ function treeHashes(dir: string): Record<string, string> {
 
 describe("relay launcher .app bundle", () => {
   it("rejects unsafe app names with path separators or traversal", () => {
-    expect(validateAppName("Watch Relay")).toBe("Watch Relay");
+    expect(validateAppName("Agent Relay")).toBe("Agent Relay");
     expect(() => validateAppName("../evil")).toThrow(/Invalid macOS app name/);
     expect(() => validateAppName("foo/bar")).toThrow(/Invalid macOS app name/);
     expect(() => validateAppName("bad..name")).toThrow(/Invalid macOS app name/);
@@ -32,8 +32,8 @@ describe("relay launcher .app bundle", () => {
   });
 
   it("renders background-only Info.plist with matching executable and bundle id", () => {
-    const xml = renderAppInfoPlist({ appName: "Watch Relay", bundleId: "com.local.watch.relay" });
-    expect(xml).toContain("<key>CFBundleExecutable</key>\n  <string>Watch Relay</string>");
+    const xml = renderAppInfoPlist({ appName: "Agent Relay", bundleId: "com.local.watch.relay" });
+    expect(xml).toContain("<key>CFBundleExecutable</key>\n  <string>Agent Relay</string>");
     expect(xml).toContain(
       "<key>CFBundleIdentifier</key>\n  <string>com.local.watch.relay</string>",
     );
@@ -54,7 +54,7 @@ describe("relay launcher .app bundle", () => {
         return { code: 0, stdout: "", stderr: "" };
       };
       const opts = {
-        appName: "Watch Relay",
+        appName: "Agent Relay",
         bundleId: "com.local.watch.test",
         applicationsDir: appsDir,
         runSync,
@@ -81,7 +81,7 @@ describe("relay launcher .app bundle", () => {
       const appsDir = await mkdtemp(join(tmpdir(), "watch-app-bundle-test-"));
       try {
         const opts = {
-          appName: "Watch Relay",
+          appName: "Agent Relay",
           bundleId: "com.local.watch.test",
           applicationsDir: appsDir,
         };
