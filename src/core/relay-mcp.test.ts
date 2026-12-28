@@ -828,6 +828,49 @@ test("relay-server starts with only core and host-tools when triage tools are di
   }
 });
 
+test("relay-server still exposes collector and calendar tools on push nodes with standalone_triage disabled", async () => {
+  const dir = seedPrimary(
+    JSON.stringify({
+      upstream: { mode: "push", inbox_url: "https://agent.example.com" },
+      standalone_triage: { enabled: false },
+      collectors: {
+        slack: {
+          acme: { url: "https://acme.slack.com" },
+        },
+      },
+    }),
+  );
+  const relayScript = resolve(import.meta.dir, "../relay-server.ts");
+  const baseEnv = {
+    PATH: process.env.PATH ?? "",
+    HOME: process.env.HOME ?? "",
+    SLACK_ACME_XOXC_TOKEN: "xoxc-test-token",
+    SLACK_ACME_XOXD_TOKEN: "xoxd-test-token",
+  };
+
+  try {
+    const client = new Client({ name: "push-collectors-test", version: "1" });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [relayScript, dir],
+      env: baseEnv,
+      stderr: "pipe",
+    });
+    try {
+      await client.connect(transport, { timeout: 10_000 });
+      const toolNames = (await client.listTools()).tools.map((t) => t.name);
+      expect(toolNames).toContain("status");
+      expect(toolNames).toContain("inbox_recent");
+      expect(toolNames).toContain("standup_report");
+      expect(toolNames).toContain("calendar_agenda");
+    } finally {
+      await client.close().catch(() => {});
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("documented hub SSH command in README.md starts the relay MCP over stdio", async () => {
   const repoRoot = resolve(import.meta.dir, "../..");
   const readme = readFileSync(join(repoRoot, "README.md"), "utf8");

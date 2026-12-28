@@ -1,8 +1,9 @@
 /**
  * Composition root for the unified host relay stdio MCP server (`task relay:mcp`).
  * Statically loads only the zero-LLM `core` MCP proxy gateway and `host-tools` (Herdr, macOS,
- * repos, Tell). Optional `triage` and `collectors` tools are dynamically imported only when
- * triage tools are enabled (`standalone_triage.enabled !== false` and `--no-triage` unset).
+ * repos, Tell). Optional `triage` and `collectors` tools are dynamically imported when `--no-triage`
+ * is unset and the node runs standalone triage, configures collectors, enables relay actions, or
+ * enables follow-up sweeps.
  */
 import { resolve } from "node:path";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -44,10 +45,21 @@ export type HostRelayServerOptions = {
 export type RelayServerOptions = Omit<HostRelayServerOptions, "registerExtraTools"> &
   RelayTriageOptions;
 
+function hasConfiguredCollectors(cfg: Config): boolean {
+  return Object.values(cfg.collectors).some(
+    (instances) => Boolean(instances) && Object.keys(instances).length > 0,
+  );
+}
+
 /** Whether the relay MCP server should load optional triage and collector tools. */
 export function isTriageToolsEnabled(cfg: Config, noTriage?: boolean): boolean {
   if (noTriage) return false;
-  return cfg.standalone_triage.enabled !== false;
+  if (cfg.standalone_triage.enabled !== false) return true;
+  if (hasConfiguredCollectors(cfg)) return true;
+  if (cfg.upstream.actions && cfg.upstream.actions.mode !== "disabled") return true;
+  const followups = cfg.host_tools.followups as { enabled?: boolean } | undefined;
+  if (followups?.enabled === true) return true;
+  return false;
 }
 
 /**
