@@ -12,7 +12,7 @@
  * relay daemon's signed app bundle (`src/host-tools/app-bundle.ts`), not the job scheduler.
  */
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -23,7 +23,6 @@ import type {
   FollowupSweepPayloadInput,
 } from "../core/relay";
 import { clip } from "../core/types";
-import { type CommandRunner, runJxa } from "./runner";
 
 /** Nanoseconds/milliseconds offset between Unix epoch (1970-01-01) and Apple Core Data epoch (2001-01-01). */
 export const APPLE_EPOCH_OFFSET_MS = 978_307_200_000;
@@ -47,7 +46,7 @@ export const imessageConfigSchema = z
     ignore_shortcodes: z.boolean().default(true),
     /** Count your own tapback reaction (love/like/dislike/laugh/emphasize/question) as handling an incoming message. */
     tapback_resolves: z.boolean().default(true),
-    /** Resolve phone/email handles to display names via macOS Contacts (best-effort, cached per run). */
+    /** Resolve candidate phone/email handles via macOS AddressBook SQLite (lazy, best-effort). */
     resolve_contacts: z.boolean().default(true),
     /** Maximum distinct active chats scanned per sweep (controls `complete` flag). */
     max_chats: z.number().int().positive().max(500).default(100),
@@ -197,17 +196,29 @@ function resolveDisplayName(handle: string | null, contacts: ReadonlyMap<string,
   return mapped || handle;
 }
 
-/** Pure thread evaluator: transforms joined `chat.db` rows into an age-gated follow-up sweep. */
-export function evaluateIMessageThreads(opts: {
+type CandidateThread = {
+  anchorKey: string;
+  isGroup: boolean;
+  displayName: string;
+  latestReal: ChatDbRow;
+  firstUnanswered: ChatDbRow;
+  streak: ChatDbRow[];
+  tailContext: ChatDbRow[];
+};
+
+type AnalyzedThreads = {
+  candidateThreads: CandidateThread[];
+  activeAnchors: string[];
+  resolvedAnchors: FollowupResolvedAnchorInput[];
+};
+
+function analyzeIMessageThreads(opts: {
   instance: string;
   rows: readonly ChatDbRow[];
   config: IMessageSweepConfig;
   now: number;
-  contacts?: ReadonlyMap<string, string>;
-  truncated?: boolean;
-}): FollowupSweepPayloadInput {
+}): AnalyzedThreads {
   const { instance, rows, config, now } = opts;
-  const contacts = opts.contacts ?? new Map<string, string>();
   const minAgeMs = config.min_age_hours * HOUR_MS;
   const maxAgeMs = config.max_age_days * DAY_MS;
   const cutoffMs = now - maxAgeMs;
@@ -222,7 +233,7 @@ export function evaluateIMessageThreads(opts: {
     else byChat.set(row.chatGuid, [row]);
   }
 
-  const candidates: FollowupCandidatePayloadInput[] = [];
+  const candidateThreads: CandidateThread[] = [];
   const activeAnchors: string[] = [];
   const resolvedAnchors: FollowupResolvedAnchorInput[] = [];
 
@@ -285,12 +296,6 @@ export function evaluateIMessageThreads(opts: {
       if (streak.every((m) => isOtpLikeText(m.text ?? ""))) continue;
     }
 
-    const authorName = resolveDisplayName(latestReal.handle, contacts);
-    const channelName = isGroup
-      ? displayName ||
-        [...new Set(streak.map((m) => resolveDisplayName(m.handle, contacts)))].join(", ")
-      : authorName;
-
     // Unanswered thread inside window → always in `activeAnchors` so younger unanswered threads
     // don't falsely auto-close if previously tracked.
     activeAnchors.push(anchorKey);
@@ -298,7 +303,56 @@ export function evaluateIMessageThreads(opts: {
     const ageMs = now - latestReal.dateMs;
     if (ageMs < minAgeMs) continue;
 
-    const tailContext = realMessages.slice(-config.context_messages);
+    candidateThreads.push({
+      anchorKey,
+      isGroup,
+      displayName,
+      latestReal,
+      firstUnanswered,
+      streak,
+      tailContext: realMessages.slice(-config.context_messages),
+    });
+  }
+
+  return { candidateThreads, activeAnchors, resolvedAnchors };
+}
+
+function collectCandidateHandleKeys(candidateThreads: readonly CandidateThread[]): Set<string> {
+  const keys = new Set<string>();
+  const add = (handle: string | null) => {
+    if (!handle) return;
+    const key = normalizeHandleKey(handle);
+    if (key) keys.add(key);
+  };
+  for (const thread of candidateThreads) {
+    add(thread.latestReal.handle);
+    for (const msg of thread.streak) {
+      if (!msg.isFromMe) add(msg.handle);
+    }
+    for (const msg of thread.tailContext) {
+      if (!msg.isFromMe) add(msg.handle);
+    }
+  }
+  return keys;
+}
+
+function formatIMessageSweep(opts: {
+  instance: string;
+  analysis: AnalyzedThreads;
+  now: number;
+  contacts: ReadonlyMap<string, string>;
+  truncated?: boolean;
+}): FollowupSweepPayloadInput {
+  const { instance, analysis, now, contacts } = opts;
+  const candidates: FollowupCandidatePayloadInput[] = analysis.candidateThreads.map((thread) => {
+    const { anchorKey, isGroup, displayName, latestReal, firstUnanswered, streak, tailContext } =
+      thread;
+    const authorName = resolveDisplayName(latestReal.handle, contacts);
+    const channelName = isGroup
+      ? displayName ||
+        [...new Set(streak.map((m) => resolveDisplayName(m.handle, contacts)))].join(", ")
+      : authorName;
+
     const contextLines = tailContext.map((m) => {
       const who = m.isFromMe ? "Me" : resolveDisplayName(m.handle, contacts);
       const when = new Date(m.dateMs).toISOString().slice(0, 16).replace("T", " ");
@@ -309,7 +363,7 @@ export function evaluateIMessageThreads(opts: {
     const tags = ["imessage", "stale_unanswered", isGroup ? "group_chat" : "direct_message"];
     if (!latestReal.isRead) tags.push("unread");
 
-    candidates.push({
+    return {
       anchorKey,
       sourceKind: "imessage",
       instance,
@@ -321,12 +375,14 @@ export function evaluateIMessageThreads(opts: {
       lastActivityAt: new Date(latestReal.dateMs).toISOString(),
       urgencyHint: "normal",
       tags,
-    });
-  }
+    };
+  });
 
   candidates.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-  activeAnchors.sort();
-  resolvedAnchors.sort((a, b) => a.anchorKey.localeCompare(b.anchorKey));
+  const activeAnchors = [...analysis.activeAnchors].sort();
+  const resolvedAnchors = [...analysis.resolvedAnchors].sort((a, b) =>
+    a.anchorKey.localeCompare(b.anchorKey),
+  );
 
   return {
     sourceKind: "imessage",
@@ -337,6 +393,30 @@ export function evaluateIMessageThreads(opts: {
     syncedAt: new Date(now).toISOString(),
     complete: !opts.truncated,
   };
+}
+
+/** Pure thread evaluator: transforms joined `chat.db` rows into an age-gated follow-up sweep. */
+export function evaluateIMessageThreads(opts: {
+  instance: string;
+  rows: readonly ChatDbRow[];
+  config: IMessageSweepConfig;
+  now: number;
+  contacts?: ReadonlyMap<string, string>;
+  truncated?: boolean;
+}): FollowupSweepPayloadInput {
+  const analysis = analyzeIMessageThreads({
+    instance: opts.instance,
+    rows: opts.rows,
+    config: opts.config,
+    now: opts.now,
+  });
+  return formatIMessageSweep({
+    instance: opts.instance,
+    analysis,
+    now: opts.now,
+    contacts: opts.contacts ?? new Map<string, string>(),
+    truncated: opts.truncated,
+  });
 }
 
 /**
@@ -459,40 +539,133 @@ export function readChatDbRows(
   }
 }
 
-const JXA_CONTACTS_MAP = `
-function run() {
-  const Contacts = Application("Contacts");
-  const out = {};
-  const people = Contacts.people();
-  for (let i = 0; i < people.length; i++) {
-    try {
-      const p = people[i];
-      const name = String(p.name() || "").trim();
-      if (!name) continue;
-      const phones = p.phones();
-      for (let j = 0; j < phones.length; j++) {
-        const v = String(phones[j].value() || "").replace(/\\D/g, "");
-        if (v.length >= 10) out[v.slice(-10)] = name;
-        else if (v) out[v] = name;
-      }
-      const emails = p.emails();
-      for (let j = 0; j < emails.length; j++) {
-        const e = String(emails[j].value() || "").trim().toLowerCase();
-        if (e) out[e] = name;
-      }
-    } catch (e) {}
-  }
-  return JSON.stringify(out);
+export function defaultAddressBookDir(): string {
+  return join(homedir(), "Library", "Application Support", "AddressBook");
 }
-`;
 
-async function loadMacosContactsMap(runner: CommandRunner): Promise<Map<string, string>> {
-  try {
-    const parsed = await runJxa<Record<string, string> | null>(runner, JXA_CONTACTS_MAP, {}, 8_000);
-    return new Map(Object.entries(parsed ?? {}));
-  } catch {
-    return new Map();
+function listAddressBookDbPaths(addressBookDir: string): string[] {
+  const paths: string[] = [];
+  const sourcesDir = join(addressBookDir, "Sources");
+  if (existsSync(sourcesDir)) {
+    try {
+      for (const source of readdirSync(sourcesDir)) {
+        const sourceDir = join(sourcesDir, source);
+        try {
+          for (const file of readdirSync(sourceDir)) {
+            if (file.endsWith(".abcddb")) paths.push(join(sourceDir, file));
+          }
+        } catch {
+          // Ignore non-directory or unreadable source entries.
+        }
+      }
+    } catch {
+      // Ignore unreadable Sources directory.
+    }
   }
+  if (existsSync(addressBookDir)) {
+    try {
+      for (const file of readdirSync(addressBookDir)) {
+        if (file.endsWith(".abcddb")) paths.push(join(addressBookDir, file));
+      }
+    } catch {
+      // Ignore unreadable AddressBook directory.
+    }
+  }
+  return paths;
+}
+
+type AddressBookNameRow = {
+  first_name: string | null;
+  last_name: string | null;
+  nickname: string | null;
+  organization: string | null;
+  display_flags: number | null;
+  value: string | null;
+};
+
+function formatAddressBookName(row: AddressBookNameRow): string {
+  const person = [row.first_name?.trim(), row.last_name?.trim()].filter(Boolean).join(" ");
+  const org = row.organization?.trim() ?? "";
+  const nick = row.nickname?.trim() ?? "";
+  // Bit 0 of ZDISPLAYFLAGS is kABShowAsCompany in Apple's AddressBook schema.
+  if (((row.display_flags ?? 0) & 1) === 1 && org) return org;
+  return person || org || nick;
+}
+
+/**
+ * Resolves only the requested normalized phone/email handle keys from macOS AddressBook SQLite
+ * databases (`*.abcddb`) strictly read-only. Reuses the relay bundle's Full Disk Access and never
+ * launches `Contacts.app` via Apple Events. Best-effort: returns partial/empty results on error.
+ */
+export function readAddressBookContacts(
+  neededKeys: ReadonlySet<string>,
+  addressBookDir: string = defaultAddressBookDir(),
+): Map<string, string> {
+  const resolved = new Map<string, string>();
+  if (neededKeys.size === 0) return resolved;
+
+  const needEmail = [...neededKeys].some((k) => k.includes("@"));
+  const needPhone = [...neededKeys].some((k) => !k.includes("@"));
+
+  for (const dbPath of listAddressBookDbPaths(addressBookDir)) {
+    if (resolved.size >= neededKeys.size) break;
+    let db: Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true });
+      if (needPhone) {
+        const phoneRows = db
+          .query<AddressBookNameRow, []>(
+            `SELECT
+               r.ZFIRSTNAME AS first_name,
+               r.ZLASTNAME AS last_name,
+               r.ZNICKNAME AS nickname,
+               r.ZORGANIZATION AS organization,
+               r.ZDISPLAYFLAGS AS display_flags,
+               p.ZFULLNUMBER AS value
+             FROM ZABCDPHONENUMBER p
+             JOIN ZABCDRECORD r ON r.Z_PK = p.ZOWNER
+             WHERE p.ZFULLNUMBER IS NOT NULL AND p.ZFULLNUMBER != ''`,
+          )
+          .all();
+        for (const row of phoneRows) {
+          if (!row.value) continue;
+          const key = normalizeHandleKey(row.value);
+          if (!neededKeys.has(key) || resolved.has(key)) continue;
+          const name = formatAddressBookName(row);
+          if (name) resolved.set(key, name);
+        }
+      }
+      if (needEmail && resolved.size < neededKeys.size) {
+        const emailRows = db
+          .query<AddressBookNameRow, []>(
+            `SELECT
+               r.ZFIRSTNAME AS first_name,
+               r.ZLASTNAME AS last_name,
+               r.ZNICKNAME AS nickname,
+               r.ZORGANIZATION AS organization,
+               r.ZDISPLAYFLAGS AS display_flags,
+               COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) AS value
+             FROM ZABCDEMAILADDRESS e
+             JOIN ZABCDRECORD r ON r.Z_PK = e.ZOWNER
+             WHERE COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) IS NOT NULL
+               AND COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) != ''`,
+          )
+          .all();
+        for (const row of emailRows) {
+          if (!row.value) continue;
+          const key = normalizeHandleKey(row.value);
+          if (!neededKeys.has(key) || resolved.has(key)) continue;
+          const name = formatAddressBookName(row);
+          if (name) resolved.set(key, name);
+        }
+      }
+    } catch {
+      // Best-effort: skip unreadable or schema-mismatched AddressBook databases.
+    } finally {
+      db?.close();
+    }
+  }
+  return resolved;
 }
 
 export function defaultChatDbPath(): string {
@@ -503,21 +676,30 @@ export function defaultChatDbPath(): string {
 export async function sweepIMessage(opts: {
   instance: string;
   config: IMessageSweepConfig;
-  runner: CommandRunner;
   now: number;
+  addressBookDir?: string;
 }): Promise<FollowupSweepPayloadInput> {
   const { rows, truncated } = readChatDbRows(opts.config.db_path ?? defaultChatDbPath(), {
     now: opts.now,
     maxAgeDays: opts.config.max_age_days,
     maxChats: opts.config.max_chats,
   });
-  const contacts = opts.config.resolve_contacts
-    ? await loadMacosContactsMap(opts.runner)
-    : new Map<string, string>();
-  return evaluateIMessageThreads({
+  const analysis = analyzeIMessageThreads({
     instance: opts.instance,
     rows,
     config: opts.config,
+    now: opts.now,
+  });
+  const contacts =
+    opts.config.resolve_contacts && analysis.candidateThreads.length > 0
+      ? readAddressBookContacts(
+          collectCandidateHandleKeys(analysis.candidateThreads),
+          opts.addressBookDir,
+        )
+      : new Map<string, string>();
+  return formatIMessageSweep({
+    instance: opts.instance,
+    analysis,
     now: opts.now,
     contacts,
     truncated,

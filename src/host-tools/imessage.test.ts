@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,8 +11,15 @@ import {
   imessageConfigSchema,
   isAutomatedHandle,
   isOtpLikeText,
+  readAddressBookContacts,
   readChatDbRows,
+  sweepIMessage,
 } from "./imessage";
+
+const cleanup: string[] = [];
+afterEach(() => {
+  while (cleanup.length) rmSync(cleanup.pop()!, { recursive: true, force: true });
+});
 
 /** Builds a realistic Apple NSAttributedString typedstream blob for tests. */
 function makeTypedStreamBlob(text: string): Buffer {
@@ -228,6 +235,7 @@ test("evaluateIMessageThreads age-gates unanswered threads and detects reply/tap
 
 test("readChatDbRows reads SQLite chat.db including attributedBody and detects truncation", () => {
   const dir = mkdtempSync(join(tmpdir(), "watch-imessage-"));
+  cleanup.push(dir);
   const dbPath = join(dir, "chat.db");
   const now = Date.parse("2026-11-25T18:00:00Z");
   const db = new Database(dbPath, { create: true });
@@ -273,4 +281,144 @@ test("readChatDbRows reads SQLite chat.db including attributedBody and detects t
   const capped = readChatDbRows(dbPath, { now, maxAgeDays: 7, maxChats: 1 });
   expect(capped.truncated).toBe(true);
   expect(capped.rows).toHaveLength(1);
+});
+
+function createAddressBookDb(
+  path: string,
+  rows: {
+    records: Array<{
+      pk: number;
+      first?: string | null;
+      last?: string | null;
+      nick?: string | null;
+      org?: string | null;
+      flags?: number;
+    }>;
+    phones?: Array<{ owner: number; full: string }>;
+    emails?: Array<{ owner: number; addr: string; norm?: string }>;
+  },
+): void {
+  const db = new Database(path, { create: true });
+  try {
+    db.exec(`
+      CREATE TABLE ZABCDRECORD (
+        Z_PK INTEGER PRIMARY KEY,
+        ZFIRSTNAME VARCHAR,
+        ZLASTNAME VARCHAR,
+        ZNICKNAME VARCHAR,
+        ZORGANIZATION VARCHAR,
+        ZDISPLAYFLAGS INTEGER
+      );
+      CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER VARCHAR);
+      CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS VARCHAR, ZADDRESSNORMALIZED VARCHAR);
+    `);
+    const insRec = db.query(
+      "INSERT INTO ZABCDRECORD (Z_PK, ZFIRSTNAME, ZLASTNAME, ZNICKNAME, ZORGANIZATION, ZDISPLAYFLAGS) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    );
+    for (const r of rows.records) {
+      insRec.run(
+        r.pk,
+        r.first ?? null,
+        r.last ?? null,
+        r.nick ?? null,
+        r.org ?? null,
+        r.flags ?? 0,
+      );
+    }
+    const insPhone = db.query("INSERT INTO ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER) VALUES (?1, ?2)");
+    for (const p of rows.phones ?? []) insPhone.run(p.owner, p.full);
+    const insEmail = db.query(
+      "INSERT INTO ZABCDEMAILADDRESS (ZOWNER, ZADDRESS, ZADDRESSNORMALIZED) VALUES (?1, ?2, ?3)",
+    );
+    for (const e of rows.emails ?? [])
+      insEmail.run(e.owner, e.addr, e.norm ?? e.addr.toLowerCase());
+  } finally {
+    db.close();
+  }
+}
+
+test("readAddressBookContacts resolves requested phones and emails across source DBs without launching Contacts", () => {
+  const abDir = mkdtempSync(join(tmpdir(), "watch-ab-"));
+  cleanup.push(abDir);
+  const srcDir = join(abDir, "Sources", "icloud-source");
+  mkdirSync(srcDir, { recursive: true });
+
+  createAddressBookDb(join(srcDir, "AddressBook-v22.abcddb"), {
+    records: [
+      { pk: 1, first: "Alex", last: "Rivera" },
+      { pk: 2, first: "Support", org: "Acme Clinic", flags: 1 },
+      { pk: 3, first: "Ignored", last: "Person" },
+    ],
+    phones: [
+      { owner: 1, full: "+1 (555) 111-2222" },
+      { owner: 3, full: "+1 (555) 999-0000" },
+    ],
+    emails: [{ owner: 2, addr: "Desk@Acme.Example" }],
+  });
+
+  createAddressBookDb(join(abDir, "AddressBook-v22.abcddb"), {
+    records: [{ pk: 1, nick: "Sammy" }],
+    phones: [{ owner: 1, full: "555-333-4444" }],
+  });
+
+  const resolved = readAddressBookContacts(
+    new Set(["5551112222", "desk@acme.example", "5553334444"]),
+    abDir,
+  );
+  expect(resolved).toEqual(
+    new Map([
+      ["5551112222", "Alex Rivera"],
+      ["desk@acme.example", "Acme Clinic"],
+      ["5553334444", "Sammy"],
+    ]),
+  );
+  // Unrequested contact was not loaded into the map.
+  expect(resolved.has("5559990000")).toBe(false);
+  // Missing directory degrades gracefully.
+  expect(readAddressBookContacts(new Set(["5551112222"]), join(abDir, "missing")).size).toBe(0);
+});
+
+test("sweepIMessage resolves candidate handles lazily from AddressBook SQLite", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-imessage-sweep-"));
+  cleanup.push(dir);
+  const chatDb = join(dir, "chat.db");
+  const abDir = join(dir, "AddressBook");
+  mkdirSync(abDir, { recursive: true });
+  createAddressBookDb(join(abDir, "AddressBook-v22.abcddb"), {
+    records: [{ pk: 1, first: "Alex", last: "Rivera" }],
+    phones: [{ owner: 1, full: "+1 555-111-2222" }],
+  });
+
+  const now = Date.parse("2026-11-25T18:00:00Z");
+  const db = new Database(chatDb, { create: true });
+  try {
+    db.exec(`
+      CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+      CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT, style INTEGER);
+      CREATE TABLE message (
+        ROWID INTEGER PRIMARY KEY, handle_id INTEGER, is_from_me INTEGER, date INTEGER,
+        is_read INTEGER, associated_message_type INTEGER, text TEXT, attributedBody BLOB
+      );
+      CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+      INSERT INTO handle (ROWID, id) VALUES (1, '+15551112222');
+      INSERT INTO chat (ROWID, guid, display_name, style) VALUES (1, 'iMessage;-;+15551112222', '', 45);
+      INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 1);
+    `);
+    db.query("INSERT INTO message VALUES (1, 1, 0, ?1, 1, 0, 'Still on for Saturday?', NULL)").run(
+      epochMsToAppleNs(now - 30 * 3_600_000),
+    );
+  } finally {
+    db.close();
+  }
+
+  const res = await sweepIMessage({
+    instance: "personal",
+    config: imessageConfigSchema.parse({ db_path: chatDb, resolve_contacts: true }),
+    now,
+    addressBookDir: abDir,
+  });
+  expect(res.candidates).toHaveLength(1);
+  expect(res.candidates[0]!.author).toBe("Alex Rivera");
+  expect(res.candidates[0]!.channel).toBe("Alex Rivera");
+  expect(res.candidates[0]!.details).toContain("Alex Rivera: Still on for Saturday?");
 });

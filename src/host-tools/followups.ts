@@ -287,7 +287,7 @@ export function createFollowupSweeper(opts: FollowupSweeperOptions): FollowupSwe
         await runSweep(
           `imessage/${name}`,
           "full_disk_access",
-          () => sweepIMessage({ instance: name, config, runner, now: at }),
+          () => sweepIMessage({ instance: name, config, now: at }),
           events,
           grants,
         );
