@@ -354,16 +354,105 @@ export async function whoAmI(call: Call, since: string, channels: Channel[]): Pr
   return { id, groups: new Set(groups.flatMap((g) => g.id || [])), threads, posts, mine };
 }
 
+/** True when `value` looks like a raw Slack channel/DM/group ID (e.g. C08ABC1234). */
+export function isSlackChannelId(value: string): boolean {
+  return /^[CDG][A-Z0-9]{6,}$/.test(value);
+}
+
 /**
  * Maps the channel ids that search and history rows carry ("C123 (#name)" or "C123") to the
- * unread scan's channel names, so keys, cursors, and my threads line up.
+ * unread scan's channel names, so keys, cursors, and my threads line up. Preserves inline names
+ * ("C123 (#name)" → "#name") when a channel isn't in the local cache yet.
  */
-function channelNamer(channels: Channel[]): (raw: string) => string {
+export function channelNamer(channels: readonly Channel[]): (raw: string) => string {
   const names = new Map(channels.map((c) => [c.id, c.name]));
   return (raw) => {
-    const id = /^(\S+) \(/.exec(raw)?.[1] ?? raw;
-    return names.get(id) ?? id;
+    const match = /^(\S+) \(([^)]+)\)$/.exec(raw);
+    if (match) {
+      const [, id, inlineName] = match;
+      return names.get(id!) ?? inlineName!;
+    }
+    return names.get(raw) ?? raw;
   };
+}
+
+/**
+ * Best-effort resolution of bare uncached Slack channel IDs seen in message rows: first re-reads
+ * `channels_cache_v2.json` (which slack-mcp-server may finish writing after startup), then falls
+ * back to `conversations.info` when direct Web API access is allowed. Mutates `server.channels` in
+ * place so downstream signal building, link generation, and markup formatting all see the names.
+ */
+export async function resolveUncachedChannels(
+  name: string,
+  ctx: Pick<CollectCtx, "stateDir" | "env">,
+  server: Pick<SlackServer, "channels" | "users">,
+  rows: readonly Row[],
+  api?: WebApi,
+): Promise<void> {
+  const knownIds = new Set(server.channels.map((c) => c.id));
+  const collectMissing = () => {
+    const namer = channelNamer(server.channels);
+    const missing = new Set<string>();
+    for (const r of rows) {
+      const raw = r.Channel?.trim();
+      if (!raw) continue;
+      const mapped = namer(raw);
+      if (isSlackChannelId(mapped) && !knownIds.has(mapped)) missing.add(mapped);
+    }
+    return [...missing];
+  };
+
+  let missing = collectMissing();
+  if (missing.length === 0) return;
+
+  for (const ch of readChannels(join(ctx.stateDir, "slack", name))) {
+    if (!knownIds.has(ch.id)) {
+      server.channels.push(ch);
+      knownIds.add(ch.id);
+    }
+  }
+  missing = collectMissing();
+  if (missing.length === 0 || (!api && !directWebApiAllowed(name, ctx.env))) return;
+
+  const callApi = api ?? webApi(name, ctx.env);
+  const resolved = await mapLimit(
+    missing,
+    SLACK_CONCURRENCY,
+    async (id): Promise<Channel | null> => {
+      try {
+        const res = (await callApi("conversations.info", { channel: id })) as {
+          channel?: {
+            id?: string;
+            name?: string;
+            is_im?: boolean;
+            is_mpim?: boolean;
+            user?: string;
+          };
+        };
+        const ch = res.channel;
+        if (!ch) return null;
+        if (ch.is_im) {
+          const userName = ch.user ? server.users.get(ch.user)?.name : undefined;
+          return userName ? { id, name: `@${userName.replace(/^@/, "")}`, im: true } : null;
+        }
+        if (ch.is_mpim && ch.name) {
+          return { id, name: `@${ch.name.replace(/^[@#]/, "")}`, mpim: true };
+        }
+        if (ch.name) {
+          return { id, name: `#${ch.name.replace(/^#/, "")}` };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+  );
+  for (const ch of resolved) {
+    if (ch && !knownIds.has(ch.id)) {
+      server.channels.push(ch);
+      knownIds.add(ch.id);
+    }
+  }
 }
 
 export async function collectSlack(
@@ -372,6 +461,7 @@ export async function collectSlack(
   ctx: CollectCtx,
   server: SlackServer,
   unreadsPromise?: Promise<Row[]>,
+  api?: WebApi,
 ): Promise<Signal[]> {
   const { call, users, channels } = server;
   const excludedChannels = new Set(source.exclude_channels.map((c) => c.replace(/^#/, "")));
@@ -381,8 +471,9 @@ export async function collectSlack(
     !ctx.vips.has(users.get(r.UserID ?? "")?.email ?? "");
   const [unreadRows, replies] = await Promise.all([
     unreadsPromise ?? fetchUnreads(call, source),
-    source.thread_mentions ? threadReplies(name, server, ctx, excluded) : Promise.resolve([]),
+    source.thread_mentions ? threadReplies(name, server, ctx, excluded, api) : Promise.resolve([]),
   ]);
+  await resolveUncachedChannels(name, ctx, server, unreadRows, api);
   const unreads = toSignals(
     name,
     server,
@@ -405,6 +496,7 @@ async function threadReplies(
   server: SlackServer,
   ctx: CollectCtx,
   excluded: Excluded,
+  api?: WebApi,
 ): Promise<Signal[]> {
   const { id } = server.me;
   if (!id) return [];
@@ -420,6 +512,7 @@ async function threadReplies(
     search({ search_query: `<@${id}>` }),
     search({ filter_users_with: id }),
   ]);
+  await resolveUncachedChannels(name, ctx, server, [...mentions, ...mine], api);
   const channel = channelNamer(server.channels);
   const settled = Date.now() / 1000 - SEARCH_LAG_S;
   const replies = (rows: Row[]) =>
@@ -561,7 +654,14 @@ export async function slackSaved(
     const channelId = (r.ChannelID || r.ItemID || "").trim();
     const ts = (r.Ts || "").trim();
     if (!channelId || !ts) continue;
-    const channel = byId.get(channelId) ?? (r.ChannelName?.trim() || channelId);
+    const rawName = r.ChannelName?.trim();
+    const fallbackName =
+      rawName && !rawName.startsWith("#") && !rawName.startsWith("@") && !isSlackChannelId(rawName)
+        ? channelId.startsWith("D")
+          ? `@${rawName}`
+          : `#${rawName}`
+        : rawName;
+    const channel = byId.get(channelId) ?? (fallbackName || channelId);
     const created = parseSlackUtc(r.DateCreated);
     const due = parseSlackUtc(r.DateDue);
     const url = link?.(channel, ts) ?? link?.(channelId, ts);
@@ -608,7 +708,7 @@ export async function slackSavedMessage(
   }
 }
 
-type Channel = { id: string; name: string; im?: boolean; mpim?: boolean };
+export type Channel = { id: string; name: string; im?: boolean; mpim?: boolean };
 
 /** The server's channel cache, written on its first sync. */
 export function readChannels(cacheDir: string): Channel[] {
@@ -672,9 +772,12 @@ export function toSignals(
   excluded: Excluded = () => false,
   link?: Link,
 ): Signal[] {
+  const namer = channelNamer(ws.channels);
   const kinds = new Map(ws.channels.map((c) => [c.name, c.im ? "dm" : c.mpim ? "group_dm" : ""]));
   return rows
-    .filter((r) => r.MsgID && r.Channel && !excluded(r))
+    .filter((r) => r.MsgID && r.Channel)
+    .map((r): Row => ({ ...r, Channel: namer(r.Channel!) }))
+    .filter((r) => !excluded(r))
     .map((r) => {
       const user = ws.users.get(r.UserID ?? "");
       const thread = r.ThreadTs && r.ThreadTs !== r.MsgID ? r.ThreadTs : undefined;

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Config } from "../../core/config";
 import {
   collectSlack,
@@ -278,4 +281,69 @@ test("slackSaved parses saved_list CSV and slackSavedMessage fetches message tex
   expect(signal?.author).toBe("Sam");
   expect(signal?.channel).toBe("#ops");
   expect(signal?.text).toBe("please review @Me");
+});
+
+test("collectSlack resolves inline uncached names, refreshed cache, and conversations.info fallbacks", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "watch-slack-resolve-"));
+  try {
+    const cacheDir = join(stateDir, "slack", "acme");
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, "channels_cache_v2.json"),
+      JSON.stringify([{ id: "C08CACHED", name: "#from-cache" }]),
+    );
+
+    const cfg = Config.parse({
+      schema_version: 2,
+      collectors: { slack: { acme: { thread_mentions: false, exclude_channels: ["from-cache"] } } },
+    });
+    const server = {
+      users: new Map([
+        ["U1", { name: "Me" }],
+        ["U2", { name: "Sam" }],
+      ]),
+      channels: [{ id: "C1", name: "#ops" }],
+      me: ws.me,
+      call: async () => [
+        { Channel: "C08INLINE (#launches)", MsgID: "1", Text: "shipped", UserID: "U2" },
+        { Channel: "C08CACHED", MsgID: "2", Text: "excluded after resolve", UserID: "U2" },
+        { Channel: "C08API001", MsgID: "3", Text: "check <#C08API001>", UserID: "U2" },
+        { Channel: "D08DM0001", MsgID: "4", Text: "ping", UserID: "U2" },
+        { Channel: "C08BROKEN", MsgID: "5", Text: "still collected", UserID: "U2" },
+      ],
+      callText: async () => "",
+      close: async () => {},
+    };
+
+    const apiCalls: string[] = [];
+    const signals = await collectSlack(
+      "acme",
+      cfg.collectors.slack.acme!,
+      { since: "2026-01-01T00:00:00Z", stateDir, env: {}, vips: new Set() },
+      server,
+      undefined,
+      async (method, args) => {
+        apiCalls.push(`${method}:${args?.channel}`);
+        if (args?.channel === "C08API001")
+          return { ok: true, channel: { id: "C08API001", name: "incidents" } };
+        if (args?.channel === "D08DM0001")
+          return { ok: true, channel: { id: "D08DM0001", is_im: true, user: "U2" } };
+        throw new Error("channel_not_found");
+      },
+    );
+
+    expect(apiCalls.sort()).toEqual([
+      "conversations.info:C08API001",
+      "conversations.info:C08BROKEN",
+      "conversations.info:D08DM0001",
+    ]);
+    expect(signals.map((s) => [s.channel, s.text])).toEqual([
+      ["#launches", "shipped"],
+      ["#incidents", "check #incidents"],
+      ["@Sam", "ping"],
+      ["C08BROKEN", "still collected"],
+    ]);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });

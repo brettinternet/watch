@@ -13,6 +13,7 @@ import { appendRunLog } from "./stats";
 import {
   createWatchServer,
   parseWatchMcpArgs,
+  rewriteSlackOutputChannels,
   type SlackConnector,
   slackReadOnlyEnv,
   WATCH_SLACK_READ_ONLY_TOOLS,
@@ -1030,6 +1031,98 @@ test("watch-mcp serves server/discover and 2026-07-28 requests alongside legacy 
       await legacyClient.close().catch(() => {});
     }
   } finally {
+    rmSync(primary, { recursive: true, force: true });
+  }
+});
+
+test("Slack MCP tools rewrite raw channel IDs and channel markup in CSV output while preserving non-CSV text", async () => {
+  const primary = seedPrimary();
+  const slackCache = join(primary, ".state", "slack", "acme");
+  mkdirSync(slackCache, { recursive: true });
+  writeFileSync(
+    join(slackCache, "channels_cache_v2.json"),
+    JSON.stringify([
+      { id: "C01INCIDENT", name: "#incidents" },
+      { id: "D09PATDM01", name: "@pat", im: true },
+    ]),
+  );
+
+  const csvConnector: SlackConnector = async () =>
+    ({
+      callTool: async ({ name }: { name: string }) => {
+        if (name === "conversations_search_messages") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: [
+                  "MsgID,Channel,UserName,Text",
+                  '100.1,C01INCIDENT,pat,"escalated from <#C01INCIDENT> and <#C99NEW|deploys>"',
+                  "100.2,C08UNCACHED (#launches),sam,ready",
+                ].join("\n"),
+              },
+            ],
+          };
+        }
+        if (name === "conversations_unreads") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: [
+                  "Note: xoxp token notice",
+                  "ChannelID,ChannelName,UnreadCount",
+                  "C01INCIDENT,,3",
+                  "D09PATDM01,D09PATDM01,1",
+                ].join("\n"),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: "text", text: "No messages found" }] };
+      },
+      close: async () => {},
+    }) as unknown as Client;
+
+  const conn = await connectWatch({
+    primary,
+    env: { SLACK_ACME_XOXP_TOKEN: "xoxp-acme" },
+    connectSlack: csvConnector,
+  });
+  try {
+    const searchOut = textOf(
+      await conn.client.callTool({
+        name: "slack_search",
+        arguments: { source: "acme", search_query: "escalated" },
+      }),
+    );
+    expect(searchOut).toContain("#incidents");
+    expect(searchOut).toContain("#launches");
+    expect(searchOut).toContain("escalated from #incidents and #deploys");
+    expect(searchOut).not.toContain("C01INCIDENT");
+    expect(searchOut).not.toContain("C08UNCACHED");
+
+    const unreadsOut = textOf(
+      await conn.client.callTool({ name: "slack_unreads", arguments: { source: "acme" } }),
+    );
+    expect(unreadsOut).toStartWith("Note: xoxp token notice\n");
+    expect(unreadsOut).toContain("C01INCIDENT,#incidents,3");
+    expect(unreadsOut).toContain("D09PATDM01,@pat,1");
+
+    const plainOut = textOf(
+      await conn.client.callTool({
+        name: "slack_history",
+        arguments: { source: "acme", channel_id: "C01INCIDENT" },
+      }),
+    );
+    expect(plainOut).toBe("No messages found");
+
+    // Non-CSV JSON remains untouched
+    expect(rewriteSlackOutputChannels('{"channel_id":"C01INCIDENT"}', [])).toBe(
+      '{"channel_id":"C01INCIDENT"}',
+    );
+  } finally {
+    await conn.close();
     rmSync(primary, { recursive: true, force: true });
   }
 });

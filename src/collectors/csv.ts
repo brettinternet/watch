@@ -1,5 +1,5 @@
-/** Parses RFC 4180 CSV (quoted fields, "" escapes, embedded newlines) into header-keyed rows. */
-export function parseCsv(text: string): Record<string, string>[] {
+/** Parses RFC 4180 CSV (quoted fields, "" escapes, embedded newlines) into raw rows. */
+export function parseCsvRows(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -27,7 +27,23 @@ export function parseCsv(text: string): Record<string, string>[] {
   if (quoted) throw new Error("unterminated quoted CSV field");
   if (field !== "" || row.length > 0) rows.push([...row, field]);
 
-  const [header, ...body] = rows.filter((r) => r.length > 1 || r[0] !== "");
+  return rows.filter((r) => r.length > 1 || r[0] !== "");
+}
+
+/** Parses RFC 4180 CSV (quoted fields, "" escapes, embedded newlines) into header-keyed rows. */
+export function parseCsv(text: string): Record<string, string>[] {
+  const [header, ...body] = parseCsvRows(text);
   if (!header) return [];
   return body.map((r) => Object.fromEntries(header.map((h, i) => [h, r[i] ?? ""])));
+}
+
+/** Formats raw rows as RFC 4180 CSV. */
+export function formatCsvRows(rows: readonly (readonly string[])[]): string {
+  return rows
+    .map((row) =>
+      row
+        .map((field) => (/[",\r\n]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field))
+        .join(","),
+    )
+    .join("\n");
 }

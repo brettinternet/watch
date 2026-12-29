@@ -49,12 +49,15 @@ import {
   snoozeFollowup,
 } from "./followups";
 import { DEFAULT_INBOX_DAYS, inboxPath, queryInbox, readInbox } from "./inbox";
+import { formatCsvRows, parseCsvRows } from "../collectors/csv";
 import type { Owners } from "../collectors/owners";
 import { readPause } from "../core/pause";
 import { type Collected, readState, type SourceFailures } from "../collectors/signal";
 import {
   agentCacheDir,
   callText,
+  type Channel,
+  channelNamer,
   connectServer,
   directWebApiAllowed,
   hasSlackTokens,
@@ -569,6 +572,119 @@ function resolveChannelId(stateDir: string, source: string, channel: string): st
   return lookup(alt);
 }
 
+const SLACK_TOOLS_WITH_CHANNEL_OUTPUT = new Set([
+  "conversations_replies",
+  "conversations_history",
+  "conversations_search_messages",
+  "conversations_unreads",
+]);
+
+function readWorkspaceChannels(stateDir: string, source: string): Channel[] {
+  const byId = new Map<string, Channel>();
+  for (const dir of [join(stateDir, "slack", source), join(stateDir, "slack", source, "mcp")]) {
+    for (const ch of readChannels(dir)) byId.set(ch.id, ch);
+  }
+  return [...byId.values()];
+}
+
+function findSlackCsvHeaderOffset(text: string): number {
+  let offset = 0;
+  let inspected = 0;
+  while (offset < text.length && inspected < 5) {
+    const nl = text.indexOf("\n", offset);
+    const end = nl === -1 ? text.length : nl;
+    const line = text.slice(offset, end).replace(/\r$/, "");
+    if (line.trim()) {
+      inspected++;
+      if (line.includes(",")) {
+        const cols = line.split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+        if (
+          cols.includes("Channel") ||
+          (cols.includes("ChannelID") && cols.includes("ChannelName")) ||
+          (cols.includes("MsgID") && cols.includes("Text"))
+        ) {
+          return offset;
+        }
+      }
+    }
+    if (nl === -1) break;
+    offset = nl + 1;
+  }
+  return -1;
+}
+
+/**
+ * Rewrites raw Slack channel IDs ("C123", "C123 (#ops)", and `<#C123>` / `<#C123|ops>` markup)
+ * in `slack-mcp-server` CSV responses to human-readable `#channel` / `@user` names using the
+ * local channel cache. Leaves non-CSV text (errors, empty messages, plain text) untouched.
+ */
+export function rewriteSlackOutputChannels(text: string, channels: readonly Channel[]): string {
+  if (!text.trim()) return text;
+  const headerOffset = findSlackCsvHeaderOffset(text);
+  if (headerOffset === -1) return text;
+
+  const prefix = text.slice(0, headerOffset);
+  const csvPart = text.slice(headerOffset);
+  let rows: string[][];
+  try {
+    rows = parseCsvRows(csvPart);
+  } catch {
+    return text;
+  }
+  if (rows.length < 2) return text;
+
+  const header = rows[0]!;
+  const channelIdx = header.indexOf("Channel");
+  const channelIdIdx = header.indexOf("ChannelID");
+  const channelNameIdx = header.indexOf("ChannelName");
+  const textIdx = header.indexOf("Text");
+  if (channelIdx === -1 && (channelIdIdx === -1 || channelNameIdx === -1) && textIdx === -1) {
+    return text;
+  }
+
+  const namer = channelNamer(channels);
+  const byId = new Map(channels.map((c) => [c.id, c.name]));
+  let changed = false;
+  const outRows: string[][] = [header];
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = [...rows[i]!];
+    if (channelIdx !== -1 && row[channelIdx]) {
+      const next = namer(row[channelIdx]!);
+      if (next !== row[channelIdx]) {
+        row[channelIdx] = next;
+        changed = true;
+      }
+    }
+    if (channelIdIdx !== -1 && channelNameIdx !== -1) {
+      const id = row[channelIdIdx]?.trim() ?? "";
+      const curName = row[channelNameIdx]?.trim() ?? "";
+      if (id && (!curName || curName === id)) {
+        const resolved = byId.get(id);
+        if (resolved && resolved !== curName) {
+          row[channelNameIdx] = resolved;
+          changed = true;
+        }
+      }
+    }
+    if (textIdx !== -1 && row[textIdx]) {
+      const next = row[textIdx]!.replace(
+        /<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/g,
+        (_, id: string, label?: string) => (label ? `#${label}` : (byId.get(id) ?? `#${id}`)),
+      );
+      if (next !== row[textIdx]) {
+        row[textIdx] = next;
+        changed = true;
+      }
+    }
+    outRows.push(row);
+  }
+
+  if (!changed) return text;
+  const trailingNewline = csvPart.endsWith("\n") ? "\n" : "";
+  return prefix + formatCsvRows(outRows) + trailingNewline;
+}
+
 /**
  * Resolves a Slack channel ID back to its human name from the local channel cache for egress rule
  * matching. Returns `{ name, resolved }` so callers can fail closed on uncached raw channel IDs
@@ -579,7 +695,7 @@ function resolveChannelName(
   source: string,
   channelOrId: string,
 ): { name: string; uncachedId: boolean } {
-  const channels = readChannels(join(stateDir, "slack", source));
+  const channels = readWorkspaceChannels(stateDir, source);
   const byId = channels.find((c) => c.id === channelOrId);
   if (byId) return { name: byId.name, uncachedId: false };
   const looksLikeId = /^[CDG][A-Z0-9_]{4,}$/.test(channelOrId);
@@ -705,8 +821,13 @@ export function registerSlackTools(server: McpServer, ctx: WatchMcpContext): voi
     void closeClients();
   };
 
-  const callSlack = async (source: string, tool: string, args: Record<string, unknown>) =>
-    textResult(await callText(await getClient(source), tool, args));
+  const callSlack = async (source: string, tool: string, args: Record<string, unknown>) => {
+    const raw = await callText(await getClient(source), tool, args);
+    const output = SLACK_TOOLS_WITH_CHANNEL_OUTPUT.has(tool)
+      ? rewriteSlackOutputChannels(raw, readWorkspaceChannels(ctx.stateDir, source))
+      : raw;
+    return textResult(output);
+  };
 
   const applySlackOutputEgress = (
     mode: EgressMode,
