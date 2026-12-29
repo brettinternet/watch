@@ -10,4 +10,5 @@ import "./herdr";
 import "./macos";
 import "./presence";
 import "./repos";
+import "./streaks";
 import "./tell";

@@ -21,6 +21,7 @@ import { registerRelayHerdrTools } from "./host-tools/herdr";
 import { registerMacosTools } from "./host-tools/macos";
 import { registerRepoTools } from "./host-tools/repos";
 import type { CommandRunner } from "./host-tools/runner";
+import { registerStreaksTools } from "./host-tools/streaks";
 import { registerTellTools } from "./host-tools/tell";
 import type { RelayTriageOptions } from "./triage/relay-triage";
 
@@ -115,6 +116,18 @@ export function createHostRelayServer(opts: HostRelayServerOptions): RelayServer
         boundResult: rctx.boundResult,
         recordAudit: (tool, ok, durationMs, meta, error) =>
           rctx.recordAudit("repos", tool, ok, durationMs, error, meta),
+        redactError: rctx.redactError,
+      });
+
+      registerStreaksTools(rctx.server, {
+        cfg: rctx.cfg,
+        readOnly: rctx.readOnly,
+        env: rctx.env,
+        ...(opts.platform ? { platform: opts.platform } : {}),
+        ...(opts.hostRunner ? { runner: opts.hostRunner } : {}),
+        boundResult: rctx.boundResult,
+        recordAudit: (tool, ok, durationMs, meta, error) =>
+          rctx.recordAudit("streaks", tool, ok, durationMs, error, meta),
         redactError: rctx.redactError,
       });
 

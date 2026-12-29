@@ -107,6 +107,7 @@ Absorbs `../agent/src/mcp/host-bridge.ts` and unifies it with the existing `rela
 | `macos`     | Argv-only JXA tools (Calendar, Reminders, Notes, Mail, Contacts, iMessage), TCC check         | macOS only; opt-in per tool group                            |
 | `presence`  | Desk idle heartbeat (`ioreg` on macOS, `loginctl` on Linux) pushed through the spool          | Opt-in; sends only `active \| away` and idle seconds         |
 | `repos`     | Read-only `git_inspect` with a sensitive-path denylist                                        | Allowlisted repository roots only                            |
+| `streaks`   | Streaks.app habits: read-only SQLite + opt-in CloudKit-safe writes via macOS Shortcuts        | macOS only; opt-in; writes gated per configured Shortcut     |
 | `tell`      | Local notification escalation (`tell --json notify`)                                          | Opt-in                                                       |
 
 On macOS `task relay:install` starts the daemon through a small ad-hoc signed launcher app

@@ -116,6 +116,18 @@ host_tools: {}
   # repos:
   #   enabled: false
   #   roots: [~/dev/acme]
+  # streaks: # macOS-only Streaks.app habits (read-only SQLite + opt-in Shortcuts writes)
+  #   enabled: false
+  #   allow_writes: false
+  #   # allow_habits: ["Read 20 pages"]
+  #   # shortcuts:
+  #   #   complete: Watch Streaks Complete
+  #   #   miss: Watch Streaks Miss
+  #   #   note: Watch Streaks Note
+  #   #   pause: Watch Streaks Pause
+  #   #   resume: Watch Streaks Resume
+  #   #   timer_start: Watch Streaks Timer Start
+  #   #   timer_stop: Watch Streaks Timer Stop
   # tell:
   #   enabled: false
   #   default_level: normal
